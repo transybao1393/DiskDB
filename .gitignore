@@ -94,3 +94,13 @@ clients/python/*.egg-info/
 tests/comprehensive_benchmark.py
 tests/quick_comprehensive_benchmark.py
 tests/ultra_quick_benchmark.py
+
+# Test databases created by the Rust integration tests
+test_db*/
+
+# Python virtual environments
+.venv/
+
+# Local environment and editor/agent settings
+.env
+.claude/settings.local.json
