@@ -7,14 +7,14 @@
 //! both, and a binary refuses to open data whose `min_reader_version` is newer
 //! than the version it supports. Each future format is expected to come with
 //! both a reader and a writer, so that a migration can be run in either
-//! direction (upgrade or downgrade); none of that machinery exists yet.
+//! direction (upgrade or downgrade); see [`migrate`](super::migrate).
 
 use crate::error::{DiskDBError, Result};
 use std::fmt;
 
 /// The newest format this binary can read and write. A database whose
 /// `min_reader_version` is above this is refused.
-pub const MAX_SUPPORTED_FORMAT_VERSION: u32 = 1;
+pub const MAX_SUPPORTED_FORMAT_VERSION: u32 = 2;
 
 /// The format a new, empty database is created in.
 pub const DEFAULT_NEW_FORMAT_VERSION: u32 = 1;
@@ -60,6 +60,13 @@ impl FormatMarker {
         format_version: CURRENT_FORMAT_VERSION,
         min_reader_version: CURRENT_FORMAT_VERSION,
     };
+
+    /// The marker a new, empty database gets when it is created in format
+    /// `version`. Each format so far is a breaking change from the one
+    /// before, so its minimum reader version is the format itself.
+    pub const fn for_new_database(version: u32) -> FormatMarker {
+        FormatMarker { format_version: version, min_reader_version: version }
+    }
 
     /// Encode as magic, `format_version`, `min_reader_version` (little-endian).
     pub fn encode(&self) -> [u8; FORMAT_MARKER_LEN] {
@@ -124,8 +131,10 @@ mod tests {
     fn current_marker_is_one_one() {
         assert_eq!(CURRENT_FORMAT_VERSION, 1);
         assert_eq!(DEFAULT_NEW_FORMAT_VERSION, 1);
-        assert_eq!(MAX_SUPPORTED_FORMAT_VERSION, 1);
+        assert_eq!(MAX_SUPPORTED_FORMAT_VERSION, 2);
         assert_eq!(FormatMarker::CURRENT, FormatMarker { format_version: 1, min_reader_version: 1 });
+        assert_eq!(FormatMarker::for_new_database(1), FormatMarker::CURRENT);
+        assert_eq!(FormatMarker::for_new_database(2), FormatMarker { format_version: 2, min_reader_version: 2 });
     }
 
     #[test]
@@ -171,13 +180,16 @@ mod tests {
         assert!(FormatMarker { format_version: 9, min_reader_version: 1 }.check_supported().is_ok());
         assert!(FormatMarker { format_version: 1, min_reader_version: 0 }.check_supported().is_ok());
 
-        let err = FormatMarker { format_version: 3, min_reader_version: 2 }
+        assert!(FormatMarker { format_version: 2, min_reader_version: 2 }.check_supported().is_ok());
+        assert!(FormatMarker { format_version: 3, min_reader_version: 2 }.check_supported().is_ok());
+
+        let err = FormatMarker { format_version: 4, min_reader_version: 3 }
             .check_supported()
             .unwrap_err()
             .to_string();
-        assert!(err.contains("format version 3"), "{}", err);
-        assert!(err.contains("at least format version 2"), "{}", err);
-        assert!(err.contains("supports format version 1"), "{}", err);
+        assert!(err.contains("format version 4"), "{}", err);
+        assert!(err.contains("at least format version 3"), "{}", err);
+        assert!(err.contains("supports format version 2"), "{}", err);
     }
 
     #[test]

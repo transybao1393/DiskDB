@@ -10,6 +10,7 @@ pub mod error;
 mod listener;
 pub mod protocol;
 mod resp;
+pub mod scan;
 pub mod server;
 pub mod shutdown;
 pub mod storage;

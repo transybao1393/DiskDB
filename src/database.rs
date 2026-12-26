@@ -253,6 +253,15 @@ impl Database {
         Ok(integer(self.execute(request).await?)? > 0)
     }
 
+    /// `SSCAN`: one step of a walk over the set in ascending member order.
+    /// Start with the cursor `"0"`; pass the returned cursor to the next
+    /// call until it is `"0"` again. `count` (1 to 10000, default 10) is how
+    /// many members a call returns. See [`crate::scan`] for what a walk
+    /// guarantees while the set changes.
+    pub async fn sscan(&self, key: &str, cursor: &str, count: Option<usize>) -> Result<(String, Vec<String>)> {
+        scan_page(self.execute(Request::SScan { key: key.to_string(), cursor: cursor.to_string(), count }).await?)
+    }
+
     // Hashes
 
     /// `HSET`: set `field` in the hash. Returns `true` if the field is new,
@@ -277,6 +286,20 @@ impl Database {
             hash.insert(field, value);
         }
         Ok(hash)
+    }
+
+    /// `HSCAN`: one step of a walk over the hash in ascending field order,
+    /// as `(field, value)` pairs. Cursors and `count` as for
+    /// [`Database::sscan`].
+    pub async fn hscan(&self, key: &str, cursor: &str, count: Option<usize>) -> Result<(String, Vec<(String, String)>)> {
+        let request = Request::HScan { key: key.to_string(), cursor: cursor.to_string(), count };
+        let (next, flat) = scan_page(self.execute(request).await?)?;
+        let mut items = flat.into_iter();
+        let mut pairs = Vec::with_capacity(items.len() / 2);
+        while let (Some(field), Some(value)) = (items.next(), items.next()) {
+            pairs.push((field, value));
+        }
+        Ok((next, pairs))
     }
 
     // Sorted sets
@@ -307,6 +330,21 @@ impl Database {
     pub async fn zrange(&self, key: &str, start: i64, stop: i64) -> Result<Vec<String>> {
         let request = Request::ZRange { key: key.to_string(), start, stop, with_scores: false };
         strings(self.execute(request).await?)
+    }
+
+    /// `ZSCAN`: one step of a walk over the sorted set in ascending member
+    /// order (not score order), as `(member, score)` pairs. Cursors and
+    /// `count` as for [`Database::sscan`].
+    pub async fn zscan(&self, key: &str, cursor: &str, count: Option<usize>) -> Result<(String, Vec<(String, f64)>)> {
+        let request = Request::ZScan { key: key.to_string(), cursor: cursor.to_string(), count };
+        let (next, flat) = scan_page(self.execute(request).await?)?;
+        let mut items = flat.into_iter();
+        let mut pairs = Vec::with_capacity(items.len() / 2);
+        while let (Some(member), Some(score)) = (items.next(), items.next()) {
+            let score = score.parse().map_err(|_| DiskDBError::Protocol(format!("Unexpected score in reply: {}", score)))?;
+            pairs.push((member, score));
+        }
+        Ok((next, pairs))
     }
 
     // Lifecycle
@@ -410,6 +448,20 @@ fn strings(response: Response) -> Result<Vec<String>> {
                 other => Err(unexpected(other)),
             })
             .collect(),
+        other => Err(unexpected(other)),
+    }
+}
+
+/// The cursor and the flat elements of a scan reply.
+fn scan_page(response: Response) -> Result<(String, Vec<String>)> {
+    match response {
+        Response::Array(mut parts) if parts.len() == 2 => {
+            let elements = strings(parts.pop().expect("two parts"))?;
+            match parts.pop() {
+                Some(Response::String(Some(cursor))) => Ok((cursor, elements)),
+                other => Err(unexpected(other.unwrap_or(Response::Null))),
+            }
+        }
         other => Err(unexpected(other)),
     }
 }

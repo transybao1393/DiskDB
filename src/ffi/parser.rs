@@ -443,8 +443,16 @@ thread_local! {
     static PARSER: std::cell::RefCell<Option<SafeParser>> = std::cell::RefCell::new(None);
 }
 
+/// Commands the C parser's command table does not have. Their lines go to
+/// the Rust parser.
+const RUST_ONLY_COMMANDS: [&str; 3] = ["HSCAN", "SSCAN", "ZSCAN"];
+
 /// Parse request using thread-local C parser
 pub fn parse_request_fast(input: &str) -> Result<Request> {
+    let name = input.split_whitespace().next().unwrap_or("");
+    if RUST_ONLY_COMMANDS.iter().any(|known| name.eq_ignore_ascii_case(known)) {
+        return Request::parse_rust(input);
+    }
     PARSER.with(|p| {
         let mut parser_ref = p.borrow_mut();
         if parser_ref.is_none() {

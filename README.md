@@ -236,17 +236,60 @@ From the library, `Server::start_with_shutdown(future)` and `OptimizedServer::st
 
 ### Storage format version
 
-Each database records the storage format it is written in and the oldest format version a binary must support to use it. The record is a reserved key in the same RocksDB keyspace as the data; this release reads and writes format version 1. A new database, or one created before the record existed, is stamped as version 1 the first time it is opened, and its data is left as it is. If a database requires a newer version than the binary supports, the server prints an error naming both versions and exits with a non-zero status without changing the data. A database written in a newer format that still declares version 1 as its minimum is opened normally and its record is left as it is. Keys that begin with a NUL byte are reserved for such internal records, and commands that name one return an error.
+Each database records the storage format it is written in and the oldest format version a binary must support to use it. The record is a reserved key in the same RocksDB keyspace as the data; this release reads and writes format versions 1 and 2, and creates version 1 unless told otherwise (see below). A new database, or one created before the record existed, is stamped as version 1 the first time it is opened, and its data is left as it is. If a database requires a newer version than the binary supports, the server prints an error naming both versions and exits with a non-zero status without changing the data. A database written in a newer format that still declares version 1 as its minimum is opened normally and its record is left as it is. Keys that begin with a NUL byte are reserved for such internal records, and commands that name one return an error.
 
-## Commands
+Format version 2 is experimental and opt-in. Setting `DISKDB_STORAGE_FORMAT=2` (or `StorageOptions::new_database_format` for embedded use) creates a new, empty database in format 2; the default is `1`, and any other value stops the server at startup. The setting has no effect on a database that already exists, which always opens in the format it was created in, and `diskdb migrate` converts a database from one format to the other (see [Migrating between storage formats](#migrating-between-storage-formats)). Format 2 stores each value in a binary layout of its own instead of bincode, and `SMEMBERS` and `HGETALL` return their elements in ascending byte order. A list, set, hash, sorted set or stream of more than 128 entries or 4096 bytes is stored as one record per item, member, field or entry, so adding, removing or reading one entry does not rewrite or read the whole collection. The layout may still change, so do not create a format-2 database that you intend to keep. Earlier releases that check the format record refuse to open a format-2 database.
+
+A format-2 database is opened with a few RocksDB and engine settings that a format-1 database does not get (a prefix filter per collection, a bloom filter in the memtable, `SET` without a read of the old value, a memtable flush after 2,000 removed collections, and a background compaction of a collection whose scans step over thousands of removed entries); a format-1 database is opened exactly as before. None of them is part of the on-disk format, so they can differ from one start to the next. `DISKDB_FORMAT2_TUNING=off` (default `on`; `StorageOptions::format2` for embedded use) turns all of them off, which is the configuration to fall back to if one of them is suspected of a wrong result; the cost is the speed they add. What each setting does, what it was measured to gain and cost, how format 2 compares with format 1 in speed and size, and the costs that remain (space for lists and sorted sets, whole-collection reads of mid-sized collections, and scans of a collection whose entries are removed faster than a large database can be compacted) are in [docs/storage-format-2-tuning.md](docs/storage-format-2-tuning.md).
+
+### Migrating between storage formats
+
+`diskdb migrate` converts a database to the other storage format, in either direction. It never changes a database in place: it reads the database through a read-only handle, builds a new one beside it, checks the new one against the old, and only then swaps the two directories. The old database is kept under a new name, and nothing deletes it.
+
+```
+diskdb migrate --to <1|2> [--path <dir>] [--check-only] [--max-v1-value-bytes <n>] [--no-space-check] [--quiet]
+diskdb migrate --resume [--path <dir>]
+diskdb check [--path <dir>]
+```
+
+`--path` defaults to `DISKDB_PATH`, and then to the server's default path. Started with no arguments, the binary is the server, as before; any other argument is an error.
+
+**Stop the server first.** A migration takes the lock that a running server holds on its database. If the database is in use, the tool says so and exits without touching anything; while a migration runs, a server cannot start on that database. An embedded program must close the database before it calls the migration (see below).
+
+What `diskdb migrate --to 2 --path /data/diskdb.db` does:
+
+1. Reads the whole database once, computing a content digest and looking for keys that cannot be carried over. If there are any, it prints them on standard output, one per line (the key as a quoted string, a tab, the reason), prints a summary on standard error, and exits with status 3. Nothing has been written at that point. `--check-only` stops after this step in any case, so it is the way to find out in advance whether a migration will go through.
+2. Builds the new database in `/data/diskdb.db.migrating`.
+3. Reads the new database back from disk and compares its digest with the first one; a format-2 result must also pass the consistency checker. On any difference the new copy is deleted, the database is left as it was, and the exit status is 1.
+4. Renames `/data/diskdb.db` to `/data/diskdb.db.pre-migration-v1-<unix time>` and `/data/diskdb.db.migrating` to `/data/diskdb.db`.
+5. Prints the number of keys of each type, the digest, and where the old database was kept.
+
+The digest covers every key, its type, its expiry time and every element. It does not depend on the order in which the members of a set, the fields of a hash or the members of a sorted set are stored (format 1 keeps them in no particular order and format 2 keeps them sorted), and it does depend on the order of list items and stream entries. `diskdb check` prints the same digest, so two databases can be compared by it.
+
+Exit status: `0` success (also when the database already is in the format asked for); `1` an error, with a message on standard error; `2` a bad command line; `3` the database cannot be migrated as it is, or `check` found a problem.
+
+**Keys that are refused.** To format 2: a record that does not decode; a key that begins with a NUL byte and is not one of DiskDB's own records; a sorted set that holds a NaN score (possible only in data written through the embedded API of an earlier version; format 2 has no encoding for NaN, so remove or rescore the member first). To format 1: a key with an expiry time; a key, member, field, value or ID that is not valid UTF-8; and a key whose value would be larger than `--max-v1-value-bytes` (default 268435456, 256 MiB) as one format-1 value, because format 1 stores a whole collection as one value and holds it in memory to read or change it. A key that has already expired is not carried over and is not an error.
+
+**Streams with old-style IDs** (see the note under [Commands](#commands)) keep their entries, their order and their ID text in both directions. In format 2 such a stream is stored as one record whatever its size.
+
+**Memory.** A migration reads and writes one element at a time, so a collection larger than memory can be migrated to format 2 or checked. The exception is inherent in format 1: a format-1 collection is one value, so reading it holds that value in memory once, and writing it builds that value first, which is what `--max-v1-value-bytes` bounds (at the peak a migration to format 1 used about five times the size of the largest value: 448 MiB for a hash that is 92 MiB as one value). Sorted sets are the other exception: the consistency checker keeps the members of one sorted set in memory while it checks that set.
+
+**Disk space.** The new copy is built while the old one still exists, and the old one is kept afterwards, so a migration needs free space for a second copy of the database. A format-2 copy is usually somewhat smaller than the format-1 original, but large sorted sets take about three times the space and large lists about twice. On Linux the tool compares the free space with the size of the database before it starts and refuses if there is less (`--no-space-check` skips this); on other systems it does not check. Remove the `.pre-migration-*` directory once you no longer need it.
+
+**If a migration is interrupted** (a crash, a kill, a power failure), the database is either still the old one or already the new one, and `<path>.migrating` is left behind. While that directory exists the server refuses to start, and says so, because between the two renames there is no directory at the database's path and starting would create an empty database there. `diskdb migrate --resume` settles it: an unfinished copy is deleted and the database is as it was (run the migration again); a finished copy that was not yet put in place is verified again and put in place. Running `diskdb migrate --to <n>` again also replaces an unfinished copy. Anything at `<path>.migrating` that a migration did not make is reported and never touched.
+
+`diskdb check` reads a database without changing it and exits with status 3 if it finds a problem, each printed on standard output. For format 1 it decodes every value; for format 2 it also runs the consistency checker over every header, directory record and element record. Like a migration, it needs the server to be stopped.
+
+From a program, the same functions are `diskdb::storage::migrate::migrate(path, &MigrateOptions::to(2))` and `check_database(path)`. `MigrateOptions` also carries the inline thresholds a format-2 copy is written with (`inline_max_entries`, `inline_max_bytes`), which the command line leaves at their defaults. The lock that guards a database against a running server belongs to the process, so a program must drop its own `Database` or `RocksDBStorage` for that path before it calls `migrate`; a database open in the same process is not detected.
+
 
 | Type | Commands |
 |---|---|
 | Strings | `SET`, `GET`, `INCR`, `DECR`, `INCRBY`, `DECRBY`, `APPEND` |
 | Lists | `LPUSH`, `RPUSH`, `LPOP`, `RPOP`, `LRANGE`, `LLEN` |
-| Sets | `SADD`, `SREM`, `SISMEMBER`, `SMEMBERS`, `SCARD` |
-| Hashes | `HSET`, `HGET`, `HDEL`, `HGETALL`, `HEXISTS` |
-| Sorted sets | `ZADD`, `ZREM`, `ZRANGE` (optional `WITHSCORES`), `ZSCORE`, `ZCARD` |
+| Sets | `SADD`, `SREM`, `SISMEMBER`, `SMEMBERS`, `SCARD`, `SSCAN` (optional `COUNT n`) |
+| Hashes | `HSET`, `HGET`, `HDEL`, `HGETALL`, `HEXISTS`, `HSCAN` (optional `COUNT n`) |
+| Sorted sets | `ZADD`, `ZREM`, `ZRANGE` (optional `WITHSCORES`), `ZSCORE`, `ZCARD`, `ZSCAN` (optional `COUNT n`) |
 | JSON | `JSON.SET`, `JSON.GET`, `JSON.DEL` |
 | Streams | `XADD`, `XRANGE` (optional `COUNT n`), `XLEN` |
 | Keys | `TYPE`, `DEL`, `EXISTS` |
@@ -271,6 +314,14 @@ Notes on behaviour that differs from what the command names suggest:
   The reply is the ID in the form `<ms>-<seq>`. Leading zeros and a leading `+` on either number are accepted and dropped, as in Redis (`007-01` is stored as `7-1`). Errors: `ERR The ID specified in XADD is equal or smaller than the target stream top item`; `ERR The ID specified in XADD must be greater than 0-0`; `ERR Invalid stream ID specified as stream command argument` for anything else (including spaces and the `(` prefix of Redis's exclusive ranges); and `ERR The stream has exhausted the last possible ID, unable to add more items` once a stream holds `18446744073709551615-18446744073709551615`. The ID is checked before the key, so a bad ID is reported even if the key holds another type.
 - **`XRANGE key start end [COUNT n]`** returns the entries from `start` to `end`, both inclusive, in ascending ID order. A bound is `-` (the lowest ID), `+` (the greatest), `<ms>-<seq>`, or `<ms>` alone, which as a start means `<ms>-0` and as an end the whole millisecond. Any other bound is the invalid-ID error, whether or not the key exists. The reply is one flat array (an ID, its fields and values, then the next ID), not the nested arrays Redis sends.
 - **Streams written by earlier versions** may hold IDs that are not `<ms>-<seq>`, or that are out of order, because `XADD` used to store any text as an ID. They stay as they are on disk and remain readable. `XLEN` counts every entry. `XRANGE key - +` returns every entry: first the entries whose ID does not parse, in the order they were added, then the others in ascending numeric order, each with the ID text it was stored with. With any other bounds only entries whose ID parses are returned. For `XADD`, the last ID of such a stream is the greatest ID that parses among its entries, or `0-0` if none does.
+- **`HSCAN key cursor [COUNT n]`**, **`SSCAN key cursor [COUNT n]`** and **`ZSCAN key cursor [COUNT n]`** read a hash, set or sorted set a part at a time. Start with the cursor `0`; each reply carries the cursor for the next call, and the cursor `0` in a reply means the walk is finished.
+  - **Reply.** A two-element array, as in Redis: the next cursor as a string, then an array of the elements. `HSCAN` returns fields and values alternating, `SSCAN` members, `ZSCAN` members and scores alternating, the score printed as `ZSCORE` prints it. A key that does not exist gives the cursor `0` and an empty array; a key of another type is a `WRONGTYPE` error. In the line protocol the cursor is the first line and each item follows on a line of its own; when there are no items the second line is `(empty array)`.
+  - **Order and `COUNT`.** Elements come in ascending byte order of the field or member (for `ZSCAN` too: not in score order). A call returns exactly `COUNT` elements (default 10, from 1 to 10000; anything else is `Protocol error: Invalid count`) unless fewer remain, and the call that returns the last element replies with the cursor `0`, so no empty call follows.
+  - **`MATCH` is not supported**, and neither is any other option (`NOVALUES`, `NOSCORES`). A call with one is refused with an error that names the option (`Protocol error: HSCAN does not support the MATCH option (filtering by pattern is not implemented); only COUNT is supported`); it is never ignored, because a client that asked for a pattern would otherwise get every element. Filter in the client.
+  - **Cursors.** The server keeps no state for a walk. A cursor other than `0` is a decimal number that names the last element returned: the number whose bytes are `01` followed by the bytes of that field or member (after the member `bob` it is `23228258`, which is `0x01626f62`). A call returns the elements strictly after that member. A cursor therefore stays valid for as long as you keep it, across restarts and in both storage formats; used with another key it means the same place in that key's collection, and after the key was deleted and created again the walk simply continues in the new collection (or gets `WRONGTYPE` if the type changed). Anything that is not `0` or such a number, in its plain decimal form, is `Protocol error: Invalid cursor`. The cursor and `COUNT` are checked before the key is looked at.
+  - **While the collection changes.** An element that is in the collection from the first call of a walk to the last is returned exactly once. One that is added or removed during the walk is returned once or not at all. Nothing is returned twice, and every walk ends. A value or score is the one stored when its element is reached.
+  - **Cursor size.** The number grows with the member it names, about 2.4 digits per byte. It fits in an unsigned 64-bit integer only when that member is at most 7 bytes long. Clients that treat the cursor as text, or as an integer of any size as `redis-py` does, are not affected; a client that parses it into a 64-bit integer fails on a longer member. Tested with `redis-py` 8.2.1: `hscan()`, `sscan()`, `zscan()` and the iterators `hscan_iter()`, `sscan_iter()` and `zscan_iter()` work in both storage formats, as long as `match` and `no_values` are not passed. A call never ends on a field or member longer than 1024 bytes: it returns more than `COUNT` elements, up to the next one that is short enough or to the end. A cursor is therefore at most 2467 digits long.
+  - **Cost.** In storage format 2, a call on a collection stored per element reads only the `COUNT` elements it returns and one more, whatever the size of the collection. In storage format 1, and for a small format-2 collection stored in one record, every call reads the whole collection to find its `COUNT` elements, so a full walk of a large format-1 collection costs far more than one `HGETALL`, `SMEMBERS` or `ZRANGE` (measured: 5 to 15 seconds against 5 to 27 milliseconds for 100,000 elements with `COUNT 100`, where format 2 takes 13 to 19 milliseconds for the same walk); there the commands bound the size of a reply, not the work, and a large `COUNT` is the better choice.
 - **`DEL`** counts each key once: `DEL a a` replies `1` when `a` existed. **`EXISTS`** counts every mention, as in Redis: `EXISTS a a` replies `2`.
 - **`ZADD`** refuses a NaN score with `ERR value is not a valid float` and adds nothing. `inf` and `-inf` are accepted. A sorted set that already holds a NaN score, stored by an earlier version through the embedded API, stays readable; the score prints as `NaN`.
 - **Expiry.** There is no `EXPIRE`, `TTL` or `SET ... EX`. Keys live until deleted. `SET` takes a key and a value and no options.
@@ -685,6 +736,8 @@ The tests behind the `c_parser` and `memory_pool` features share global allocato
 cargo test --features memory_pool -- --test-threads=1
 ```
 
+`tests/differential_test.rs` runs the same seeded stream of random commands against two storage engines (format 1 and format 2, and format 2 under each combination of its settings) and fails on the first reply that differs. `DISKDB_DIFF_SEED`, `DISKDB_DIFF_STEPS` and `DISKDB_DIFF_EXTRA_SEEDS` choose the seed, the length and the number of extra seeds; a longer run is `DISKDB_DIFF_EXTRA_SEEDS=20 DISKDB_DIFF_STEPS=6000 cargo test --test differential_test`. The measurements in `tests/v2_bench.rs` and `tests/v2_tuning_bench.rs` are ignored by default and are run with `--release -- --ignored --nocapture --test-threads=1`.
+
 The TLS tests in `tests/tls_test.rs` generate a throwaway certificate and need the `openssl` command-line tool on `PATH`.
 
 CI builds and runs all of the above on Linux x86_64 and aarch64. The `io_uring` feature is not built in CI and is untested.
@@ -694,7 +747,7 @@ See [TESTING_GUIDE.md](TESTING_GUIDE.md) for more detail.
 ## Limitations
 
 - **No multi-command transactions.** Each command is atomic for its own key, but there is no way to group several commands.
-- **Collections are stored as one value.** Each list, set, hash, sorted set or stream is read and rewritten in full on every change, so the cost of an update grows with the size of the collection.
+- **Collections are stored as one value by default.** In storage format 1, the default, each list, set, hash, sorted set or stream is read and rewritten in full on every change, so the cost of an update grows with the size of the collection. Storage format 2 stores large collections one record per entry and removes that cost, but it is experimental and opt-in, takes more disk space for large lists and sorted sets, and has costs of its own (see [Storage format version](#storage-format-version)).
 - **Authentication is one shared password.** There are no users, roles or per-command permissions, failed attempts are limited per connection only, and without TLS the password crosses the network in clear text (see [Authentication](#authentication)). With no password set, which is the default, any local user can connect to the loopback port and read, change and back up all data; set a password, or use a [Unix socket](#unix-socket) with `DISKDB_TCP=off` to restrict access to one user or group.
 - **No expiry or replication.** Backups are manual: `BACKUP` takes a snapshot, but nothing schedules, rotates or prunes them.
 - **Values must be valid UTF-8.** Keys, values, fields and members are stored as text; arbitrary bytes are refused. Over RESP they may contain any characters, including spaces and line breaks, and one request may be up to 64 MiB (`DISKDB_MAX_REQUEST_BYTES`).
@@ -714,6 +767,7 @@ Changes that alter the reply to a request that earlier versions accepted. Stored
 
 No dates are attached to these. Roughly in priority order:
 
+- Storage format 2 as the default for new databases, once its layout is frozen and its remaining costs are settled
 - Binary-safe values, and Redis-shaped replies and options where they differ today (`XRANGE`, multi-field `HSET`, `SET` options)
 - Key expiry (`EXPIRE`, `TTL`)
 - Key iteration (`SCAN`), `MGET`/`MSET` and JSON path queries

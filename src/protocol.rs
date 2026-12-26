@@ -27,6 +27,9 @@ pub enum Request {
     SMembers { key: String },
     SIsMember { key: String, member: String },
     SCard { key: String },
+    /// `SSCAN key cursor [COUNT n]`: the next members after the cursor, in
+    /// ascending order. See [`crate::scan`].
+    SScan { key: String, cursor: String, count: Option<usize> },
     
     // Hash operations
     HSet { key: String, field: String, value: String },
@@ -34,6 +37,9 @@ pub enum Request {
     HDel { key: String, fields: Vec<String> },
     HGetAll { key: String },
     HExists { key: String, field: String },
+    /// `HSCAN key cursor [COUNT n]`: the next fields and values after the
+    /// cursor, in ascending field order. See [`crate::scan`].
+    HScan { key: String, cursor: String, count: Option<usize> },
     
     // Sorted Set operations
     ZAdd { key: String, members: Vec<(f64, String)> },
@@ -41,6 +47,9 @@ pub enum Request {
     ZRange { key: String, start: i64, stop: i64, with_scores: bool },
     ZScore { key: String, member: String },
     ZCard { key: String },
+    /// `ZSCAN key cursor [COUNT n]`: the next members and scores after the
+    /// cursor, in ascending member order. See [`crate::scan`].
+    ZScan { key: String, cursor: String, count: Option<usize> },
     
     // JSON operations
     JsonSet { key: String, path: String, value: String },
@@ -146,6 +155,14 @@ impl Request {
         fn with(head: &[&str], tail: &[String]) -> Vec<String> {
             head.iter().map(|s| s.to_string()).chain(tail.iter().cloned()).collect()
         }
+        fn scan_args(name: &str, key: &str, cursor: &str, count: &Option<usize>) -> Vec<String> {
+            let mut args = with(&[name, key, cursor], &[]);
+            if let Some(count) = count {
+                args.push("COUNT".to_string());
+                args.push(count.to_string());
+            }
+            args
+        }
         match self {
             Request::Get { key } => with(&["GET", key], &[]),
             Request::Set { key, value } => with(&["SET", key, value], &[]),
@@ -191,6 +208,9 @@ impl Request {
                 args
             }
             Request::ZCard { key } => with(&["ZCARD", key], &[]),
+            Request::HScan { key, cursor, count } => scan_args("HSCAN", key, cursor, count),
+            Request::SScan { key, cursor, count } => scan_args("SSCAN", key, cursor, count),
+            Request::ZScan { key, cursor, count } => scan_args("ZSCAN", key, cursor, count),
             Request::JsonSet { key, path, value } => with(&["JSON.SET", key, path, value], &[]),
             Request::JsonGet { key, path } => with(&["JSON.GET", key, path], &[]),
             Request::JsonDel { key, path } => with(&["JSON.DEL", key, path], &[]),
@@ -584,6 +604,37 @@ impl Request {
                 Ok(Request::ZCard { key: take(&mut parts, 1) })
             }
             
+            // Cursor commands: `<name> key cursor [COUNT n]`. The cursor and
+            // the count are checked here, so a bad one is a protocol error;
+            // the executor checks them again for requests built directly.
+            name @ ("HSCAN" | "SSCAN" | "ZSCAN") => {
+                use crate::scan;
+                if parts.len() < 3 {
+                    return Err(DiskDBError::Protocol(format!("{} requires a key, a cursor and an optional COUNT n", name)));
+                }
+                let mut count = None;
+                let mut next = 3;
+                while next < parts.len() {
+                    if !parts[next].eq_ignore_ascii_case("COUNT") {
+                        return Err(DiskDBError::Protocol(scan::unsupported_option(name, &parts[next])));
+                    }
+                    let Some(value) = parts.get(next + 1) else {
+                        return Err(DiskDBError::Protocol(format!("{} COUNT requires a number", name)));
+                    };
+                    count = Some(value.parse::<usize>()
+                        .map_err(|_| DiskDBError::Protocol(scan::INVALID_COUNT.to_string()))?);
+                    next += 2;
+                }
+                scan::arguments(&parts[2], count).map_err(|message| DiskDBError::Protocol(message.to_string()))?;
+                let key = take(&mut parts, 1);
+                let cursor = take(&mut parts, 2);
+                Ok(match name {
+                    "HSCAN" => Request::HScan { key, cursor, count },
+                    "SSCAN" => Request::SScan { key, cursor, count },
+                    _ => Request::ZScan { key, cursor, count },
+                })
+            }
+
             // JSON operations
             "JSON.SET" => {
                 if parts.len() < 4 {

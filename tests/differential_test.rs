@@ -2,16 +2,28 @@
 //! pseudo-random stream of commands, and every reply and the final state must
 //! be identical.
 //!
-//! Both sides are format 1 for now, which proves the generator, the clock and
-//! the comparison before there is a second storage format to blame. When a
-//! second format exists, give one side its `EngineSpec` (see [`format1`]).
+//! `format1_matches_format2` compares storage format 1 with storage format 2,
+//! twice per seed: once with format 2's default inline thresholds and once
+//! with tiny ones, so that sets and hashes keep changing to the per-element
+//! encoding, emptying, being torn down and being created again. After every
+//! audit and every reopen the format-2 database is also run through its
+//! consistency checker (the `verify` hook of [`EngineSpec`]).
+//! The cursor commands (`HSCAN`, `SSCAN`, `ZSCAN`) are compared exactly,
+//! cursor included: both formats walk a collection in the same order and end
+//! each call at the same element. Every generated one is followed to the end
+//! of its walk, every audit walks every key with each of them, and a whole
+//! walk must return exactly what one read of the collection returns
+//! ([`Harness::walk`]).
+//! `format1_matches_format1` runs the same commands on two format-1
+//! databases: it is the control that proves the generator, the clock and the
+//! comparison, and it checks that the generator still covers what it should.
 //!
 //! A failure prints the seed, the index of the failing command, the command,
 //! both replies and the commands before it. To replay one seed:
 //!
 //! ```text
 //! DISKDB_DIFF_SEED=<seed> cargo test --offline --test differential_test \
-//!     format1_matches_format1 -- --nocapture
+//!     format1_matches_format2 -- --nocapture
 //! ```
 //!
 //! Environment:
@@ -19,9 +31,16 @@
 //! | Variable | Meaning |
 //! |---|---|
 //! | `DISKDB_DIFF_SEED` | Run only this seed (decimal or `0x` hex). |
-//! | `DISKDB_DIFF_STEPS` | Commands per seed (default 2000). |
+//! | `DISKDB_DIFF_STEPS` | Commands per seed (default 3000). |
 //! | `DISKDB_DIFF_EXTRA_SEEDS` | Run this many more seeds after the fixed ones. |
-//! | `DISKDB_DIFF_ORDER` | `any` (default) or `exact`; see [`ReplyOrder`]. |
+//! | `DISKDB_DIFF_ORDER` | `any` (default) or `exact`; see [`ReplyOrder`]. Only for `format1_matches_format1`. |
+//!
+//! `format1_matches_format2` runs format 2 with its default settings
+//! (`Format2Tuning::default()`). The two
+//! `format1_matches_format2_under_every_setting_*` tests run it with no
+//! settings, with each setting switched the other way, and with settings
+//! that change at every reopen, on one seed per variant; with
+//! `DISKDB_DIFF_EXTRA_SEEDS=n` on `1 + n / 10` seeds per variant.
 //!
 //! The command stream is a pure function of the seed: it never looks at a
 //! reply, and command `i` is the same however many steps are run.
@@ -32,16 +51,21 @@ use diskdb::commands::CommandExecutor;
 use diskdb::config::SyncMode;
 use diskdb::data_types::{parse_stream_range, DataType, XAddId};
 use diskdb::protocol::{Request, Response};
+use diskdb::scan::{self, cursor_after, Position};
 use diskdb::storage::engine::{CommandEngine, EngineContext};
 use diskdb::storage::format::{FormatMarker, FORMAT_MARKER_KEY};
-use diskdb::storage::rocksdb_storage::{RocksDBStorage, StorageOptions};
+use diskdb::storage::rocksdb_storage::{Format2Tuning, RocksDBStorage, StorageOptions};
+use diskdb::storage::v2::cid::encode_next_cid;
+use diskdb::storage::v2::header::{per_element_record, CountedBody, Header, PerElementBody, ValueType};
+use diskdb::storage::v2::keys::{self, KeyClass};
+use diskdb::storage::v2::{EngineCounters, DEFAULT_INLINE_MAX_BYTES, DEFAULT_INLINE_MAX_ENTRIES};
 use diskdb::storage::Storage;
 use diskdb::{Password, Result};
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use tempfile::TempDir;
 
 // ---------------------------------------------------------------------------
@@ -51,7 +75,7 @@ use tempfile::TempDir;
 /// Seeds of the default run. Even and odd seeds use different stream
 /// grammars (see [`StreamGrammar`]), so keep both kinds.
 const DEFAULT_SEEDS: [u64; 6] = [1, 2, 3, 4, 0xD15C_DB, 20_260_101];
-const DEFAULT_STEPS: usize = 2000;
+const DEFAULT_STEPS: usize = 3000;
 /// A full comparison of every key happens after this many commands.
 const AUDIT_EVERY: usize = 250;
 /// Both databases are closed and reopened after this many commands.
@@ -68,6 +92,12 @@ enum ReplyOrder {
     /// The replies must be identical, order included. Two format-1 databases
     /// fail this: their order is the iteration order of a hash table.
     Exact,
+    /// The right-hand engine must return the elements in ascending byte
+    /// order, exactly as it replies; the left-hand engine may return them in
+    /// any order, and the two are compared as sets. For format 1 on the left
+    /// and format 2 on the right: format 2 promises sorted replies, format 1
+    /// promises no order.
+    SortedOnRight,
 }
 
 /// What counts as "the same reply". Everything not named here is always
@@ -93,6 +123,13 @@ impl Comparison {
         set_member_order: ReplyOrder::Exact,
         hash_field_order: ReplyOrder::Exact,
         stream_field_order: ReplyOrder::Exact,
+    };
+
+    /// What format 2 promises when it is the right-hand side.
+    const SORTED_ON_RIGHT: Comparison = Comparison {
+        set_member_order: ReplyOrder::SortedOnRight,
+        hash_field_order: ReplyOrder::SortedOnRight,
+        stream_field_order: ReplyOrder::SortedOnRight,
     };
 
     fn from_env() -> Comparison {
@@ -150,11 +187,22 @@ struct RunConfig {
     steps: usize,
     comparison: Comparison,
     generator: GeneratorOptions,
+    /// Whether a generated `HSCAN`, `SSCAN` or `ZSCAN` is followed to the
+    /// end of its walk (see [`Harness::walk`]). The follow-up calls are not
+    /// generated commands, so a test that counts the requests an engine
+    /// sees switches this off.
+    follow_walks: bool,
 }
 
 impl RunConfig {
     fn new(seed: u64, steps: usize) -> RunConfig {
-        RunConfig { seed, steps, comparison: Comparison::ANY_ORDER, generator: GeneratorOptions::default() }
+        RunConfig {
+            seed,
+            steps,
+            comparison: Comparison::ANY_ORDER,
+            generator: GeneratorOptions::default(),
+            follow_walks: true,
+        }
     }
 }
 
@@ -212,7 +260,13 @@ impl Rng {
 /// that hold another type. Includes the empty key and keys with a space, a
 /// line break, an interior NUL and multi-byte characters, none of which the
 /// line protocol could carry.
-const KEYS: [&str; 12] = ["k0", "k1", "k2", "k3", "k4", "k5", "k6", "", "k sp", "k\r\nlf", "k\0nul", "ключ"];
+const KEYS: [&str; 15] =
+    ["k0", "k1", "k2", "k3", "k4", "k5", "k6", "", "k sp", "k\r\nlf", "k\0nul", "ключ", "c0", "c1", "c2"];
+
+/// The keys that short-lived collections are mostly made at (see
+/// [`Op::Churn`]). They are among [`KEYS`], so every other command reaches
+/// them too.
+const CHURN_KEYS: [&str; 3] = ["c0", "c1", "c2"];
 
 /// Keys in the reserved namespace. Every command must refuse them.
 const RESERVED_KEYS: [&str; 3] = ["\0", "\0reserved", "\0diskdb\0format"];
@@ -301,6 +355,15 @@ const JSON_VALID: &[&str] = &[
 const JSON_INVALID: &[&str] = &["", "{", "nope", "{\"a\":}", "[1,", "1e400", "{'a':1}", "\"nul\0\"", "1 2"];
 const JSON_PATHS: &[&str] = &["$", "$", "$", ".", ".", "$.a", "", "$$", "a", " $"];
 
+/// Cursors that no scan ever replied with, most of them invalid. `1` (after
+/// the empty member), `256` (after a NUL), 2^64 and 2^128 (after eight and
+/// sixteen NULs) are valid.
+const ODD_CURSORS: &[&str] = &[
+    "", "00", "01", "-1", "+1", " 0", "0 ", "abc", "1626f62", "0x1", "1e3", "2", "255", "511", "512", "1", "256",
+    "18446744073709551615", "18446744073709551616", "340282366920938463463374607431768211456",
+    "99999999999999999999999999999999",
+];
+
 /// Stream field names. All start with `f`; see [`StreamGrammar`].
 const STREAM_FIELDS: &[&str] = &["f0", "f1", "f2", "f3", "f", "f sp", "f\r\n", "f\0x", "fé"];
 
@@ -315,6 +378,7 @@ enum Op {
     SAdd, SRem, SMembers, SIsMember, SCard,
     HSet, HGet, HDel, HGetAll, HExists,
     ZAdd, ZRem, ZRange, ZScore, ZCard,
+    HScan, SScan, ZScan,
     JsonSet, JsonGet, JsonDel,
     XAdd, XRange, XLen,
     Type, Del, Exists, Ping, Echo, FlushDb, Info, Backup, Auth, Quit, Hello, Select, Client, CommandInfo,
@@ -324,6 +388,11 @@ enum Op {
     Burst,
     /// Pops or removals until a collection is probably empty.
     Drain,
+    /// The short life of one small collection: made from nothing, grown by
+    /// a few commands, read, and then emptied, deleted, overwritten or
+    /// left. With small inline thresholds each of these crosses into the
+    /// per-element encoding and out of it again.
+    Churn,
 }
 
 /// How often each operation is chosen, relative to the others.
@@ -333,12 +402,13 @@ const WEIGHTS: &[(u32, Op)] = &[
     (7, Op::SAdd), (4, Op::SRem), (3, Op::SMembers), (3, Op::SIsMember), (2, Op::SCard),
     (8, Op::HSet), (3, Op::HGet), (4, Op::HDel), (3, Op::HGetAll), (2, Op::HExists),
     (7, Op::ZAdd), (4, Op::ZRem), (5, Op::ZRange), (3, Op::ZScore), (2, Op::ZCard),
+    (8, Op::HScan), (8, Op::SScan), (8, Op::ZScan),
     (4, Op::JsonSet), (3, Op::JsonGet), (2, Op::JsonDel),
     (8, Op::XAdd), (5, Op::XRange), (2, Op::XLen),
     (3, Op::Type), (4, Op::Del), (3, Op::Exists),
     (1, Op::Ping), (1, Op::Echo), (1, Op::FlushDb), (1, Op::Info), (1, Op::Backup), (1, Op::Auth),
     (1, Op::Quit), (1, Op::Hello), (1, Op::Select), (1, Op::Client), (1, Op::CommandInfo),
-    (3, Op::Burst), (2, Op::Drain),
+    (3, Op::Burst), (2, Op::Drain), (24, Op::Churn),
 ];
 
 /// One generated command and the time the clock shows when it runs.
@@ -522,6 +592,38 @@ impl Generator {
         }
     }
 
+    /// One call of a cursor command: mostly the start of a walk; otherwise
+    /// a cursor after some member that may or may not be there (what a walk
+    /// holds after the collection changed, or was replaced, under it), or a
+    /// cursor that is none. The count is sometimes out of range.
+    fn scan(&mut self, kind: ScanKind) -> Request {
+        let key = self.key(kind.key_kind());
+        let cursor = match self.rng.below(100) {
+            0..=59 => "0".to_string(),
+            // The long tokens are longer than a cursor may name.
+            60..=84 => cursor_after(self.token().as_bytes()),
+            85..=86 => "7".repeat(*self.rng.pick(&[100, 2467, 2468, 30_000])),
+            _ => self.rng.pick(ODD_CURSORS).to_string(),
+        };
+        let count = match self.rng.below(22) {
+            0..=6 => None,
+            7..=8 => Some(1),
+            9 => Some(2),
+            10..=11 => Some(3),
+            12 => Some(5),
+            13 => Some(7),
+            14 => Some(10),
+            15 => Some(50),
+            16 => Some(100),
+            17 => Some(129),
+            18 => Some(10_000),
+            19 => Some(0),
+            20 => Some(10_001),
+            _ => Some(usize::MAX),
+        };
+        kind.request(&key, &cursor, count)
+    }
+
     fn stream_fields(&mut self) -> Vec<(String, String)> {
         let count = self.rng.between(1, 4);
         let mut fields: Vec<(String, String)> = Vec::new();
@@ -618,6 +720,10 @@ impl Generator {
     /// can be used again.
     fn id_exhaustion(&mut self) {
         let key = self.rng.pick(&preferred_keys(Kind::Stream)).to_string();
+        self.id_exhaustion_on(key);
+    }
+
+    fn id_exhaustion_on(&mut self, key: String) {
         let ids: &[&str] = match self.rng.below(3) {
             0 => &["18446744073709551615-18446744073709551614", "*", "*", "18446744073709551615-*", "5-5"],
             1 => &["18446744073709551615-18446744073709551615", "*", "0-0", "abc"],
@@ -723,6 +829,10 @@ impl Generator {
             Op::ZScore => Request::ZScore { key: self.key(Kind::Zset), member: self.token() },
             Op::ZCard => Request::ZCard { key: self.key(Kind::Zset) },
 
+            Op::HScan => self.scan(ScanKind::Hash),
+            Op::SScan => self.scan(ScanKind::Set),
+            Op::ZScan => self.scan(ScanKind::Zset),
+
             Op::JsonSet => {
                 let value = if self.rng.chance(1, 6) { self.rng.pick(JSON_INVALID) } else { self.rng.pick(JSON_VALID) };
                 Request::JsonSet {
@@ -796,6 +906,7 @@ impl Generator {
             },
             Op::Burst => return self.burst(),
             Op::Drain => return self.drain(),
+            Op::Churn => return self.churn(),
         };
         self.enqueue(request);
     }
@@ -865,6 +976,166 @@ impl Generator {
                 1 => format!("{}-0", first_ms + count / 2),
                 _ => format!("{}-{}", first_ms, count / 2),
             });
+        }
+    }
+
+    fn churn(&mut self) {
+        let kind = *self.rng.pick(&[Kind::List, Kind::Set, Kind::Hash, Kind::Zset, Kind::Stream]);
+        // Mostly one of a few keys of their own, which every type of
+        // collection takes turns at; sometimes any key, so that the
+        // collection replaces whatever is there, a big one included.
+        let key = if self.rng.chance(4, 5) {
+            self.rng.pick(&CHURN_KEYS).to_string()
+        } else {
+            self.rng.pick(&KEYS).to_string()
+        };
+        // Start from nothing: by DEL, or by SET and DEL so that a string is
+        // what gets replaced, or not at all (then the key may hold another
+        // type and every command of the cycle is refused).
+        match self.rng.below(10) {
+            0..=5 => self.enqueue(Request::Del { keys: vec![key.clone()] }),
+            6..=7 => {
+                let value = self.token();
+                self.enqueue(Request::Set { key: key.clone(), value });
+                self.enqueue(Request::Del { keys: vec![key.clone()] });
+            }
+            _ => {}
+        }
+        // Grow it by a few commands of one to three elements each. The
+        // names are the plain tokens, from a random place on. One cycle in
+        // four is of long elements instead, of which two or three are more
+        // than 4096 bytes together: enough for the per-element encoding
+        // with the default thresholds too.
+        let first = self.rng.below(PLAIN_TOKENS);
+        let long = self.rng.chance(1, 4);
+        let mut names: Vec<String> = Vec::new();
+        let mut pushed = 0;
+        for _ in 0..self.rng.between(1, 5) {
+            let mut batch: Vec<String> = Vec::new();
+            for _ in 0..self.rng.between(1, 3) {
+                let name = if long {
+                    let at = first as usize + names.len();
+                    long_token(LONG_SIZES[2 + at % 4], LONG_VARIANTS[(at / 4) % 3])
+                } else if self.rng.chance(1, 8) {
+                    self.token()
+                } else {
+                    format!("m{}", (first + names.len() as u64) % PLAIN_TOKENS)
+                };
+                names.push(name.clone());
+                batch.push(name);
+            }
+            pushed += batch.len();
+            let key = key.clone();
+            match kind {
+                Kind::List => {
+                    let at_head = self.rng.chance(1, 2);
+                    self.enqueue(if at_head { Request::LPush { key, values: batch } } else { Request::RPush { key, values: batch } });
+                }
+                Kind::Set => self.enqueue(Request::SAdd { key, members: batch }),
+                Kind::Hash => {
+                    for field in batch {
+                        let value = self.token();
+                        self.enqueue(Request::HSet { key: key.clone(), field, value });
+                    }
+                }
+                Kind::Zset => {
+                    let members = batch.into_iter().map(|member| (self.score(), member)).collect();
+                    self.enqueue(Request::ZAdd { key, members });
+                }
+                Kind::Stream => {
+                    for _ in batch {
+                        self.queue.push_back(Queued::XAddNow { key: key.clone() });
+                    }
+                }
+                Kind::Str | Kind::Json => unreachable!("only collections are churned"),
+            }
+        }
+        // Look at it.
+        let probe = self.rng.pick(&names).clone();
+        let read = match kind {
+            Kind::List => Request::LRange { key: key.clone(), start: 0, stop: -1 },
+            Kind::Set => match self.rng.below(4) {
+                0 => Request::SMembers { key: key.clone() },
+                1 => Request::SCard { key: key.clone() },
+                2 => ScanKind::Set.request(&key, "0", Some(1 + self.rng.below(3) as usize)),
+                _ => Request::SIsMember { key: key.clone(), member: probe },
+            },
+            Kind::Hash => match self.rng.below(4) {
+                0 => Request::HGetAll { key: key.clone() },
+                1 => Request::HGet { key: key.clone(), field: probe },
+                2 => ScanKind::Hash.request(&key, "0", Some(1 + self.rng.below(3) as usize)),
+                _ => Request::HExists { key: key.clone(), field: probe },
+            },
+            Kind::Zset => match self.rng.below(3) {
+                0 => ScanKind::Zset.request(&key, "0", Some(1 + self.rng.below(3) as usize)),
+                _ => Request::ZRange { key: key.clone(), start: 0, stop: -1, with_scores: true },
+            },
+            Kind::Stream => Request::XLen { key: key.clone() },
+            Kind::Str | Kind::Json => unreachable!("only collections are churned"),
+        };
+        self.enqueue(read);
+        // End it: remove every element it was given (all at once, or one
+        // command per element), remove some, delete it, overwrite it with
+        // a string, or leave it for other commands to find.
+        match self.rng.below(10) {
+            0..=3 => {
+                let one_by_one = self.rng.chance(1, 2);
+                let chunks: Vec<Vec<String>> = match (kind, one_by_one) {
+                    (Kind::List, _) => (0..pushed).map(|_| Vec::new()).collect(),
+                    (_, true) => names.iter().map(|name| vec![name.clone()]).collect(),
+                    (_, false) => vec![names.clone()],
+                };
+                for (index, chunk) in chunks.into_iter().enumerate() {
+                    let key = key.clone();
+                    self.enqueue(match kind {
+                        Kind::List if index % 2 == 0 => Request::LPop { key },
+                        Kind::List => Request::RPop { key },
+                        Kind::Set => Request::SRem { key, members: chunk },
+                        Kind::Hash => Request::HDel { key, fields: chunk },
+                        Kind::Zset => Request::ZRem { key, members: chunk },
+                        // Nothing removes one stream entry.
+                        Kind::Stream => Request::Del { keys: vec![key] },
+                        Kind::Str | Kind::Json => unreachable!("only collections are churned"),
+                    });
+                    if kind == Kind::Stream {
+                        break;
+                    }
+                }
+                // Half the time start the next one at once: it is inline
+                // again, whatever the one before it was.
+                if self.rng.chance(1, 2) {
+                    let key = key.clone();
+                    let name = self.token();
+                    self.enqueue(match kind {
+                        Kind::List => Request::RPush { key, values: vec![name] },
+                        Kind::Set => Request::SAdd { key, members: vec![name] },
+                        Kind::Hash => Request::HSet { key, field: name, value: "again".to_string() },
+                        Kind::Zset => Request::ZAdd { key, members: vec![(1.0, name)] },
+                        Kind::Stream => Request::XLen { key },
+                        Kind::Str | Kind::Json => unreachable!("only collections are churned"),
+                    });
+                }
+            }
+            4 => {
+                let some: Vec<String> = names.iter().take(names.len().div_ceil(2)).cloned().collect();
+                let key = key.clone();
+                self.enqueue(match kind {
+                    Kind::List => Request::LPop { key },
+                    Kind::Set => Request::SRem { key, members: some },
+                    Kind::Hash => Request::HDel { key, fields: some },
+                    Kind::Zset => Request::ZRem { key, members: some },
+                    Kind::Stream => Request::XLen { key },
+                    Kind::Str | Kind::Json => unreachable!("only collections are churned"),
+                });
+            }
+            5..=6 => self.enqueue(Request::Del { keys: vec![key] }),
+            7 => {
+                let value = self.string_value();
+                self.enqueue(Request::Set { key, value });
+            }
+            // A stream that is certainly a stream: run it out of IDs.
+            8 if kind == Kind::Stream => self.id_exhaustion_on(key),
+            _ => {}
         }
     }
 
@@ -944,6 +1215,9 @@ fn command_name(request: &Request) -> &'static str {
         Request::ZRange { .. } => "ZRANGE",
         Request::ZScore { .. } => "ZSCORE",
         Request::ZCard { .. } => "ZCARD",
+        Request::HScan { .. } => "HSCAN",
+        Request::SScan { .. } => "SSCAN",
+        Request::ZScan { .. } => "ZSCAN",
         Request::JsonSet { .. } => "JSON.SET",
         Request::JsonGet { .. } => "JSON.GET",
         Request::JsonDel { .. } => "JSON.DEL",
@@ -968,12 +1242,147 @@ fn command_name(request: &Request) -> &'static str {
 }
 
 /// Every command the executor implements.
-const ALL_COMMANDS: [&str; 48] = [
+const ALL_COMMANDS: [&str; 51] = [
     "GET", "SET", "INCR", "DECR", "INCRBY", "DECRBY", "APPEND", "LPUSH", "RPUSH", "LPOP", "RPOP", "LRANGE", "LLEN",
     "SADD", "SREM", "SMEMBERS", "SISMEMBER", "SCARD", "HSET", "HGET", "HDEL", "HGETALL", "HEXISTS", "ZADD", "ZREM",
-    "ZRANGE", "ZSCORE", "ZCARD", "JSON.SET", "JSON.GET", "JSON.DEL", "XADD", "XRANGE", "XLEN", "TYPE", "DEL",
+    "ZRANGE", "ZSCORE", "ZCARD", "HSCAN", "SSCAN", "ZSCAN", "JSON.SET", "JSON.GET", "JSON.DEL", "XADD", "XRANGE", "XLEN", "TYPE", "DEL",
     "EXISTS", "PING", "ECHO", "FLUSHDB", "INFO", "BACKUP", "AUTH", "QUIT", "HELLO", "SELECT", "CLIENT", "COMMAND",
 ];
+
+// ---------------------------------------------------------------------------
+// Cursor commands
+// ---------------------------------------------------------------------------
+
+/// The three collection types that have a cursor command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScanKind {
+    Hash,
+    Set,
+    Zset,
+}
+
+impl ScanKind {
+    const ALL: [ScanKind; 3] = [ScanKind::Hash, ScanKind::Set, ScanKind::Zset];
+
+    fn key_kind(self) -> Kind {
+        match self {
+            ScanKind::Hash => Kind::Hash,
+            ScanKind::Set => Kind::Set,
+            ScanKind::Zset => Kind::Zset,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            ScanKind::Hash => "hash",
+            ScanKind::Set => "set",
+            ScanKind::Zset => "zset",
+        }
+    }
+
+    /// Reply items per element: a set's members come alone, a hash's fields
+    /// with their values and a sorted set's members with their scores.
+    fn width(self) -> usize {
+        match self {
+            ScanKind::Set => 1,
+            ScanKind::Hash | ScanKind::Zset => 2,
+        }
+    }
+
+    fn request(self, key: &str, cursor: &str, count: Option<usize>) -> Request {
+        let (key, cursor) = (key.to_string(), cursor.to_string());
+        match self {
+            ScanKind::Hash => Request::HScan { key, cursor, count },
+            ScanKind::Set => Request::SScan { key, cursor, count },
+            ScanKind::Zset => Request::ZScan { key, cursor, count },
+        }
+    }
+
+    /// The command that reads the whole collection at once.
+    fn full_read(self, key: &str) -> Request {
+        let key = key.to_string();
+        match self {
+            ScanKind::Hash => Request::HGetAll { key },
+            ScanKind::Set => Request::SMembers { key },
+            ScanKind::Zset => Request::ZRange { key, start: 0, stop: -1, with_scores: true },
+        }
+    }
+
+    /// The reply of [`ScanKind::full_read`] as a complete walk returns the
+    /// same elements: in ascending order of field or member.
+    fn in_walk_order(self, full_read: Response) -> Response {
+        match self {
+            ScanKind::Set => sorted_members(full_read),
+            // Fields and members are unique, so sorting the pairs sorts by them.
+            ScanKind::Hash | ScanKind::Zset => sorted_pairs(full_read),
+        }
+    }
+}
+
+/// The parts of a cursor command.
+fn scan_parts(request: &Request) -> Option<(ScanKind, &str, &str, Option<usize>)> {
+    match request {
+        Request::HScan { key, cursor, count } => Some((ScanKind::Hash, key, cursor, *count)),
+        Request::SScan { key, cursor, count } => Some((ScanKind::Set, key, cursor, *count)),
+        Request::ZScan { key, cursor, count } => Some((ScanKind::Zset, key, cursor, *count)),
+        _ => None,
+    }
+}
+
+/// The cursor and the flat elements of a cursor command's reply, which must
+/// be `[cursor, [elements...]]` with every item a string. `None` for
+/// anything else, an error reply included.
+fn scan_reply(reply: &Response) -> Option<(String, Vec<String>)> {
+    let Response::Array(parts) = reply else {
+        return None;
+    };
+    match parts.as_slice() {
+        [Response::String(Some(cursor)), elements @ Response::Array(_)] => {
+            Some((cursor.clone(), string_items(elements.clone()).ok()?))
+        }
+        _ => None,
+    }
+}
+
+/// What is wrong with one call of a walk, by the rules of `diskdb::scan`:
+/// `elements` came back with the cursor `next` for a call that asked for
+/// `count` elements after `after`.
+fn page_fault(kind: ScanKind, count: usize, after: Option<&[u8]>, next: &str, elements: &[String]) -> Option<String> {
+    if !elements.len().is_multiple_of(kind.width()) {
+        return Some(format!("{} items cannot be whole elements", elements.len()));
+    }
+    let members: Vec<&[u8]> = elements.iter().step_by(kind.width()).map(|member| member.as_bytes()).collect();
+    if let (Some(after), Some(first)) = (after, members.first()) {
+        if *first <= after {
+            return Some(format!("{:?} is not after the cursor's position", String::from_utf8_lossy(first)));
+        }
+    }
+    if let Some(pair) = members.windows(2).find(|pair| pair[0] >= pair[1]) {
+        return Some(format!("{:?} is not after {:?}", String::from_utf8_lossy(pair[1]), String::from_utf8_lossy(pair[0])));
+    }
+    let too_long = |member: &&[u8]| member.len() > scan::MAX_CURSOR_MEMBER_BYTES;
+    // Every element from the `count`th up to the one before the last must be
+    // one a call cannot end on; otherwise the call went on too far.
+    if members.len() > count && !members[count - 1..members.len() - 1].iter().all(too_long) {
+        return Some(format!("{} elements for COUNT {}", members.len(), count));
+    }
+    if next == scan::FINISHED {
+        return None;
+    }
+    let Some(last) = members.last() else {
+        return Some("no element, but the walk is not finished".to_string());
+    };
+    if members.len() < count {
+        return Some(format!("only {} elements for COUNT {}, but the walk is not finished", members.len(), count));
+    }
+    if too_long(last) {
+        return Some(format!("the call ends on a member of {} bytes", last.len()));
+    }
+    if next != cursor_after(last) {
+        return Some(format!("the cursor is not the one after {:?}", String::from_utf8_lossy(last)));
+    }
+    None
+}
 
 // ---------------------------------------------------------------------------
 // Reply comparison
@@ -989,13 +1398,52 @@ const ALL_COMMANDS: [&str; 48] = [
 fn canonical(request: &Request, reply: Response, comparison: &Comparison, grammar: StreamGrammar) -> Response {
     let reply = without_nil_strings(reply);
     match request {
-        Request::SMembers { .. } if comparison.set_member_order == ReplyOrder::Any => sorted_members(reply),
-        Request::HGetAll { .. } if comparison.hash_field_order == ReplyOrder::Any => sorted_pairs(reply),
-        Request::XRange { .. } if comparison.stream_field_order == ReplyOrder::Any => {
+        Request::SMembers { .. } if comparison.set_member_order != ReplyOrder::Exact => sorted_members(reply),
+        Request::HGetAll { .. } if comparison.hash_field_order != ReplyOrder::Exact => sorted_pairs(reply),
+        Request::XRange { .. } if comparison.stream_field_order != ReplyOrder::Exact => {
             with_sorted_entry_fields(reply, grammar)
         }
         _ => reply,
     }
+}
+
+/// For [`ReplyOrder::SortedOnRight`]: what is wrong with the order of the
+/// right-hand engine's reply, as that engine returned it. `None` if the
+/// order is as promised, or if the comparison promises none.
+///
+/// A reply in sorted order is its own canonical form, so the check is that
+/// canonicalising changes nothing. Strings compare by their bytes.
+fn unsorted_on_right(request: &Request, reply: &Response, comparison: &Comparison, grammar: StreamGrammar) -> Option<String> {
+    let (order, what) = match request {
+        Request::SMembers { .. } => (comparison.set_member_order, "the members are not in ascending order"),
+        Request::HGetAll { .. } => (comparison.hash_field_order, "the fields are not in ascending order"),
+        Request::XRange { .. } => (comparison.stream_field_order, "the fields of an entry are not in ascending order"),
+        _ => return None,
+    };
+    if order != ReplyOrder::SortedOnRight {
+        return None;
+    }
+    let reply = without_nil_strings(reply.clone());
+    if canonical(request, reply.clone(), comparison, grammar) == reply {
+        return None;
+    }
+    Some(what.to_string())
+}
+
+/// For [`ReplyOrder::SortedOnRight`]: a member or field that the right-hand
+/// engine returned twice, which a sorted order alone does not rule out.
+fn repeated_on_right(request: &Request, reply: &Response, comparison: &Comparison) -> Option<String> {
+    let (order, step) = match request {
+        Request::SMembers { .. } => (comparison.set_member_order, 1),
+        Request::HGetAll { .. } => (comparison.hash_field_order, 2),
+        _ => return None,
+    };
+    if order != ReplyOrder::SortedOnRight {
+        return None;
+    }
+    let items = string_items(reply.clone()).ok()?;
+    let names: Vec<&String> = items.iter().step_by(step).collect();
+    names.windows(2).find(|pair| pair[0] == pair[1]).map(|pair| format!("{:?} is returned twice", pair[0]))
 }
 
 fn without_nil_strings(reply: Response) -> Response {
@@ -1122,11 +1570,31 @@ fn first_difference(left: &Response, right: &Response) -> Option<String> {
 /// executor that runs commands on it with the given clock.
 type Opener = Arc<dyn Fn(&Path, Arc<ManualClock>) -> CommandExecutor + Send + Sync>;
 
+/// What a look inside an open database found: the report of the engine's
+/// own consistency checker and its counters.
+#[derive(Clone, Debug, Default)]
+struct Inspection {
+    /// Everything the consistency checker found wrong. Must be empty.
+    problems: Vec<String>,
+    /// Every per-element collection: its key and its collection ID.
+    collections: Vec<(Vec<u8>, u64)>,
+    /// Number of element records.
+    elements: u64,
+    /// What the engine did to per-element collections since it was opened.
+    counters: EngineCounters,
+}
+
+/// Inspects the database that the same spec's `open` opened last.
+type Verifier = Arc<dyn Fn() -> Inspection + Send + Sync>;
+
 /// One of the two things being compared.
 #[derive(Clone)]
 struct EngineSpec {
     label: &'static str,
     open: Opener,
+    /// The engine's own check of what it stored, run after every audit and
+    /// every reopen. `None` for an engine that has nothing of the kind.
+    verify: Option<Verifier>,
 }
 
 fn storage_options() -> StorageOptions {
@@ -1152,7 +1620,180 @@ fn format1() -> EngineSpec {
     EngineSpec {
         label: "format 1",
         open: Arc::new(|path, clock| CommandExecutor::with_clock(open_format1_storage(path), clock)),
+        verify: None,
     }
+}
+
+/// The sizes above which format 2 stores a set or hash per element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Thresholds {
+    entries: usize,
+    bytes: usize,
+}
+
+impl Thresholds {
+    /// What a database gets when nothing is configured.
+    const DEFAULT: Thresholds = Thresholds { entries: DEFAULT_INLINE_MAX_ENTRIES, bytes: DEFAULT_INLINE_MAX_BYTES };
+    /// Small enough that almost every collection the generator builds
+    /// crosses them, again and again.
+    const SMALL: Thresholds = Thresholds { entries: 4, bytes: 64 };
+}
+
+fn open_format2_storage_with(path: &Path, thresholds: Thresholds) -> Arc<RocksDBStorage> {
+    open_format2_storage_tuned(path, thresholds, Format2Tuning::default())
+}
+
+fn open_format2_storage_tuned(path: &Path, thresholds: Thresholds, tuning: Format2Tuning) -> Arc<RocksDBStorage> {
+    let options = StorageOptions {
+        new_database_format: 2,
+        inline_max_entries: thresholds.entries,
+        inline_max_bytes: thresholds.bytes,
+        format2: tuning,
+        ..storage_options()
+    };
+    let storage = RocksDBStorage::with_options(path, &options)
+        .unwrap_or_else(|e| panic!("cannot open {}: {}", path.display(), e));
+    assert_eq!(storage.format(), FormatMarker { format_version: 2, min_reader_version: 2 });
+    assert!(storage.command_engine().is_some(), "a format-2 database runs commands on its own engine");
+    assert_eq!(storage.format2_tuning(), Some(tuning));
+    Arc::new(storage)
+}
+
+fn open_format2_storage(path: &Path) -> Arc<RocksDBStorage> {
+    open_format2_storage_with(path, Thresholds::DEFAULT)
+}
+
+/// Run format 2's consistency checker on an open database and read its
+/// counters.
+fn inspect_format2(storage: &RocksDBStorage) -> Inspection {
+    let report = storage
+        .check()
+        .unwrap_or_else(|e| panic!("the consistency checker could not read the database: {}", e))
+        .expect("a format-2 database has a consistency checker");
+    Inspection {
+        problems: report.problems,
+        collections: report.collections.iter().map(|collection| (collection.key.clone(), collection.body.cid())).collect(),
+        elements: report.elements,
+        counters: storage.format2_counters().expect("a format-2 database has counters"),
+    }
+}
+
+/// Storage format 2 with the given thresholds, run by its own command
+/// engine and checked by its own consistency checker. `prepare` runs on the
+/// database directory before each open, with the number of opens so far.
+fn format2_spec(
+    label: &'static str,
+    thresholds: Thresholds,
+    prepare: Arc<dyn Fn(&Path, usize) + Send + Sync>,
+) -> EngineSpec {
+    // The database the spec opened last. Weak, so that it closes when its
+    // executor is dropped.
+    let last_opened: Arc<Mutex<Weak<RocksDBStorage>>> = Arc::new(Mutex::new(Weak::new()));
+    let opened = last_opened.clone();
+    let opens = Arc::new(AtomicUsize::new(0));
+    EngineSpec {
+        label,
+        open: Arc::new(move |path, clock| {
+            prepare(path, opens.fetch_add(1, Ordering::SeqCst));
+            let storage = open_format2_storage_with(path, thresholds);
+            *opened.lock().unwrap() = Arc::downgrade(&storage);
+            CommandExecutor::with_clock(storage, clock)
+        }),
+        verify: Some(Arc::new(move || {
+            let storage = last_opened.lock().unwrap().upgrade().expect("the database is open");
+            inspect_format2(&storage)
+        })),
+    }
+}
+
+/// Storage format 2 with the given thresholds and index and read settings:
+/// the database's `n`th open uses `tunings[n % tunings.len()]`, so a list
+/// of several changes the settings at every reopen, over the files and the
+/// log that the settings before left.
+fn format2_tuned_spec(label: &'static str, thresholds: Thresholds, tunings: Vec<Format2Tuning>) -> EngineSpec {
+    assert!(!tunings.is_empty());
+    let last_opened: Arc<Mutex<Weak<RocksDBStorage>>> = Arc::new(Mutex::new(Weak::new()));
+    let opened = last_opened.clone();
+    let opens = Arc::new(AtomicUsize::new(0));
+    EngineSpec {
+        label,
+        open: Arc::new(move |path, clock| {
+            let tuning = tunings[opens.fetch_add(1, Ordering::SeqCst) % tunings.len()];
+            let storage = open_format2_storage_tuned(path, thresholds, tuning);
+            *opened.lock().unwrap() = Arc::downgrade(&storage);
+            CommandExecutor::with_clock(storage, clock)
+        }),
+        verify: Some(Arc::new(move || {
+            let storage = last_opened.lock().unwrap().upgrade().expect("the database is open");
+            inspect_format2(&storage)
+        })),
+    }
+}
+
+/// The settings format 2 is compared under, besides its defaults: none at
+/// all; each setting switched the other way from the defaults, one at a
+/// time; and a rotation through different sets, one per open.
+fn tuning_variants() -> Vec<(&'static str, Vec<Format2Tuning>)> {
+    let default = Format2Tuning::default();
+    let none = Format2Tuning::NONE;
+    let flipped = |flip: fn(&mut Format2Tuning)| {
+        let mut tuning = default;
+        flip(&mut tuning);
+        vec![tuning]
+    };
+    vec![
+        ("no settings", vec![none]),
+        ("prefix extractor switched", flipped(|t| t.prefix_extractor = !t.prefix_extractor)),
+        ("prefix seek switched", flipped(|t| t.prefix_seek = !t.prefix_seek)),
+        ("memtable prefix bloom switched", flipped(|t| t.memtable_prefix_bloom = !t.memtable_prefix_bloom)),
+        ("memtable whole-key filter switched", flipped(|t| t.memtable_whole_key_filter = !t.memtable_whole_key_filter)),
+        ("data-block hash index switched", flipped(|t| t.data_block_hash_index = !t.data_block_hash_index)),
+        ("blind SET switched", flipped(|t| t.blind_set = !t.blind_set)),
+        ("no flush after removed collections", flipped(|t| t.teardown_flush_limit = 0)),
+        ("a flush after every removed collection", flipped(|t| t.teardown_flush_limit = 1)),
+        ("no compaction of churned collections", flipped(|t| t.churn_compaction_limit = 0)),
+        (
+            "a compaction after every scan that steps over a removed record, one after the other",
+            flipped(|t| {
+                t.churn_compaction_limit = 1;
+                t.churn_compaction_rest = 0;
+            }),
+        ),
+        (
+            "everything on",
+            vec![Format2Tuning {
+                prefix_extractor: true,
+                prefix_seek: true,
+                memtable_prefix_bloom: true,
+                memtable_whole_key_filter: true,
+                data_block_hash_index: true,
+                blind_set: true,
+                teardown_flush_limit: 3,
+                churn_compaction_limit: 3,
+                churn_compaction_rest: 1,
+            }],
+        ),
+        (
+            "settings that change at every reopen",
+            vec![
+                default,
+                none,
+                Format2Tuning { prefix_extractor: true, prefix_seek: true, memtable_prefix_bloom: true, ..none },
+                Format2Tuning { data_block_hash_index: true, blind_set: true, memtable_whole_key_filter: true, ..none },
+                Format2Tuning { prefix_extractor: true, ..none },
+            ],
+        ),
+    ]
+}
+
+/// Storage format 2 with the default thresholds.
+fn format2() -> EngineSpec {
+    format2_spec("format 2", Thresholds::DEFAULT, Arc::new(|_, _| {}))
+}
+
+/// Storage format 2 with thresholds of 4 entries and 64 bytes.
+fn format2_small() -> EngineSpec {
+    format2_spec("format 2 with small thresholds", Thresholds::SMALL, Arc::new(|_, _| {}))
 }
 
 struct Side {
@@ -1161,6 +1802,13 @@ struct Side {
     executor: Option<CommandExecutor>,
     path: PathBuf,
     _dir: TempDir,
+    /// What the verifier has seen: the engine's counters at the last look
+    /// since the database was opened, and every collection ID with the key
+    /// it belonged to.
+    counters_since_open: EngineCounters,
+    owners: BTreeMap<u64, Vec<u8>>,
+    /// The per-element collections at the last look.
+    last_collections: BTreeMap<Vec<u8>, u64>,
 }
 
 impl Side {
@@ -1168,13 +1816,82 @@ impl Side {
         let dir = TempDir::new().expect("cannot create a temporary directory");
         let path = dir.path().join("db");
         let executor = (spec.open)(&path, clock.clone());
-        Side { spec: spec.clone(), executor: Some(executor), path, _dir: dir }
+        Side {
+            spec: spec.clone(),
+            executor: Some(executor),
+            path,
+            _dir: dir,
+            counters_since_open: EngineCounters::default(),
+            owners: BTreeMap::new(),
+            last_collections: BTreeMap::new(),
+        }
     }
 
     /// Close the database and open it again.
     fn reopen(&mut self, clock: &Arc<ManualClock>) {
         self.executor = None;
         self.executor = Some((self.spec.open)(&self.path, clock.clone()));
+        self.counters_since_open = EngineCounters::default();
+    }
+
+    /// Run the engine's own check, if it has one. Returns what is wrong:
+    /// everything its consistency checker reports, and any collection ID
+    /// that was used twice. Collection IDs are handed out in ascending
+    /// order and never again, across reopens too, so one that is new to
+    /// this side must be above every one seen before, and one seen before
+    /// must still belong to the same key.
+    fn verify(&mut self, stats: &mut Stats) -> Vec<String> {
+        let Some(verify) = &self.spec.verify else {
+            return Vec::new();
+        };
+        let inspection = verify();
+        let mut problems = inspection.problems;
+        let highest_before = self.owners.keys().next_back().copied();
+        let mut now = BTreeMap::new();
+        for (key, cid) in inspection.collections {
+            match self.owners.get(&cid) {
+                Some(owner) if *owner != key => problems.push(format!(
+                    "collection ID {} belonged to key {:?} and now belongs to key {:?}",
+                    cid,
+                    String::from_utf8_lossy(owner),
+                    String::from_utf8_lossy(&key)
+                )),
+                Some(_) => {}
+                None => {
+                    if highest_before.is_some_and(|highest| cid < highest) {
+                        problems.push(format!(
+                            "collection ID {} is new but is below {}, which was handed out before it",
+                            cid,
+                            highest_before.unwrap_or_default()
+                        ));
+                    }
+                    // The key had a per-element collection before, lost it
+                    // and has a new one.
+                    if self.owners.values().any(|owner| *owner == key) {
+                        stats.recreated += 1;
+                    }
+                    self.owners.insert(cid, key.clone());
+                }
+            }
+            now.insert(key, cid);
+        }
+        stats.checks += 1;
+        stats.most_collections = stats.most_collections.max(now.len());
+        stats.most_elements = stats.most_elements.max(inspection.elements);
+        self.last_collections = now;
+        self.counters_since_open = inspection.counters;
+        problems
+    }
+
+    /// Add the engine's counters since the database was opened to `stats`.
+    /// Call it right after [`Side::verify`], before the database is closed.
+    fn collect_counters(&mut self, stats: &mut Stats) {
+        let counters = std::mem::take(&mut self.counters_since_open);
+        stats.conversions += counters.conversions;
+        stats.emptied += counters.emptied;
+        stats.teardowns += counters.teardowns;
+        stats.churn_requests += counters.churn_requests;
+        stats.churn_compactions += counters.churn_compactions;
     }
 
     /// Run one request. An `Err` becomes the error reply a client would see.
@@ -1226,6 +1943,46 @@ struct Stats {
     largest: BTreeMap<&'static str, usize>,
     audits: usize,
     reopens: usize,
+    /// Runs of an engine's own consistency checker.
+    checks: usize,
+    /// What the checked engine did to per-element collections: stored a
+    /// collection per element, deleted one whose last element was removed,
+    /// removed one whole.
+    conversions: u64,
+    emptied: u64,
+    teardowns: u64,
+    /// Compactions of one collection's key range that scans or removals
+    /// asked for, and those that had finished when the checker last ran
+    /// before a close.
+    churn_requests: u64,
+    churn_compactions: u64,
+    /// Keys seen with a per-element collection, then without, then with a
+    /// new one.
+    recreated: usize,
+    /// The most per-element collections and element records a check saw.
+    most_collections: usize,
+    most_elements: u64,
+    /// Calls of cursor commands that the harness made or followed: the
+    /// generated ones, the calls that continued them, and the audits'.
+    scan_calls: usize,
+    /// Walks from cursor 0 to cursor 0 over a collection of the command's
+    /// type, each compared with the collection read at once.
+    scan_walks: usize,
+    /// Those of more than one call.
+    scan_multi_call_walks: usize,
+    /// The most calls one walk took.
+    scan_longest_walk: usize,
+    /// By type: walks of more than one call that returned more than 128
+    /// elements, which format 2 stores per element at any threshold a run
+    /// uses.
+    scan_large_walks: BTreeMap<&'static str, usize>,
+    /// Generated calls with a cursor other than 0 that returned elements.
+    scan_resumed: usize,
+    /// Calls that returned more than `COUNT` elements, because they could
+    /// not end on a member too long for a cursor.
+    scan_extended_calls: usize,
+    scan_invalid_cursors: usize,
+    scan_invalid_counts: usize,
 }
 
 impl Stats {
@@ -1250,6 +2007,10 @@ impl Stats {
                     self.stream_ids_exhausted += 1;
                 } else if message.contains("not a valid float") {
                     self.nan_scores_refused += 1;
+                } else if message.contains(scan::INVALID_CURSOR) {
+                    self.scan_invalid_cursors += 1;
+                } else if message.contains(scan::INVALID_COUNT) {
+                    self.scan_invalid_counts += 1;
                 }
             }
             Response::Null => self.nil_replies += 1,
@@ -1328,13 +2089,37 @@ impl Stats {
         self.deletes_with_repeated_keys += other.deletes_with_repeated_keys;
         self.audits += other.audits;
         self.reopens += other.reopens;
+        self.checks += other.checks;
+        self.conversions += other.conversions;
+        self.emptied += other.emptied;
+        self.teardowns += other.teardowns;
+        self.churn_requests += other.churn_requests;
+        self.churn_compactions += other.churn_compactions;
+        self.recreated += other.recreated;
+        self.most_collections = self.most_collections.max(other.most_collections);
+        self.most_elements = self.most_elements.max(other.most_elements);
+        self.scan_calls += other.scan_calls;
+        self.scan_walks += other.scan_walks;
+        self.scan_multi_call_walks += other.scan_multi_call_walks;
+        self.scan_longest_walk = self.scan_longest_walk.max(other.scan_longest_walk);
+        for (kind, walks) in &other.scan_large_walks {
+            *self.scan_large_walks.entry(kind).or_default() += walks;
+        }
+        self.scan_resumed += other.scan_resumed;
+        self.scan_extended_calls += other.scan_extended_calls;
+        self.scan_invalid_cursors += other.scan_invalid_cursors;
+        self.scan_invalid_counts += other.scan_invalid_counts;
     }
 
     fn summary(&self) -> String {
         format!(
             "{} commands, {} error replies ({} wrong type, {} reserved key, {} overflow, {} NaN score), {} nil, \
              stream IDs: {} given ({} made canonical, {} as <ms>-*, {} rollovers), {} too small, {} invalid, {} zero, \
-             {} exhausted; {} DEL with a repeated key, {} audits, {} reopens, largest {:?}",
+             {} exhausted; {} DEL with a repeated key, {} audits, {} reopens, largest {:?}; per-element: {} checks, \
+             {} conversions, {} emptied, {} torn down, {} keys converted again, at most {} collections and {} elements, \
+             {} compactions of a churned collection asked for and {} finished; \
+             scans: {} calls, {} complete walks ({} of several calls, the longest {} calls, over 128 elements {:?}), \
+             {} resumed from a made-up cursor, {} calls past COUNT for a long member, {} invalid cursors, {} invalid counts",
             self.commands.values().sum::<usize>(),
             self.error_replies,
             self.wrong_type_replies,
@@ -1353,7 +2138,25 @@ impl Stats {
             self.deletes_with_repeated_keys,
             self.audits,
             self.reopens,
-            self.largest
+            self.largest,
+            self.checks,
+            self.conversions,
+            self.emptied,
+            self.teardowns,
+            self.recreated,
+            self.most_collections,
+            self.most_elements,
+            self.churn_requests,
+            self.churn_compactions,
+            self.scan_calls,
+            self.scan_walks,
+            self.scan_multi_call_walks,
+            self.scan_longest_walk,
+            self.scan_large_walks,
+            self.scan_resumed,
+            self.scan_extended_calls,
+            self.scan_invalid_cursors,
+            self.scan_invalid_counts
         )
     }
 }
@@ -1367,7 +2170,7 @@ struct Mismatch {
     /// The generated command at which the difference showed: the failing
     /// command itself, or for an audit the number of commands run before it.
     index: usize,
-    /// `command`, `audit`, `reopen` or `backup`.
+    /// `command`, `audit`, `check`, `reopen` or `backup`.
     phase: &'static str,
     labels: (&'static str, &'static str),
     request: String,
@@ -1435,7 +2238,14 @@ impl Harness {
     /// reply in its canonical form.
     async fn compare(&mut self, index: usize, phase: &'static str, request: Request) -> Checked<Response> {
         let left = canonical(&request, self.left.run(request.clone()).await, &self.config.comparison, self.grammar);
-        let right = canonical(&request, self.right.run(request.clone()).await, &self.config.comparison, self.grammar);
+        let right = self.right.run(request.clone()).await;
+        let disorder = unsorted_on_right(&request, &right, &self.config.comparison, self.grammar)
+            .or_else(|| repeated_on_right(&request, &right, &self.config.comparison));
+        if let Some(disorder) = disorder {
+            let detail = format!("{} must reply in ascending order: {}", self.right.spec.label, disorder);
+            return Err(self.mismatch(index, phase, show(&request), show(&left), show(&right), Some(detail)));
+        }
+        let right = canonical(&request, right, &self.config.comparison, self.grammar);
         if left != right {
             let detail = first_difference(&left, &right);
             return Err(self.mismatch(index, phase, show(&request), show(&left), show(&right), detail));
@@ -1448,11 +2258,100 @@ impl Harness {
         self.clock.set(step.now_ms);
         let reply = self.compare(index, "command", step.request.clone()).await?;
         self.stats.record_command(&step.request, &reply);
+        if scan_parts(&step.request).is_some() {
+            if self.config.follow_walks {
+                self.walk(index, "walk", step.request.clone(), reply).await?;
+            } else {
+                self.stats.scan_calls += 1;
+            }
+        }
         if self.history.len() == HISTORY {
             self.history.pop_front();
         }
         self.history.push_back((index, step.now_ms, step.request));
         Ok(())
+    }
+
+    /// Follow a cursor command to the end of its walk: call it again with
+    /// each cursor it replies with until that is `0`, on both sides, and
+    /// return every call with its reply, the given first one included.
+    ///
+    /// Every call must obey the rules of `diskdb::scan` (ascending, after
+    /// the cursor, `COUNT` elements, the cursor naming the last one), and a
+    /// walk that started at cursor 0 must return exactly what reading the
+    /// collection at once returns. Nothing changes the database meanwhile,
+    /// so "exactly once" is the rule. Only the first call may be refused
+    /// (wrong type, reserved key, bad cursor or count).
+    async fn walk(&mut self, index: usize, phase: &'static str, first: Request, first_reply: Response) -> Checked<Vec<(Request, Response)>> {
+        let (kind, key, start, count) = match scan_parts(&first) {
+            Some((kind, key, start, count)) => (kind, key.to_string(), start.to_string(), count),
+            None => panic!("{:?} is not a cursor command", first),
+        };
+        let limit = count.unwrap_or(scan::DEFAULT_COUNT);
+        let mut after = match Position::parse(&start) {
+            Some(Position::After(member)) => Some(member),
+            _ => None,
+        };
+        let mut calls: Vec<(Request, Response)> = Vec::new();
+        let mut walked: Vec<String> = Vec::new();
+        let (mut request, mut reply) = (first, first_reply);
+        loop {
+            self.stats.scan_calls += 1;
+            let Some((next, elements)) = scan_reply(&reply) else {
+                if calls.is_empty() && matches!(reply, Response::Error(_)) {
+                    calls.push((request, reply));
+                    return Ok(calls);
+                }
+                let detail = "not the reply of a cursor command, or an error in the middle of a walk".to_string();
+                return Err(self.mismatch(index, phase, show(&request), show(&reply), show(&reply), Some(detail)));
+            };
+            if let Some(fault) = page_fault(kind, limit, after.as_deref(), &next, &elements) {
+                let detail = format!("both sides agree, but the call breaks a rule of the walk: {}", fault);
+                return Err(self.mismatch(index, phase, show(&request), show(&reply), show(&reply), Some(detail)));
+            }
+            if elements.len() / kind.width() > limit {
+                self.stats.scan_extended_calls += 1;
+            }
+            if let Some(last) = elements.iter().step_by(kind.width()).last() {
+                after = Some(last.as_bytes().to_vec());
+            }
+            walked.extend(elements);
+            calls.push((request.clone(), reply));
+            if next == scan::FINISHED {
+                break;
+            }
+            if calls.len() > 20_000 {
+                let detail = format!("the walk has not ended after {} calls", calls.len());
+                return Err(self.mismatch(index, phase, show(&request), String::new(), String::new(), Some(detail)));
+            }
+            request = kind.request(&key, &next, count);
+            reply = self.compare(index, phase, request.clone()).await?;
+        }
+        if start != scan::FINISHED {
+            if !walked.is_empty() {
+                self.stats.scan_resumed += 1;
+            }
+            return Ok(calls);
+        }
+        // A whole walk: the same elements as one read of everything.
+        let read = kind.full_read(&key);
+        let whole = kind.in_walk_order(self.compare(index, phase, read.clone()).await?);
+        let walked_len = walked.len();
+        let walked = string_array(walked);
+        if whole != walked {
+            let detail = first_difference(&whole, &walked)
+                .map(|difference| format!("the walk by {:?} did not return what the read does: {}", calls[0].0, difference));
+            return Err(self.mismatch(index, phase, show(&read), show(&whole), show(&walked), detail));
+        }
+        self.stats.scan_walks += 1;
+        self.stats.scan_longest_walk = self.stats.scan_longest_walk.max(calls.len());
+        if calls.len() > 1 {
+            self.stats.scan_multi_call_walks += 1;
+            if walked_len / kind.width() > DEFAULT_INLINE_MAX_ENTRIES {
+                *self.stats.scan_large_walks.entry(kind.name()).or_default() += 1;
+            }
+        }
+        Ok(calls)
     }
 
     /// Compare the type and the whole contents of every key, through every
@@ -1495,14 +2394,53 @@ impl Harness {
                 }
                 seen.push((request, reply));
             }
+            // A complete walk with each cursor command, whatever the key
+            // holds. The count changes from one audit to the next, and is
+            // the same before and after a reopen, so the cursors of a walk
+            // are compared across the reopen too.
+            let mut counts = vec![Some([3, 7, 1, 10][(index / AUDIT_EVERY) % 4])];
+            if deep {
+                counts.extend([None, Some(2), Some(100), Some(10_000)]);
+            }
+            for count in counts {
+                for kind in ScanKind::ALL {
+                    let request = kind.request(&key, scan::FINISHED, count);
+                    let reply = self.compare(index, "audit", request.clone()).await?;
+                    seen.extend(self.walk(index, "audit", request, reply).await?);
+                }
+            }
         }
+        self.check(index)?;
         Ok(seen)
+    }
+
+    /// Run each engine's own consistency check, if it has one.
+    fn check(&mut self, index: usize) -> Checked<()> {
+        let found = [self.left.verify(&mut self.stats), self.right.verify(&mut self.stats)];
+        if found.iter().all(|problems| problems.is_empty()) {
+            return Ok(());
+        }
+        let describe = |problems: &Vec<String>| match problems.len() {
+            0 => "consistent".to_string(),
+            count => format!("{} problems: {}", count, problems.join("; ")),
+        };
+        Err(self.mismatch(
+            index,
+            "check",
+            "each engine's own consistency check".to_string(),
+            describe(&found[0]),
+            describe(&found[1]),
+            Some("the replies agreed, but what is stored breaks a rule of its format".to_string()),
+        ))
     }
 
     /// Audit, close and reopen both databases, audit again, and require that
     /// nothing changed.
     async fn reopen_check(&mut self, index: usize, deep: bool) -> Checked<()> {
         let before = self.audit(index, deep).await?;
+        // The audit ended with a check, so the counters are up to date.
+        self.left.collect_counters(&mut self.stats);
+        self.right.collect_counters(&mut self.stats);
         self.left.reopen(&self.clock);
         self.right.reopen(&self.clock);
         self.stats.reopens += 1;
@@ -1721,6 +2659,7 @@ fn format1_through_seam(label: &'static str, calls: Arc<AtomicUsize>, tamper_wit
             };
             CommandExecutor::with_clock(Arc::new(SeamStorage { inner: storage, engine: Box::new(engine) }), clock)
         }),
+        verify: None,
     }
 }
 
@@ -1787,6 +2726,7 @@ fn forgetful_format1(drop_from: usize, dropped: Arc<AtomicUsize>) -> EngineSpec 
             };
             CommandExecutor::with_clock(Arc::new(storage), clock)
         }),
+        verify: None,
     }
 }
 
@@ -1801,6 +2741,7 @@ fn amnesiac_format1() -> EngineSpec {
             let path = path.with_file_name(format!("db-generation-{}", generation));
             CommandExecutor::with_clock(open_format1_storage(&path), clock)
         }),
+        verify: None,
     }
 }
 
@@ -1864,12 +2805,299 @@ fn format1_matches_format1() {
     assert!(total.stream_ids_exhausted > 2, "{}", total.summary());
     assert!(total.nan_scores_refused > 5, "{}", total.summary());
     assert!(total.deletes_with_repeated_keys > 5, "{}", total.summary());
+    // The cursor commands: whole walks of one call and of many, calls from
+    // cursors that no walk was given, calls that had to pass a member too
+    // long for a cursor, and both argument errors.
+    assert!(total.scan_walks > 1000, "{}", total.summary());
+    assert!(total.scan_multi_call_walks > 200, "{}", total.summary());
+    assert!(total.scan_longest_walk > 128, "{}", total.summary());
+    assert!(total.scan_resumed > 10, "{}", total.summary());
+    assert!(total.scan_extended_calls > 20, "{}", total.summary());
+    assert!(total.scan_invalid_cursors > 20, "{}", total.summary());
+    assert!(total.scan_invalid_counts > 15, "{}", total.summary());
     // The planned format changes encoding above 128 entries or 4096 bytes.
     for kind in ["list", "set", "hash", "zset", "stream"] {
         let largest = total.largest.get(kind).copied().unwrap_or(0);
         assert!(largest > 200, "the largest {} an audit saw had only {} entries", kind, largest);
     }
     assert!(total.largest.get("string bytes").copied().unwrap_or(0) > 4096, "{}", total.summary());
+}
+
+/// Storage format 1 against storage format 2: every reply and all state
+/// must be the same, format 2 must return `SMEMBERS`, `HGETALL` and the
+/// fields of each `XRANGE` entry in ascending order, and what format 2
+/// stored must pass its own consistency checker at every audit and after
+/// every reopen.
+///
+/// Each seed runs twice: with format 2's default thresholds, where only the
+/// generator's bursts cross into the per-element encoding, and with small
+/// ones, where nearly every set and hash does, over and over.
+#[test]
+fn format1_matches_format2() {
+    let (seeds, steps) = seeds_and_steps();
+    let variants: [(&str, fn() -> EngineSpec); 2] = [("default thresholds", format2), ("small thresholds", format2_small)];
+    let mut totals = [Stats::default(), Stats::default()];
+    for &seed in &seeds {
+        for ((name, spec), total) in variants.iter().zip(totals.iter_mut()) {
+            let started = std::time::Instant::now();
+            let config = RunConfig { comparison: Comparison::SORTED_ON_RIGHT, ..RunConfig::new(seed, steps) };
+            match block_on(run_differential(config, &format1(), &spec())) {
+                Ok(stats) => {
+                    println!("seed {}, {}: {} in {:?}", seed, name, stats.summary(), started.elapsed());
+                    total.merge(&stats);
+                }
+                Err(mismatch) => panic!("with {}: {}", name, mismatch),
+            }
+        }
+    }
+    for ((name, _), total) in variants.iter().zip(&totals) {
+        println!("all {} seeds, {}: {}", seeds.len(), name, total.summary());
+    }
+    if seeds != DEFAULT_SEEDS || steps < DEFAULT_STEPS {
+        return;
+    }
+    // The generator's coverage is checked in `format1_matches_format1`, on
+    // the same command streams. Here, that neither run was a short one, and
+    // that the per-element encoding was really exercised: collections were
+    // stored per element, emptied element by element (the only way back to
+    // inline: the key's next collection starts inline again), removed whole
+    // by DEL, SET and the like, and converted again under the same key.
+    for ((name, _), total) in variants.iter().zip(&totals) {
+        assert_eq!(total.commands.len(), ALL_COMMANDS.len(), "{}: {:?}", name, total.commands.keys());
+        assert!(total.reopens >= 2 * seeds.len(), "{}: {}", name, total.summary());
+        assert_eq!(total.checks, total.audits, "{}: every audit must end with a consistency check", name);
+        for kind in ["list", "set", "hash", "zset", "stream"] {
+            let largest = total.largest.get(kind).copied().unwrap_or(0);
+            assert!(largest > 200, "{}: the largest {} an audit saw had only {} entries", name, kind, largest);
+        }
+        // Walks of several calls over collections of more than 128
+        // elements, which are stored per element with either setting.
+        for kind in ScanKind::ALL {
+            let walks = total.scan_large_walks.get(kind.name()).copied().unwrap_or(0);
+            assert!(walks >= 10, "{}: only {} walks of several calls over a large {}", name, walks, kind.name());
+        }
+        assert!(total.scan_walks > 1000 && total.scan_multi_call_walks > 200, "{}: {}", name, total.summary());
+    }
+    let [default, small] = &totals;
+    assert!(default.conversions >= MIN_DEFAULT.0, "default thresholds: {}", default.summary());
+    assert!(default.emptied >= MIN_DEFAULT.1, "default thresholds: {}", default.summary());
+    assert!(default.teardowns >= MIN_DEFAULT.2, "default thresholds: {}", default.summary());
+    assert!(default.recreated >= MIN_DEFAULT.3, "default thresholds: {}", default.summary());
+    assert!(default.most_elements > 300, "default thresholds: {}", default.summary());
+    assert!(small.conversions >= MIN_SMALL.0, "small thresholds: {}", small.summary());
+    assert!(small.emptied >= MIN_SMALL.1, "small thresholds: {}", small.summary());
+    assert!(small.teardowns >= MIN_SMALL.2, "small thresholds: {}", small.summary());
+    assert!(small.recreated >= MIN_SMALL.3, "small thresholds: {}", small.summary());
+    assert!(small.most_collections >= 3, "small thresholds: {}", small.summary());
+    // Small thresholds must do more of it than the default ones.
+    assert!(small.conversions > default.conversions, "{} / {}", small.summary(), default.summary());
+}
+
+/// Format 1 against format 2 under every variant of [`tuning_variants`],
+/// with the thresholds given: the same commands, comparison, audits,
+/// reopens and consistency checks as [`format1_matches_format2`], on fewer
+/// seeds (see the module documentation).
+fn format1_matches_format2_under_every_setting(thresholds: Thresholds) {
+    let (seeds, steps) = seeds_and_steps();
+    let per_variant = if seeds.len() == 1 { 1 } else { 1 + (seeds.len() - DEFAULT_SEEDS.len()) / 10 };
+    for (index, (name, tunings)) in tuning_variants().into_iter().enumerate() {
+        let mut total = Stats::default();
+        for round in 0..per_variant {
+            // Each variant starts at another seed, so that the default run
+            // goes through all of the fixed ones.
+            let seed = seeds[(index + round * 7) % seeds.len()];
+            let started = std::time::Instant::now();
+            let config = RunConfig { comparison: Comparison::SORTED_ON_RIGHT, ..RunConfig::new(seed, steps) };
+            let spec = format2_tuned_spec("format 2 under other settings", thresholds, tunings.clone());
+            match block_on(run_differential(config, &format1(), &spec)) {
+                Ok(stats) => {
+                    println!("{}, seed {}: {} in {:?}", name, seed, stats.summary(), started.elapsed());
+                    total.merge(&stats);
+                }
+                Err(mismatch) => panic!("with {} and {:?}: {}", name, thresholds, mismatch),
+            }
+        }
+        if steps < DEFAULT_STEPS {
+            continue;
+        }
+        // Every run reopened its databases, ended every audit with the
+        // consistency checker, and used the per-element encoding.
+        assert!(total.reopens >= 2 * per_variant, "{}: {}", name, total.summary());
+        assert!(total.audits >= 10 * per_variant, "{}: {}", name, total.summary());
+        assert_eq!(total.checks, total.audits, "{}: every audit must end with a consistency check", name);
+        assert!(total.conversions >= 5 && total.teardowns >= 3, "{}: {}", name, total.summary());
+        // The variant that is there for the compactions must have had some.
+        if tunings.iter().all(|tuning| tuning.churn_compaction_limit == 1) {
+            assert!(total.churn_requests >= 1, "{}: {}", name, total.summary());
+        }
+        if tunings.iter().all(|tuning| tuning.churn_compaction_limit == 0) {
+            assert_eq!(total.churn_requests, 0, "{}: {}", name, total.summary());
+        }
+    }
+}
+
+#[test]
+fn format1_matches_format2_under_every_setting_with_default_thresholds() {
+    format1_matches_format2_under_every_setting(Thresholds::DEFAULT);
+}
+
+#[test]
+fn format1_matches_format2_under_every_setting_with_small_thresholds() {
+    format1_matches_format2_under_every_setting(Thresholds::SMALL);
+}
+
+/// The least the default run must do with per-element collections, for the
+/// default and for the small thresholds: conversions to per-element,
+/// collections emptied element by element, collections torn down whole,
+/// and keys converted again after losing a per-element collection.
+const MIN_DEFAULT: (u64, u64, u64, usize) = (25, 6, 15, 2);
+const MIN_SMALL: (u64, u64, u64, usize) = (60, 15, 35, 8);
+
+// ---------------------------------------------------------------------------
+// Tests: the consistency check finds what replies cannot show
+// ---------------------------------------------------------------------------
+
+/// Storage format 2 with small thresholds whose database is damaged behind
+/// its back, between the first close and the second open. `damage` gets the
+/// stored records and the database, and returns whether it found something
+/// to damage.
+fn damaged_format2(damage: fn(&[(Vec<u8>, Vec<u8>)], &rocksdb::DB) -> bool) -> EngineSpec {
+    format2_spec(
+        "format 2 with a damaged database",
+        Thresholds::SMALL,
+        Arc::new(move |path, opens| {
+            if opens != 1 {
+                return;
+            }
+            let mut options = rocksdb::Options::default();
+            options.create_if_missing(false);
+            let db = rocksdb::DB::open(&options, path).unwrap();
+            let records: Vec<(Vec<u8>, Vec<u8>)> = db
+                .iterator(rocksdb::IteratorMode::Start)
+                .map(|entry| entry.map(|(key, value)| (key.to_vec(), value.to_vec())).unwrap())
+                .collect();
+            assert!(damage(&records, &db), "found nothing to damage: use another seed");
+            db.flush().unwrap();
+        }),
+    )
+}
+
+/// The first per-element set or hash among `records`: its key, expiry and body.
+fn first_counted_collection(records: &[(Vec<u8>, Vec<u8>)]) -> Option<(&[u8], ValueType, Option<u64>, CountedBody)> {
+    records.iter().find_map(|(key, value)| {
+        if !matches!(keys::classify(key), KeyClass::Header) {
+            return None;
+        }
+        let header = Header::decode(value).ok()?;
+        match header.per_element().ok()?? {
+            PerElementBody::Counted(body) if matches!(header.value_type, ValueType::Set | ValueType::Hash) => {
+                Some((key.as_slice(), header.value_type, header.expiry_ms, body))
+            }
+            _ => None,
+        }
+    })
+}
+
+fn damaged_run(seed: u64, damage: fn(&[(Vec<u8>, Vec<u8>)], &rocksdb::DB) -> bool) -> Mismatch {
+    let config = RunConfig { comparison: Comparison::SORTED_ON_RIGHT, ..RunConfig::new(seed, 1500) };
+    let mismatch = block_on(run_differential(config, &format1(), &damaged_format2(damage)))
+        .expect_err("damage to the database went unnoticed");
+    assert_eq!(mismatch.index, REOPEN_EVERY, "the damage was done at the first reopen: {}", mismatch);
+    *mismatch
+}
+
+#[test]
+fn an_element_that_belongs_to_no_collection_is_caught_by_the_check() {
+    // No command can reach it, so no reply shows it.
+    let mismatch = damaged_run(1, |_, db| {
+        db.put(keys::element_key(900, keys::PART_MAIN, b"orphan"), b"").unwrap();
+        true
+    });
+    assert_eq!(mismatch.phase, "check", "{}", mismatch);
+    assert!(mismatch.right.contains("900"), "{}", mismatch);
+}
+
+#[test]
+fn a_wrong_count_in_a_header_is_caught() {
+    let mismatch = damaged_run(1, |records, db| {
+        let Some((key, value_type, expiry_ms, body)) = first_counted_collection(records) else {
+            return false;
+        };
+        let wrong = PerElementBody::Counted(CountedBody { cid: body.cid, count: body.count + 1 });
+        db.put(key, per_element_record(value_type, expiry_ms, &wrong)).unwrap();
+        true
+    });
+    // SCARD answers from the header, so the audit may see it first; HGETALL
+    // and SMEMBERS do not, and then only the check does.
+    assert!(mismatch.phase == "audit" || mismatch.phase == "check", "{}", mismatch);
+}
+
+#[test]
+fn a_lost_element_is_caught() {
+    let mismatch = damaged_run(1, |records, db| {
+        let Some((_, _, _, body)) = first_counted_collection(records) else {
+            return false;
+        };
+        let prefix = keys::part_prefix(body.cid, keys::PART_MAIN);
+        let Some((element, _)) = records.iter().find(|(key, _)| key.starts_with(&prefix)) else {
+            return false;
+        };
+        db.delete(element).unwrap();
+        true
+    });
+    assert!(mismatch.phase == "audit" || mismatch.phase == "check", "{}", mismatch);
+}
+
+#[test]
+fn a_collection_id_counter_that_went_backwards_is_caught_by_the_check() {
+    // Every reply is still right; the next conversion would reuse an ID.
+    let mismatch = damaged_run(1, |records, db| {
+        if first_counted_collection(records).is_none() {
+            return false;
+        }
+        db.put(keys::NEXT_CID_KEY, encode_next_cid(1)).unwrap();
+        true
+    });
+    assert_eq!(mismatch.phase, "check", "{}", mismatch);
+}
+
+#[test]
+fn a_reused_collection_id_is_caught_by_the_harness_itself() {
+    // The engine's checker sees one moment; that an ID was used before is
+    // something only the harness remembers. Feed it scripted inspections.
+    let script: Arc<Mutex<VecDeque<Vec<(Vec<u8>, u64)>>>> = Arc::new(Mutex::new(VecDeque::from(vec![
+        vec![(b"a".to_vec(), 5)],
+        vec![(b"a".to_vec(), 5), (b"b".to_vec(), 9)],
+        // "a" lost its collection and has a new one: fine.
+        vec![(b"a".to_vec(), 12), (b"b".to_vec(), 9)],
+        // ID 5 again, for another key.
+        vec![(b"c".to_vec(), 5)],
+        // A new ID below one handed out before.
+        vec![(b"d".to_vec(), 7)],
+    ])));
+    let spec = EngineSpec {
+        verify: Some(Arc::new(move || Inspection {
+            problems: Vec::new(),
+            collections: script.lock().unwrap().pop_front().expect("the script is long enough"),
+            elements: 0,
+            counters: EngineCounters::default(),
+        })),
+        ..format1()
+    };
+    let clock = Arc::new(ManualClock::new(0));
+    let mut side = Side::open(&spec, &clock);
+    let mut stats = Stats::default();
+    assert!(side.verify(&mut stats).is_empty());
+    assert!(side.verify(&mut stats).is_empty());
+    assert!(side.verify(&mut stats).is_empty());
+    assert_eq!(stats.recreated, 1);
+    let problems = side.verify(&mut stats);
+    assert_eq!(problems.len(), 1, "{:?}", problems);
+    assert!(problems[0].contains("belonged to key"), "{:?}", problems);
+    let problems = side.verify(&mut stats);
+    assert_eq!(problems.len(), 1, "{:?}", problems);
+    assert!(problems[0].contains("is new but is below"), "{:?}", problems);
+    assert_eq!(stats.checks, 5);
 }
 
 #[test]
@@ -2001,6 +3229,87 @@ fn order_insensitive_comparison_ignores_only_order() {
     assert_eq!(canonical(&lrange, Response::String(None), &any, grammar), Response::Null);
 }
 
+#[test]
+fn sorted_on_right_checks_the_order_of_the_right_hand_reply_only() {
+    let grammar = StreamGrammar { empty_is_id: false };
+    let sorted = Comparison::SORTED_ON_RIGHT;
+    let key = || "k".to_string();
+    let disorder = |request: &Request, reply: &Response, comparison: &Comparison| {
+        unsorted_on_right(request, reply, comparison, grammar).or_else(|| repeated_on_right(request, reply, comparison))
+    };
+
+    let smembers = Request::SMembers { key: key() };
+    assert_eq!(disorder(&smembers, &strings(&["", "a", "b"]), &sorted), None);
+    assert_eq!(disorder(&smembers, &strings(&[]), &sorted), None);
+    assert!(disorder(&smembers, &strings(&["b", "a"]), &sorted).is_some());
+    assert!(disorder(&smembers, &strings(&["a", "a"]), &sorted).is_some());
+    // Bytes, not characters or case-folded text: "B" (0x42) < "a" (0x61) < "é" (0xc3 ..).
+    assert_eq!(disorder(&smembers, &strings(&["B", "a", "é"]), &sorted), None);
+    assert!(disorder(&smembers, &strings(&["a", "B"]), &sorted).is_some());
+    // The other modes promise nothing about either side.
+    assert_eq!(disorder(&smembers, &strings(&["b", "a"]), &Comparison::ANY_ORDER), None);
+    assert_eq!(disorder(&smembers, &strings(&["b", "a"]), &Comparison::EXACT_ORDER), None);
+    // The left-hand reply is still compared as a set.
+    assert_eq!(canonical(&smembers, strings(&["b", "a"]), &sorted, grammar), strings(&["a", "b"]));
+
+    let hgetall = Request::HGetAll { key: key() };
+    assert_eq!(disorder(&hgetall, &strings(&["a", "9", "b", "1"]), &sorted), None);
+    assert!(disorder(&hgetall, &strings(&["b", "1", "a", "9"]), &sorted).is_some());
+    assert!(disorder(&hgetall, &strings(&["a", "1", "a", "2"]), &sorted).is_some());
+
+    let xrange = Request::XRange { key: key(), start: "-".to_string(), end: "+".to_string(), count: None };
+    assert_eq!(disorder(&xrange, &strings(&["1-0", "f0", "b", "f1", "a", "2-0", "f0", "x"]), &sorted), None);
+    assert!(disorder(&xrange, &strings(&["1-0", "f1", "a", "f0", "b"]), &sorted).is_some());
+
+    // An error or a reply of another shape is left to the comparison.
+    assert_eq!(disorder(&smembers, &Response::Error("x".to_string()), &sorted), None);
+    let lrange = Request::LRange { key: key(), start: 0, stop: -1 };
+    assert_eq!(disorder(&lrange, &strings(&["b", "a"]), &sorted), None);
+}
+
+/// A right-hand engine that returns `SMEMBERS` in descending order.
+struct ReversingEngine {
+    inner: CommandExecutor,
+}
+
+#[async_trait]
+impl CommandEngine for ReversingEngine {
+    async fn execute(&self, request: Request, context: EngineContext<'_>) -> Result<Response> {
+        let reverse = matches!(request, Request::SMembers { .. });
+        let _ = context;
+        Ok(match self.inner.execute(request).await? {
+            Response::Array(mut items) if reverse => {
+                items.reverse();
+                Response::Array(items)
+            }
+            other => other,
+        })
+    }
+}
+
+#[test]
+fn an_unsorted_reply_from_the_right_hand_engine_is_caught() {
+    let reversing = EngineSpec {
+        label: "format 2 with SMEMBERS reversed",
+        open: Arc::new(|path, clock| {
+            let storage: Arc<dyn Storage> = open_format2_storage(path);
+            let inner = CommandExecutor::with_clock(storage.clone(), clock.clone());
+            let seam = SeamStorage { inner: storage, engine: Box::new(ReversingEngine { inner }) };
+            CommandExecutor::with_clock(Arc::new(seam), clock)
+        }),
+        verify: None,
+    };
+    // As sets the replies are equal, so only the order check can fail.
+    let config = RunConfig { comparison: Comparison::SORTED_ON_RIGHT, ..RunConfig::new(6, 1500) };
+    let mismatch = block_on(run_differential(config, &format1(), &reversing)).expect_err("the order was not checked");
+    let report = mismatch.to_string();
+    assert!(report.contains("must reply in ascending order"), "{}", report);
+    assert!(report.contains("SMembers"), "{}", report);
+    // The same engine passes when no order is promised.
+    let config = RunConfig { comparison: Comparison::ANY_ORDER, ..RunConfig::new(6, 600) };
+    block_on(run_differential(config, &format1(), &reversing)).unwrap_or_else(|mismatch| panic!("{}", mismatch));
+}
+
 // ---------------------------------------------------------------------------
 // Tests: the harness can fail
 // ---------------------------------------------------------------------------
@@ -2023,6 +3332,9 @@ fn reaches_the_engine(request: &Request) -> bool {
         Request::ZAdd { members, .. } => !members.iter().any(|(score, _)| score.is_nan()),
         Request::XAdd { id, .. } => XAddId::parse(id).is_ok(),
         Request::XRange { start, end, .. } => parse_stream_range(start, end).is_ok(),
+        Request::HScan { cursor, count, .. } | Request::SScan { cursor, count, .. } | Request::ZScan { cursor, count, .. } => {
+            scan::arguments(cursor, *count).is_ok()
+        }
         _ => true,
     }
 }
@@ -2037,7 +3349,10 @@ fn a_wrong_reply_is_caught_at_the_command_that_gave_it() {
     for nth in [0, 77, seen_by_engine.len() - 1] {
         let tamper_with = seen_by_engine[nth];
         let wrong = format1_through_seam("format 1 with one wrong reply", Arc::new(AtomicUsize::new(0)), Some(nth));
-        let mismatch = block_on(run_differential(RunConfig::new(6, 600), &format1(), &wrong))
+        // Without the calls that continue a generated scan, which the
+        // engine would see as well.
+        let config = RunConfig { follow_walks: false, ..RunConfig::new(6, 600) };
+        let mismatch = block_on(run_differential(config, &format1(), &wrong))
             .expect_err("a wrong reply went unnoticed");
         assert_eq!(mismatch.index, tamper_with, "{}", mismatch);
         assert_eq!(mismatch.phase, "command", "{}", mismatch);
@@ -2053,7 +3368,8 @@ fn a_wrong_reply_is_caught_at_the_command_that_gave_it() {
 fn a_wrong_reply_during_an_audit_is_caught() {
     // Request 250 is the first read of the first audit.
     let wrong = format1_through_seam("format 1 with one wrong reply", Arc::new(AtomicUsize::new(0)), Some(AUDIT_EVERY + 3));
-    let mismatch = block_on(run_differential(RunConfig::new(6, 600), &format1(), &wrong))
+    let config = RunConfig { follow_walks: false, ..RunConfig::new(6, 600) };
+    let mismatch = block_on(run_differential(config, &format1(), &wrong))
         .expect_err("a wrong reply went unnoticed");
     assert_eq!((mismatch.phase, mismatch.index), ("audit", AUDIT_EVERY), "{}", mismatch);
 }

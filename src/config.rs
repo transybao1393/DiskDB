@@ -132,6 +132,16 @@ pub struct Config {
     pub block_cache_mb: usize,
     /// When writes are synced to disk. Defaults to once a second.
     pub sync_mode: SyncMode,
+    /// The storage format a new, empty database is created in: 1 (the
+    /// default) or 2 (experimental). A database that already exists keeps
+    /// the format it was created in.
+    pub storage_format: u32,
+    /// Whether a format-2 database is opened with its index and read
+    /// settings (`StorageOptions::format2`). On by default; turning it off
+    /// opens the database with the RocksDB options of a format-1 database.
+    /// It changes nothing on disk that a later open cannot read, and has
+    /// no effect on a format-1 database.
+    pub format2_tuning: bool,
     /// Seconds a shutdown waits for open connections to finish before the
     /// remaining ones are aborted.
     pub shutdown_timeout_secs: u64,
@@ -157,6 +167,8 @@ impl Config {
     /// Read the configuration from `DISKDB_*` environment variables.
     ///
     /// Fails if `DISKDB_SYNC` is set to a value that is not a sync mode, if
+    /// `DISKDB_STORAGE_FORMAT` is not `1` or `2`, if `DISKDB_FORMAT2_TUNING`
+    /// is not an on/off value, if
     /// `DISKDB_UNIX_SOCKET_PERM` is not an octal file mode, if `DISKDB_TCP`
     /// or `DISKDB_PROTECTED_MODE` is not an on/off value, if the password
     /// settings are unusable (both `DISKDB_PASSWORD` and
@@ -175,6 +187,21 @@ impl Config {
                         sync
                     ))
                 })?;
+            }
+        }
+
+        if let Ok(format) = std::env::var("DISKDB_STORAGE_FORMAT") {
+            // An empty value is treated as unset.
+            match format.trim() {
+                "" => {}
+                "1" => config.storage_format = 1,
+                "2" => config.storage_format = 2,
+                _ => {
+                    return Err(DiskDBError::Config(format!(
+                        "Invalid DISKDB_STORAGE_FORMAT value '{}': expected 1 or 2",
+                        format
+                    )))
+                }
             }
         }
 
@@ -210,6 +237,20 @@ impl Config {
                     return Err(DiskDBError::Config(format!(
                         "Invalid DISKDB_TCP value '{}': expected on or off",
                         tcp
+                    )))
+                }
+            }
+        }
+
+        if let Ok(tuning) = std::env::var("DISKDB_FORMAT2_TUNING") {
+            match tuning.trim().to_ascii_lowercase().as_str() {
+                "" => {}
+                "off" | "false" | "0" => config.format2_tuning = false,
+                "on" | "true" | "1" => config.format2_tuning = true,
+                _ => {
+                    return Err(DiskDBError::Config(format!(
+                        "Invalid DISKDB_FORMAT2_TUNING value '{}': expected on or off",
+                        tuning
                     )))
                 }
             }
@@ -418,6 +459,8 @@ impl Default for Config {
             idle_timeout_secs: 0,
             block_cache_mb: 64,
             sync_mode: SyncMode::default(),
+            storage_format: crate::storage::format::DEFAULT_NEW_FORMAT_VERSION,
+            format2_tuning: true,
             shutdown_timeout_secs: 5,
             use_tls: false,
             cert_path: None,

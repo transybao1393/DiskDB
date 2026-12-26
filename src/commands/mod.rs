@@ -2,6 +2,7 @@ use crate::clock::{Clock, SystemClock};
 use crate::data_types::{parse_stream_range, DataType, XAddId, NOT_A_FLOAT, WRONGTYPE};
 use crate::error::{DiskDBError, Result};
 use crate::protocol::{Request, Response};
+use crate::scan;
 use crate::storage::engine::EngineContext;
 use crate::storage::Storage;
 use std::collections::hash_map::DefaultHasher;
@@ -90,6 +91,8 @@ impl CommandExecutor {
     /// - `ZADD`: no score is NaN.
     /// - `XADD`: the ID is `*`, `<ms>-*`, `<ms>` or `<ms>-<seq>`, and not `0-0`.
     /// - `XRANGE`: both bounds are `-`, `+`, `<ms>` or `<ms>-<seq>`.
+    /// - `HSCAN`, `SSCAN`, `ZSCAN`: the cursor is one, and `COUNT` is in
+    ///   `1..=10000` ([`crate::scan::arguments`]).
     /// - `DEL`: a key named more than once is kept once, so it is deleted
     ///   and counted once.
     ///
@@ -104,6 +107,13 @@ impl CommandExecutor {
             }
             Request::XRange { start, end, .. } => {
                 parse_stream_range(start, end).map_err(Response::Error)?;
+            }
+            Request::HScan { cursor, count, .. }
+            | Request::SScan { cursor, count, .. }
+            | Request::ZScan { cursor, count, .. } => {
+                // The text a parser's refusal of the same arguments has.
+                scan::arguments(cursor, *count)
+                    .map_err(|message| Response::Error(DiskDBError::Protocol(message.to_string()).to_string()))?;
             }
             Request::Del { keys } => {
                 let mut seen = std::collections::HashSet::new();
@@ -416,6 +426,11 @@ impl CommandExecutor {
                 }
             }
             
+            // Cursor commands
+            Request::HScan { key, cursor, count } => self.scan_format1(&key, &cursor, count, "hash").await,
+            Request::SScan { key, cursor, count } => self.scan_format1(&key, &cursor, count, "set").await,
+            Request::ZScan { key, cursor, count } => self.scan_format1(&key, &cursor, count, "zset").await,
+
             // JSON operations
             Request::JsonSet { key, path, value } => {
                 let json_value: serde_json::Value = serde_json::from_str(&value)
@@ -565,6 +580,69 @@ impl CommandExecutor {
         }
     }
     
+    /// `HSCAN`, `SSCAN` or `ZSCAN` on a format-1 database.
+    ///
+    /// Format 1 stores a collection as one value, and a hash or set in no
+    /// particular order, so every call reads the whole collection and picks
+    /// out the `COUNT` elements that follow the cursor in field or member
+    /// order: O(n) per call whatever `COUNT` is, and O(n² / COUNT) for a
+    /// full walk. The cursor and the elements of each call are those of
+    /// [`crate::scan`], the same as in format 2.
+    async fn scan_format1(&self, key: &str, cursor: &str, count: Option<usize>, wanted: &str) -> Result<Response> {
+        let (position, count) = scan::arguments(cursor, count).map_err(|message| DiskDBError::Protocol(message.to_string()))?;
+        /// What follows a field or member in the reply.
+        enum Second {
+            Nothing,
+            Value(String),
+            /// Printed as ZSCORE prints it, and only for the elements returned.
+            Score(f64),
+        }
+        let mut elements: Vec<(String, Second)> = match (self.storage.get(key).await?, wanted) {
+            (None, _) => Vec::new(),
+            (Some(DataType::Hash(hash)), "hash") => {
+                hash.into_iter().map(|(field, value)| (field, Second::Value(value))).collect()
+            }
+            (Some(DataType::Set(set)), "set") => set.into_iter().map(|member| (member, Second::Nothing)).collect(),
+            (Some(DataType::SortedSet(zset)), "zset") => {
+                zset.into_iter().map(|(member, score)| (member, Second::Score(score))).collect()
+            }
+            (Some(_), _) => return Ok(Response::Error(WRONGTYPE.to_string())),
+        };
+        // Only what lies after the cursor matters, and of that only the
+        // first `count` elements and whether anything follows them. A
+        // selection finds those without sorting the rest.
+        if let scan::Position::After(after) = &position {
+            elements.retain(|element| element.0.as_bytes() > after.as_slice());
+        }
+        let by_member = |a: &(String, Second), b: &(String, Second)| a.0.as_bytes().cmp(b.0.as_bytes());
+        if elements.len() > count + 1 {
+            elements.select_nth_unstable_by(count, by_member);
+            elements[..count].sort_unstable_by(by_member);
+            if elements[count - 1].0.len() <= scan::MAX_CURSOR_MEMBER_BYTES {
+                // The call ends at the `count`th element; one more is kept
+                // to show that the walk does not.
+                elements.truncate(count + 1);
+            } else {
+                // The call has to go on past a member too long for a
+                // cursor: it needs the order of what follows.
+                elements.sort_unstable_by(by_member);
+            }
+        } else {
+            elements.sort_unstable_by(by_member);
+        }
+        let (page, next) = scan::page(&elements, |element| element.0.as_bytes(), &scan::Position::Start, count);
+        let mut reply = Vec::with_capacity(page.len() * 2);
+        for (member, second) in page {
+            reply.push(Response::String(Some(member.clone())));
+            match second {
+                Second::Nothing => {}
+                Second::Value(value) => reply.push(Response::String(Some(value.clone()))),
+                Second::Score(score) => reply.push(Response::String(Some(score.to_string()))),
+            }
+        }
+        Ok(scan::reply(next, reply))
+    }
+
     async fn execute_incr(&self, key: &str, delta: i64) -> Result<Response> {
         let result = match self.storage.get(key).await? {
             Some(mut data) => {

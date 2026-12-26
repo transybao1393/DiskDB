@@ -4,7 +4,9 @@ use async_trait::async_trait;
 
 pub mod engine;
 pub mod format;
+pub mod migrate;
 pub mod rocksdb_storage;
+pub mod v2;
 
 use engine::CommandEngine;
 

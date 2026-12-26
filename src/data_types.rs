@@ -7,7 +7,7 @@ pub const WRONGTYPE: &str = "WRONGTYPE Operation against a key holding the wrong
 
 /// Resolve Redis-style inclusive `start..=stop` indexes, where negative values
 /// count from the end, into a half-open range that is safe to slice with.
-fn resolve_range(start: i64, stop: i64, len: usize) -> std::ops::Range<usize> {
+pub(crate) fn resolve_range(start: i64, stop: i64, len: usize) -> std::ops::Range<usize> {
     let len = len as i64;
     let start = if start < 0 { (len + start).max(0) } else { start.min(len) };
     let stop = if stop < 0 { len + stop } else { stop.min(len - 1) };

@@ -1,11 +1,24 @@
 use crate::data_types::DataType;
 use crate::error::{DiskDBError, Result};
-use crate::storage::format::{self, FormatMarker, CURRENT_FORMAT_VERSION, FORMAT_MARKER_KEY};
+use crate::protocol::{Request, Response};
+use crate::storage::engine::{CommandEngine, EngineContext};
+use crate::storage::format::{
+    self, FormatMarker, DEFAULT_NEW_FORMAT_VERSION, FORMAT_MARKER_KEY, MAX_SUPPORTED_FORMAT_VERSION,
+};
+use crate::storage::v2::check::CheckReport;
+use crate::storage::v2::elements::SeekMode;
+use crate::storage::v2::keys;
+use crate::storage::v2::{
+    EngineCounters, EngineTuning, V2Engine, V2Options, DEFAULT_INLINE_MAX_BYTES, DEFAULT_INLINE_MAX_ENTRIES,
+};
 use crate::storage::Storage;
 use async_trait::async_trait;
 use crate::config::{Config, SyncMode};
 use rocksdb::checkpoint::Checkpoint;
-use rocksdb::{BlockBasedOptions, Cache, DBCompressionType, IteratorMode, Options, WriteBatch, WriteOptions, DB};
+use rocksdb::{
+    BlockBasedOptions, Cache, DBCompressionType, DataBlockIndexType, IteratorMode, Options, ReadOptions,
+    SliceTransform, WriteBatch, WriteOptions, DB,
+};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -13,6 +26,135 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Settings that apply to a storage format 2 database only. A format-1
+/// database is opened exactly as it always was, whatever is set here.
+///
+/// None of them is part of the on-disk format: a database written with any
+/// combination opens, reads and writes the same with any other, and the
+/// combination may change between one open and the next. The measurements
+/// behind the defaults are in `docs/storage-format-2-tuning.md`.
+///
+/// A setting that needs another one that is off has no effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Format2Tuning {
+    /// Open the database with the prefix extractor
+    /// [`keys::PREFIX_EXTRACTOR_NAME`]: the prefix of an element key is its
+    /// collection (`00 01 cid`), and no other key has one. Table files
+    /// written while it is on carry a prefix filter entry per collection
+    /// beside the whole-key entries, which stay.
+    pub prefix_extractor: bool,
+    /// Scans inside one collection seek by prefix, so they skip the table
+    /// files and memtables whose filter does not hold the collection. Has
+    /// an effect only with `prefix_extractor`; every other iterator of the
+    /// code base seeks in total order regardless.
+    pub prefix_seek: bool,
+    /// A bloom filter over the collection prefixes held in each memtable
+    /// (a fiftieth of the write buffer). Has an effect only with
+    /// `prefix_extractor`.
+    pub memtable_prefix_bloom: bool,
+    /// The same memtable bloom filter also holds every whole key, so a
+    /// point read of a key that is not in the memtable does not search it.
+    pub memtable_whole_key_filter: bool,
+    /// Table files get a hash index inside each data block
+    /// (`DataBlockIndexType::BinaryAndHash`) for point reads. Files written
+    /// without it stay readable, and files written with it are readable
+    /// without it.
+    pub data_block_hash_index: bool,
+    /// `SET` does not read the header it replaces when the key certainly
+    /// has no per-element collection (no directory record in any memtable
+    /// or table filter).
+    pub blind_set: bool,
+    /// Ask for a memtable flush once this many per-element collections
+    /// have been removed whole since the last time; 0 never asks. Each
+    /// removal writes a range tombstone, and the first read after it sorts
+    /// all the range tombstones of the memtable again, so without a limit
+    /// that read takes time in proportion to their number.
+    pub teardown_flush_limit: u32,
+    /// Compact the key range of one collection, on a background thread,
+    /// when a scan of it stepped over this many removed element records,
+    /// and over as many again for every 2,000 steps the scan took; 0 never
+    /// does. At 2,000 that is a scan that met 2,000 more tombstones than
+    /// it took steps; at 1, nearly any scan that met one. Every element
+    /// removed from a hash, a set or a sorted set, and every changed
+    /// score, leaves a tombstone that scans step over until a compaction
+    /// reaches the bottom level, and RocksDB starts none for one small key
+    /// range. A collection that loses eight times this many records
+    /// without being scanned is scanned by the same thread, which applies
+    /// the same rule. No command waits for any of it.
+    pub churn_compaction_limit: u32,
+    /// After a compaction made for `churn_compaction_limit` the background
+    /// thread starts no other for this many times as long as that one
+    /// took: at 19, it compacts for at most a twentieth of the time. Such
+    /// a compaction rewrites every table file that overlaps the
+    /// collection, and level 1 as a whole once the memtable is flushed
+    /// over it, however small the collection is. 0 lets one compaction
+    /// follow another at once.
+    pub churn_compaction_rest: u32,
+}
+
+impl Format2Tuning {
+    /// Everything off: a format-2 database opened with the RocksDB options
+    /// of a format-1 database.
+    pub const NONE: Format2Tuning = Format2Tuning {
+        prefix_extractor: false,
+        prefix_seek: false,
+        memtable_prefix_bloom: false,
+        memtable_whole_key_filter: false,
+        data_block_hash_index: false,
+        blind_set: false,
+        teardown_flush_limit: 0,
+        churn_compaction_limit: 0,
+        churn_compaction_rest: 0,
+    };
+
+    /// The recommended settings.
+    pub const RECOMMENDED: Format2Tuning = Format2Tuning {
+        prefix_extractor: true,
+        prefix_seek: true,
+        memtable_prefix_bloom: true,
+        memtable_whole_key_filter: true,
+        data_block_hash_index: false,
+        blind_set: true,
+        teardown_flush_limit: 2000,
+        churn_compaction_limit: 2000,
+        churn_compaction_rest: 19,
+    };
+
+    /// True if a database must be opened with other RocksDB options than a
+    /// format-1 database gets.
+    fn changes_database_options(&self) -> bool {
+        self.prefix_extractor || self.memtable_whole_key_filter || self.data_block_hash_index
+    }
+
+    fn engine(&self) -> EngineTuning {
+        EngineTuning {
+            seek_mode: if self.prefix_extractor && self.prefix_seek { SeekMode::Prefix } else { SeekMode::TotalOrder },
+            blind_set: self.blind_set,
+            teardown_flush_limit: self.teardown_flush_limit,
+            churn_compaction_limit: self.churn_compaction_limit,
+            churn_compaction_rest: self.churn_compaction_rest,
+        }
+    }
+}
+
+impl Default for Format2Tuning {
+    fn default() -> Self {
+        Format2Tuning::RECOMMENDED
+    }
+}
+
+/// Fraction of the write buffer given to a memtable's bloom filter when
+/// [`Format2Tuning::memtable_prefix_bloom`] or
+/// [`Format2Tuning::memtable_whole_key_filter`] is on.
+///
+/// A fiftieth: 1.3 MiB for the default 64 MiB write buffer, which is ten
+/// bits a key or more for a full memtable of small records. A tenth, the
+/// value RocksDB's documentation suggests, read no faster and made a
+/// batch of new element keys 13 to 35% slower to write, because the
+/// filter no longer fits in the processor's cache
+/// (`memtable_filter_size` in `tests/v2_tuning_bench.rs`).
+const MEMTABLE_BLOOM_RATIO: f64 = 0.02;
 
 /// Tuning and backup settings for [`RocksDBStorage`].
 #[derive(Debug, Clone)]
@@ -29,6 +171,21 @@ pub struct StorageOptions {
     /// How often the background flusher syncs the write-ahead log. Only used
     /// with [`SyncMode::EverySec`].
     pub sync_interval: Duration,
+    /// The storage format a new, empty database is created in: 1, or 2
+    /// (experimental). It has no effect on a database that already exists,
+    /// which always opens in the format its marker names.
+    pub new_database_format: u32,
+    /// Storage format 2 only: a set or hash with more entries than this is
+    /// stored as one record per entry instead of inside its header record.
+    /// A tuning setting, not part of the format: a database is readable and
+    /// writable whatever it was written with.
+    pub inline_max_entries: usize,
+    /// Storage format 2 only: a set or hash whose header record would be
+    /// longer than this many bytes is stored as one record per entry.
+    pub inline_max_bytes: usize,
+    /// Storage format 2 only: index and read settings. Format-1 databases
+    /// ignore them.
+    pub format2: Format2Tuning,
 }
 
 impl Default for StorageOptions {
@@ -39,6 +196,10 @@ impl Default for StorageOptions {
             backup_dir: None,
             sync_mode: SyncMode::default(),
             sync_interval: Duration::from_secs(1),
+            new_database_format: DEFAULT_NEW_FORMAT_VERSION,
+            inline_max_entries: DEFAULT_INLINE_MAX_ENTRIES,
+            inline_max_bytes: DEFAULT_INLINE_MAX_BYTES,
+            format2: Format2Tuning::default(),
         }
     }
 }
@@ -50,6 +211,8 @@ impl From<&Config> for StorageOptions {
             background_threads: config.thread_pool_size,
             backup_dir: config.backup_path.clone(),
             sync_mode: config.sync_mode,
+            new_database_format: config.storage_format,
+            format2: if config.format2_tuning { Format2Tuning::default() } else { Format2Tuning::NONE },
             ..Self::default()
         }
     }
@@ -150,6 +313,45 @@ impl Drop for WalFlusher {
     }
 }
 
+/// The one way a change reaches the database: a `WriteBatch`, applied
+/// according to the sync policy. Every storage format writes through it.
+#[derive(Clone)]
+pub(crate) struct WritePath {
+    db: Arc<DB>,
+    sync_mode: SyncMode,
+    sync_state: Arc<SyncState>,
+}
+
+impl WritePath {
+    /// Apply a write according to the sync policy.
+    ///
+    /// With [`SyncMode::Always`] the write waits for a disk sync, so it runs
+    /// on the blocking pool instead of an async worker thread. Unsynced
+    /// writes only append to the WAL buffer and the memtable and stay inline.
+    pub(crate) async fn write(&self, batch: WriteBatch) -> Result<()> {
+        match self.sync_mode {
+            SyncMode::Always => {
+                let db = self.db.clone();
+                tokio::task::spawn_blocking(move || {
+                    let mut opts = WriteOptions::default();
+                    opts.set_sync(true);
+                    db.write_opt(batch, &opts)
+                })
+                .await
+                .map_err(|e| DiskDBError::Database(format!("Write task failed: {}", e)))??;
+            }
+            SyncMode::EverySec => {
+                self.db.write(batch)?;
+                self.sync_state.dirty.store(true, Ordering::SeqCst);
+            }
+            SyncMode::No => {
+                self.db.write(batch)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 pub struct RocksDBStorage {
     // Declared before `db` so the flusher is stopped and joined while the
     // database is still open.
@@ -159,6 +361,12 @@ pub struct RocksDBStorage {
     sync_mode: SyncMode,
     sync_state: Arc<SyncState>,
     format: FormatMarker,
+    /// What the database was opened with. Meaningful for format 2 only.
+    format2: Format2Tuning,
+    write_path: WritePath,
+    /// The command engine of a format-2 database. `None` for format 1,
+    /// whose commands run on `get` and `set` below.
+    v2: Option<V2Engine>,
 }
 
 impl RocksDBStorage {
@@ -170,25 +378,51 @@ impl RocksDBStorage {
     /// Open (or create) a database with explicit tuning and backup settings.
     pub fn with_options<P: AsRef<Path>>(path: P, options: &StorageOptions) -> Result<Self> {
         let path = path.as_ref();
+        if !matches!(options.new_database_format, 1 | 2) {
+            return Err(DiskDBError::Config(format!(
+                "Invalid storage format {} for a new database: expected 1 or 2",
+                options.new_database_format
+            )));
+        }
 
-        let mut opts = Options::default();
-        opts.create_if_missing(true);
-        // LZ4 is cheap enough to leave on for every level. Files written with
-        // another codec by an earlier version stay readable.
-        opts.set_compression_type(DBCompressionType::Lz4);
-        opts.increase_parallelism(options.background_threads.clamp(1, 64) as i32);
+        // A migration that was interrupted between its two renames leaves
+        // no directory at `path`; opening would create an empty database
+        // there. Refuse while anything of a migration is left.
+        if let Some(unfinished) = crate::storage::migrate::unfinished_migration(path) {
+            return Err(DiskDBError::Database(unfinished));
+        }
 
-        let mut table = BlockBasedOptions::default();
-        // Most commands are point lookups; a bloom filter lets a lookup for a
-        // missing key skip reading data blocks.
-        table.set_bloom_filter(10.0, false);
-        table.set_block_cache(&Cache::new_lru_cache(options.block_cache_bytes));
-        opts.set_block_based_table_factory(&table);
-
-        let db = DB::open(&opts, path)?;
-        // Before anything else touches the data: refuse a format this binary
-        // cannot handle, and stamp a new or unmarked database.
-        let format = check_or_stamp_format(&db)?;
+        // Which options a database is opened with depends on its format,
+        // and its format is in the marker, which can only be read from an
+        // open database. A directory with no database in it becomes one of
+        // the configured format; anything else is opened as format 1 first.
+        // If the marker then says otherwise, the database is closed and
+        // opened again with the options of its real format.
+        let tuned = options.format2.changes_database_options();
+        let mut as_format2 = tuned && options.new_database_format == 2 && !path.join("CURRENT").exists();
+        let mut attempts = 0;
+        let (db, format) = loop {
+            let opts = if as_format2 { format2_database_options(options) } else { database_options(options) };
+            let db = DB::open(&opts, path)?;
+            // Before anything else touches the data: refuse a format this
+            // binary cannot handle, and stamp a new or unmarked database.
+            let format = check_or_stamp_format(&db, options.new_database_format)?;
+            let is_format2 = tuned && uses_format2_layout(&format);
+            if is_format2 == as_format2 {
+                break (db, format);
+            }
+            attempts += 1;
+            if attempts > 2 {
+                // The marker is never rewritten, so this cannot happen
+                // unless the directory is being replaced underneath.
+                return Err(DiskDBError::Database(format!(
+                    "The storage format marker of {} changed while the database was being opened",
+                    path.display()
+                )));
+            }
+            drop(db);
+            as_format2 = is_format2;
+        };
 
         let backup_dir = options
             .backup_dir
@@ -206,6 +440,25 @@ impl RocksDBStorage {
             SyncMode::Always | SyncMode::No => None,
         };
 
+        let write_path = WritePath { db: db.clone(), sync_mode: options.sync_mode, sync_state: sync_state.clone() };
+        // The marker's minimum reader version names the layout of the data:
+        // anything a format-1 reader may use is format-1 data, whatever the
+        // format version says. See `uses_format2_layout`.
+        let v2 = if uses_format2_layout(&format) {
+            let v2_options =
+                V2Options { inline_max_entries: options.inline_max_entries, inline_max_bytes: options.inline_max_bytes };
+            // Prefix seeks are only right on a database that was opened
+            // with the extractor, which `as_format2` says this one was.
+            let tuning = if as_format2 {
+                options.format2.engine()
+            } else {
+                EngineTuning { seek_mode: SeekMode::TotalOrder, ..options.format2.engine() }
+            };
+            Some(V2Engine::open(db.clone(), write_path.clone(), v2_options, tuning)?)
+        } else {
+            None
+        };
+
         Ok(Self {
             _flusher: flusher,
             db,
@@ -213,6 +466,9 @@ impl RocksDBStorage {
             sync_mode: options.sync_mode,
             sync_state,
             format,
+            format2: options.format2,
+            write_path,
+            v2,
         })
     }
 
@@ -235,31 +491,60 @@ impl RocksDBStorage {
     }
 
     /// Apply a write according to the sync policy.
-    ///
-    /// With [`SyncMode::Always`] the write waits for a disk sync, so it runs
-    /// on the blocking pool instead of an async worker thread. Unsynced
-    /// writes only append to the WAL buffer and the memtable and stay inline.
     async fn write(&self, batch: WriteBatch) -> Result<()> {
-        match self.sync_mode {
-            SyncMode::Always => {
-                let db = self.db.clone();
-                tokio::task::spawn_blocking(move || {
-                    let mut opts = WriteOptions::default();
-                    opts.set_sync(true);
-                    db.write_opt(batch, &opts)
-                })
-                .await
-                .map_err(|e| DiskDBError::Database(format!("Write task failed: {}", e)))??;
-            }
-            SyncMode::EverySec => {
-                self.db.write(batch)?;
-                self.sync_state.dirty.store(true, Ordering::SeqCst);
-            }
-            SyncMode::No => {
-                self.db.write(batch)?;
-            }
-        }
-        Ok(())
+        self.write_path.write(batch).await
+    }
+
+    /// Run the consistency checker of storage format 2 on the open
+    /// database: every header, directory record and element record is read
+    /// and checked against the others. `None` for a format-1 database,
+    /// which has nothing of the kind to check.
+    ///
+    /// The check reads the whole database through a snapshot. It is meant
+    /// for tests and tools, not for a serving path.
+    pub fn check(&self) -> Result<Option<CheckReport>> {
+        self.v2.as_ref().map(|v2| v2.check()).transpose()
+    }
+
+    /// What the format-2 engine has done to per-element collections since
+    /// the database was opened. `None` for a format-1 database.
+    pub fn format2_counters(&self) -> Option<EngineCounters> {
+        self.v2.as_ref().map(|v2| v2.counters())
+    }
+
+    /// Compact the whole database into its bottom level, and wait for it.
+    /// For tools, tests and measurements: the server never needs it, since
+    /// RocksDB compacts in the background.
+    pub fn compact(&self) {
+        self.db.compact_range::<&[u8], &[u8]>(None, None);
+    }
+
+    /// Wait until the background thread of
+    /// [`Format2Tuning::churn_compaction_limit`] has finished every
+    /// compaction asked for so far, for at most `at_most`. True if it has,
+    /// or if the database has no such thread. For tests and measurements.
+    #[doc(hidden)]
+    pub fn wait_for_churn_compactions(&self, at_most: Duration) -> bool {
+        self.v2.as_ref().map_or(true, |v2| v2.wait_for_churn_compactions(at_most))
+    }
+
+    /// A numeric RocksDB property of the open database, such as
+    /// `rocksdb.cur-size-all-mem-tables`. `None` if RocksDB has no such
+    /// property. For diagnostics and measurements.
+    pub fn rocksdb_property(&self, name: &str) -> Option<u64> {
+        self.db.property_int_value(name).ok().flatten()
+    }
+
+    /// The format-2 settings in effect for this database: `None` for a
+    /// format-1 database, which has none.
+    pub fn format2_tuning(&self) -> Option<Format2Tuning> {
+        self.v2.as_ref().map(|_| self.format2)
+    }
+
+    /// The format-2 engine, for tests inside the crate.
+    #[cfg(test)]
+    pub(crate) fn v2_engine(&self) -> Option<&V2Engine> {
+        self.v2.as_ref()
     }
 
     /// Directory that [`Storage::backup`] writes to.
@@ -268,28 +553,123 @@ impl RocksDBStorage {
     }
 }
 
+/// The RocksDB options every database was opened with before storage
+/// format 2 had options of its own, and the options a format-1 database is
+/// still opened with. Nothing in here may depend on
+/// [`StorageOptions::format2`].
+///
+/// Public for tests and measurements, which open a database directory with
+/// RocksDB directly and need the options the server would use.
+#[doc(hidden)]
+pub fn database_options(options: &StorageOptions) -> Options {
+    let mut opts = Options::default();
+    opts.create_if_missing(true);
+    // LZ4 is cheap enough to leave on for every level. Files written with
+    // another codec by an earlier version stay readable.
+    opts.set_compression_type(DBCompressionType::Lz4);
+    opts.increase_parallelism(options.background_threads.clamp(1, 64) as i32);
+
+    let mut table = BlockBasedOptions::default();
+    // Most commands are point lookups; a bloom filter lets a lookup for a
+    // missing key skip reading data blocks.
+    table.set_bloom_filter(10.0, false);
+    table.set_block_cache(&Cache::new_lru_cache(options.block_cache_bytes));
+    opts.set_block_based_table_factory(&table);
+    opts
+}
+
+/// The RocksDB options of a format-2 database: those of
+/// [`database_options`], and what [`StorageOptions::format2`] adds.
+///
+/// Public for tests and measurements, like [`database_options`].
+#[doc(hidden)]
+pub fn format2_database_options(options: &StorageOptions) -> Options {
+    let tuning = &options.format2;
+    let mut opts = Options::default();
+    opts.create_if_missing(true);
+    opts.set_compression_type(DBCompressionType::Lz4);
+    opts.increase_parallelism(options.background_threads.clamp(1, 64) as i32);
+
+    let mut table = BlockBasedOptions::default();
+    table.set_bloom_filter(10.0, false);
+    format2_table_settings(tuning, &mut table);
+    table.set_block_cache(&Cache::new_lru_cache(options.block_cache_bytes));
+    opts.set_block_based_table_factory(&table);
+
+    format2_prefix_extractor(tuning, &mut opts);
+    let memtable_prefix_bloom = tuning.prefix_extractor && tuning.memtable_prefix_bloom;
+    if memtable_prefix_bloom || tuning.memtable_whole_key_filter {
+        opts.set_memtable_prefix_bloom_ratio(MEMTABLE_BLOOM_RATIO);
+        opts.set_memtable_whole_key_filtering(tuning.memtable_whole_key_filter);
+    }
+    opts
+}
+
+/// What `tuning` changes in how the table files of a format-2 database are
+/// written, apart from the prefix extractor. For
+/// [`format2_database_options`], and for a migration, which writes the
+/// table files a server will read.
+pub(crate) fn format2_table_settings(tuning: &Format2Tuning, table: &mut BlockBasedOptions) {
+    // Whole keys stay in the filter: every point read of a header or of an
+    // element uses it. With a prefix extractor the same filter also gets
+    // one entry per collection in the file.
+    table.set_whole_key_filtering(true);
+    if tuning.data_block_hash_index {
+        table.set_data_block_index_type(DataBlockIndexType::BinaryAndHash);
+    }
+}
+
+/// The prefix extractor of a format-2 database, if `tuning` has one. Table
+/// files written under it carry a prefix filter entry per collection.
+pub(crate) fn format2_prefix_extractor(tuning: &Format2Tuning, opts: &mut Options) {
+    if tuning.prefix_extractor {
+        opts.set_prefix_extractor(SliceTransform::create(
+            keys::PREFIX_EXTRACTOR_NAME,
+            keys::prefix_of,
+            Some(keys::prefix_in_domain),
+        ));
+    }
+}
+
+/// True if the data under `marker` is laid out as storage format 2, so
+/// that commands must run on the format-2 engine.
+///
+/// The layout is named by `min_reader_version`, not by `format_version`: a
+/// marker promises that a binary supporting `min_reader_version` can use the
+/// data, so a database marked `(2, 1)` holds data a format-1 binary can use,
+/// which is format-1 data. Format 2 itself is a breaking change and is
+/// marked `(2, 2)`.
+fn uses_format2_layout(marker: &FormatMarker) -> bool {
+    marker.min_reader_version >= 2
+}
+
 /// Apply the open-time format rules and return the database's marker.
+/// `new_database_format` is the format an empty database is created in.
 ///
 /// This reads and writes the marker with the raw database handle, below the
 /// reserved-key guard that client commands go through.
-fn check_or_stamp_format(db: &DB) -> Result<FormatMarker> {
+fn check_or_stamp_format(db: &DB, new_database_format: u32) -> Result<FormatMarker> {
     if let Some(bytes) = db.get(FORMAT_MARKER_KEY)? {
         let marker = FormatMarker::decode(&bytes)?;
         marker.check_supported()?;
-        if marker.format_version > CURRENT_FORMAT_VERSION {
+        if marker.format_version > MAX_SUPPORTED_FORMAT_VERSION {
             log::warn!(
-                "Database is at {}; this binary writes format version {} and leaves the marker as it is",
+                "Database is at {}; this binary supports up to format version {} and leaves the marker as it is",
                 marker,
-                CURRENT_FORMAT_VERSION
+                MAX_SUPPORTED_FORMAT_VERSION
             );
         }
         // Never rewritten here, in particular never downward.
         return Ok(marker);
     }
 
-    // No marker. The marker is the only reserved record, so any entry at all
-    // means data from before the marker existed (format version 0).
-    let mut entries = db.iterator(IteratorMode::Start);
+    // No marker. Every database gets one when it is created, so any entry at
+    // all means data from before the marker existed (format version 0).
+    // The probe must see a key of any kind, so it seeks in total order:
+    // the database may be open with a prefix extractor.
+    let mut total_order = ReadOptions::default();
+    total_order.set_total_order_seek(true);
+    let mut entries = db.iterator_opt(IteratorMode::Start, total_order);
     let has_data = match entries.next() {
         Some(entry) => {
             entry?;
@@ -299,7 +679,8 @@ fn check_or_stamp_format(db: &DB) -> Result<FormatMarker> {
     };
     drop(entries);
 
-    let marker = FormatMarker::CURRENT;
+    // Unmarked data is format-1 data whatever a new database would get.
+    let marker = if has_data { FormatMarker::CURRENT } else { FormatMarker::for_new_database(new_database_format) };
     // Written once per database, so make it durable whatever the sync mode.
     let mut sync = WriteOptions::default();
     sync.set_sync(true);
@@ -352,6 +733,9 @@ fn validate_backup_name(name: &str) -> Result<()> {
 #[async_trait]
 impl Storage for RocksDBStorage {
     async fn get(&self, key: &str) -> Result<Option<DataType>> {
+        if let Some(v2) = &self.v2 {
+            return v2.whole_value(key);
+        }
         check_user_key(key)?;
         match self.db.get(key.as_bytes())? {
             Some(value) => {
@@ -364,6 +748,9 @@ impl Storage for RocksDBStorage {
     }
 
     async fn set(&self, key: &str, value: DataType) -> Result<()> {
+        if let Some(v2) = &self.v2 {
+            return v2.replace_whole_value(key, &value).await;
+        }
         check_user_key(key)?;
         let serialized = bincode::serialize(&value)
             .map_err(|e| DiskDBError::Database(format!("Serialization error: {}", e)))?;
@@ -373,6 +760,9 @@ impl Storage for RocksDBStorage {
     }
 
     async fn delete(&self, key: &str) -> Result<bool> {
+        if let Some(v2) = &self.v2 {
+            return Ok(v2.delete_keys(std::slice::from_ref(&key.to_string())).await? > 0);
+        }
         check_user_key(key)?;
         let exists = self.exists(key).await?;
         if exists {
@@ -384,11 +774,17 @@ impl Storage for RocksDBStorage {
     }
 
     async fn exists(&self, key: &str) -> Result<bool> {
+        if let Some(v2) = &self.v2 {
+            return Ok(v2.count_existing(std::slice::from_ref(&key.to_string()))? > 0);
+        }
         check_user_key(key)?;
         Ok(self.db.get(key.as_bytes())?.is_some())
     }
 
     async fn get_type(&self, key: &str) -> Result<Option<String>> {
+        if let Some(v2) = &self.v2 {
+            return v2.type_name(key);
+        }
         check_user_key(key)?;
         match self.get(key).await? {
             Some(data) => Ok(Some(data.type_name().to_string())),
@@ -397,6 +793,9 @@ impl Storage for RocksDBStorage {
     }
     
     async fn delete_multiple(&self, keys: &[String]) -> Result<usize> {
+        if let Some(v2) = &self.v2 {
+            return v2.delete_keys(keys).await;
+        }
         // Check every key before acting on any, so that a request naming a
         // reserved key has no effect at all.
         for key in keys {
@@ -470,7 +869,19 @@ impl Storage for RocksDBStorage {
         .map_err(|e| DiskDBError::Database(format!("Flush task failed: {}", e)))?
     }
 
+    fn command_engine(&self) -> Option<&dyn CommandEngine> {
+        // A format-2 database runs its commands on its own engine. Format 1
+        // has none: the executor's built-in code runs on `get` and `set`.
+        match self.v2 {
+            Some(_) => Some(self),
+            None => None,
+        }
+    }
+
     async fn exists_multiple(&self, keys: &[String]) -> Result<usize> {
+        if let Some(v2) = &self.v2 {
+            return v2.count_existing(keys);
+        }
         // Check every key before acting on any, so that a request naming a
         // reserved key has no effect at all.
         for key in keys {
@@ -483,5 +894,87 @@ impl Storage for RocksDBStorage {
             }
         }
         Ok(count)
+    }
+}
+
+/// The command engine of a format-2 database. The executor only ever calls
+/// it when [`Storage::command_engine`] returned `Some`.
+#[async_trait]
+impl CommandEngine for RocksDBStorage {
+    async fn execute(&self, request: Request, context: EngineContext<'_>) -> Result<Response> {
+        let Some(v2) = &self.v2 else {
+            return Err(DiskDBError::Database("This database has no command engine of its own".to_string()));
+        };
+        match request {
+            // A backup is a checkpoint of the whole database, whatever
+            // format its records are in.
+            Request::Backup { name } => Ok(Response::String(Some(self.backup(name.as_deref()).await?))),
+            request => v2.execute(request, context.clock.now_ms()).await,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The probe that tells an empty database from one made before the
+    /// marker existed must find a key of any kind. Here the database is
+    /// open with the format-2 options, its first keys look like the
+    /// elements of many collections and are all removed again (one by one
+    /// and by range, so that an iterator has to seek again inside RocksDB
+    /// to get past them), and the only live key comes after them.
+    #[test]
+    fn the_emptiness_probe_sees_past_removed_keys_of_many_prefixes() {
+        for (case, live) in [("a user key", &b"zebra"[..]), ("a key with a prefix", &[0, 1, 0, 0, 0, 0, 0, 0, 9, 9, 0, 7][..])] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let options = StorageOptions { new_database_format: 2, ..StorageOptions::default() };
+            assert!(options.format2.prefix_extractor && options.format2.memtable_prefix_bloom);
+            let db = DB::open(&format2_database_options(&options), dir.path().join("db")).unwrap();
+            // The live key is in the same table file as the keys that are
+            // removed, and the last of those is removed by range: the key
+            // after that tombstone has a prefix the file never saw, so an
+            // iterator that is sent there without total-order seek skips
+            // the file and the live key with it.
+            db.put(live, b"data from before the marker").unwrap();
+            for cid in 1..=121u64 {
+                for item in 0..12u64 {
+                    db.put(keys::element_key(cid, 0, &item.to_be_bytes()), b"x").unwrap();
+                }
+            }
+            db.flush().unwrap();
+            for cid in 1..=121u64 {
+                if cid % 2 == 0 {
+                    for item in 0..12u64 {
+                        db.delete(keys::element_key(cid, 0, &item.to_be_bytes())).unwrap();
+                    }
+                } else {
+                    let (from, to) = keys::collection_range(cid);
+                    let mut batch = WriteBatch::default();
+                    batch.delete_range(from, to);
+                    db.write(batch).unwrap();
+                }
+                if cid == 60 {
+                    db.flush().unwrap();
+                }
+            }
+            // Unmarked data is format 1 whatever a new database would be.
+            let marker = check_or_stamp_format(&db, 2).unwrap();
+            assert_eq!(marker, FormatMarker::CURRENT, "{}: the probe missed the only live key", case);
+        }
+    }
+
+    #[test]
+    fn an_empty_database_is_stamped_with_the_format_asked_for() {
+        for format in [1, 2] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let options = StorageOptions { new_database_format: format, ..StorageOptions::default() };
+            let db = DB::open(&format2_database_options(&options), dir.path().join("db")).unwrap();
+            // Keys that existed once do not make a database non-empty.
+            db.put(keys::element_key(3, 0, b"x"), b"x").unwrap();
+            db.delete(keys::element_key(3, 0, b"x")).unwrap();
+            let marker = check_or_stamp_format(&db, format).unwrap();
+            assert_eq!(marker, FormatMarker::for_new_database(format));
+        }
     }
 }
