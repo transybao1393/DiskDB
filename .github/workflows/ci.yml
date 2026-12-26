@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Build C code without -march=native so the uploaded binary runs on any
+  # CPU of the same architecture.
+  DISKDB_PORTABLE: "1"
+
+jobs:
+  linux:
+    name: Linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang libclang-dev pkg-config libssl-dev openssl
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.arch }}
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Test (default features)
+        run: cargo test --locked --no-fail-fast
+
+      # These tests share global allocator counters, so they run one at a time.
+      - name: Test (C parser and memory pool)
+        run: cargo test --locked --no-fail-fast --features memory_pool -- --test-threads=1
+
+      - name: Python client tests
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --quiet pytest ./clients/python
+          DISKDB_PATH="$RUNNER_TEMP/diskdb-data" ./target/release/diskdb &
+          server=$!
+          for _ in $(seq 1 50); do
+            if (exec 3<>/dev/tcp/127.0.0.1/6380) 2>/dev/null; then break; fi
+            sleep 0.2
+          done
+          status=0
+          (cd clients/python && ../../.venv/bin/python -m pytest test_diskdb.py) || status=$?
+          kill "$server"
+          exit "$status"
+
+      - name: Package binary
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])')
+          name="diskdb-${version}-linux-${{ matrix.arch }}"
+          mkdir "$name"
+          cp target/release/diskdb README.md "$name/"
+          tar -czf "$name.tar.gz" "$name"
+          echo "ARCHIVE=$name.tar.gz" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: diskdb-linux-${{ matrix.arch }}
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error

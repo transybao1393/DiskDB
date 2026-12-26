@@ -10,6 +10,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/transybao1393/DiskDB/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/transybao1393/DiskDB/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <img alt="Version 0.1.0" src="https://img.shields.io/badge/version-0.1.0-1e1b4b">
   <img alt="Status: experimental" src="https://img.shields.io/badge/status-experimental-b45309">
   <img alt="Rust 2021 edition" src="https://img.shields.io/badge/rust-2021_edition-1e1b4b?logo=rust&logoColor=white">
@@ -110,6 +111,8 @@ make docker-run       # docker run -p 6380:6380 --rm diskdb:0.1.0
 ### Release tarballs
 
 `make release-macos-arm`, `make release-macos-intel`, `make release-linux-x64` and `make release-linux-arm` build a binary for one target and package it under `builds/`. A macOS Apple Silicon tarball is checked in at `builds/diskdb-0.1.0-macos-aarch64.tar.gz`.
+
+Linux binaries for x86_64 and aarch64 are built by the [CI workflow](.github/workflows/ci.yml) on every push to `main` and attached to the workflow run as artifacts. Set `DISKDB_PORTABLE=1` when building a binary to run on another machine; without it the C code is compiled with `-march=native`.
 
 ## Configuration
 
@@ -394,6 +397,10 @@ The tests behind the `c_parser` and `memory_pool` features share global allocato
 ```bash
 cargo test --features memory_pool -- --test-threads=1
 ```
+
+The TLS tests in `tests/tls_test.rs` generate a throwaway certificate and need the `openssl` command-line tool on `PATH`.
+
+CI builds and runs all of the above on Linux x86_64 and aarch64. The `io_uring` feature is not built in CI and is untested.
 
 See [TESTING_GUIDE.md](TESTING_GUIDE.md) for more detail.
 
