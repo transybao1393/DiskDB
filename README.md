@@ -16,7 +16,7 @@
   <img alt="Rust 2021 edition" src="https://img.shields.io/badge/rust-2021_edition-1e1b4b?logo=rust&logoColor=white">
   <img alt="Storage: RocksDB" src="https://img.shields.io/badge/storage-RocksDB-1e1b4b">
   <img alt="Default port 6380" src="https://img.shields.io/badge/port-6380-1e1b4b">
-  <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-1e1b4b">
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-1e1b4b"></a>
 </p>
 
 # DiskDB
@@ -430,7 +430,7 @@ Bug reports, feature requests and pull requests are welcome. See [CONTRIBUTING.m
 
 ## License
 
-DiskDB is intended to be released under the MIT License. A `LICENSE` file has not been added to the repository yet.
+DiskDB is released under the [MIT License](LICENSE).
 
 ## Acknowledgments
 
