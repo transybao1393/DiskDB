@@ -2,6 +2,30 @@ use serde::{Deserialize, Serialize, Deserializer, Serializer};
 use std::collections::{HashMap, HashSet, BTreeMap};
 use std::time::SystemTime;
 
+/// Error text returned when a command is used on a key of another type.
+pub const WRONGTYPE: &str = "WRONGTYPE Operation against a key holding the wrong kind of value";
+
+/// Resolve Redis-style inclusive `start..=stop` indexes, where negative values
+/// count from the end, into a half-open range that is safe to slice with.
+fn resolve_range(start: i64, stop: i64, len: usize) -> std::ops::Range<usize> {
+    let len = len as i64;
+    let start = if start < 0 { (len + start).max(0) } else { start.min(len) };
+    let stop = if stop < 0 { len + stop } else { stop.min(len - 1) };
+    if stop < start {
+        0..0
+    } else {
+        start as usize..(stop + 1) as usize
+    }
+}
+
+/// Parse a stream ID of the form `<ms>-<seq>` (or just `<ms>`) for ordering.
+fn parse_stream_id(id: &str) -> Option<(u128, u64)> {
+    match id.split_once('-') {
+        Some((ms, seq)) => Some((ms.parse().ok()?, seq.parse().ok()?)),
+        None => Some((id.parse().ok()?, 0)),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum DataType {
     String(String),
@@ -119,11 +143,13 @@ impl DataType {
         match self {
             DataType::String(s) => {
                 let val: i64 = s.parse().map_err(|_| "Value is not an integer")?;
-                let new_val = val + delta;
+                let new_val = val
+                    .checked_add(delta)
+                    .ok_or("Increment or decrement would overflow")?;
                 *s = new_val.to_string();
                 Ok(new_val)
             }
-            _ => Err("Operation not supported on this type".to_string()),
+            _ => Err(WRONGTYPE.to_string()),
         }
     }
 }
@@ -153,7 +179,7 @@ impl DataType {
                 }
                 Ok(l.len())
             }
-            _ => Err("Operation not supported on this type".to_string()),
+            _ => Err(WRONGTYPE.to_string()),
         }
     }
 
@@ -163,39 +189,30 @@ impl DataType {
                 l.extend(values);
                 Ok(l.len())
             }
-            _ => Err("Operation not supported on this type".to_string()),
+            _ => Err(WRONGTYPE.to_string()),
         }
     }
 
     pub fn lpop(&mut self) -> Result<Option<String>, String> {
         match self {
             DataType::List(l) => Ok(if l.is_empty() { None } else { Some(l.remove(0)) }),
-            _ => Err("Operation not supported on this type".to_string()),
+            _ => Err(WRONGTYPE.to_string()),
         }
     }
 
     pub fn rpop(&mut self) -> Result<Option<String>, String> {
         match self {
             DataType::List(l) => Ok(l.pop()),
-            _ => Err("Operation not supported on this type".to_string()),
+            _ => Err(WRONGTYPE.to_string()),
         }
     }
 
     pub fn lrange(&self, start: i64, stop: i64) -> Result<Vec<String>, String> {
         match self {
             DataType::List(l) => {
-                let len = l.len() as i64;
-                let start = if start < 0 { (len + start).max(0) } else { start } as usize;
-                let stop = if stop < 0 { (len + stop + 1).max(0) } else { stop + 1 } as usize;
-                let stop = stop.min(l.len());
-                
-                if start >= l.len() {
-                    Ok(vec![])
-                } else {
-                    Ok(l[start..stop].to_vec())
-                }
+                Ok(l[resolve_range(start, stop, l.len())].to_vec())
             }
-            _ => Err("Operation not supported on this type".to_string()),
+            _ => Err(WRONGTYPE.to_string()),
         }
     }
 }
@@ -227,7 +244,7 @@ impl DataType {
                 }
                 Ok(added)
             }
-            _ => Err("Operation not supported on this type".to_string()),
+            _ => Err(WRONGTYPE.to_string()),
         }
     }
 
@@ -242,14 +259,14 @@ impl DataType {
                 }
                 Ok(removed)
             }
-            _ => Err("Operation not supported on this type".to_string()),
+            _ => Err(WRONGTYPE.to_string()),
         }
     }
 
     pub fn sismember(&self, member: &str) -> Result<bool, String> {
         match self {
             DataType::Set(s) => Ok(s.contains(member)),
-            _ => Err("Operation not supported on this type".to_string()),
+            _ => Err(WRONGTYPE.to_string()),
         }
     }
 }
@@ -277,14 +294,14 @@ impl DataType {
                 h.insert(field, value);
                 Ok(is_new)
             }
-            _ => Err("Operation not supported on this type".to_string()),
+            _ => Err(WRONGTYPE.to_string()),
         }
     }
 
     pub fn hget(&self, field: &str) -> Result<Option<String>, String> {
         match self {
             DataType::Hash(h) => Ok(h.get(field).cloned()),
-            _ => Err("Operation not supported on this type".to_string()),
+            _ => Err(WRONGTYPE.to_string()),
         }
     }
 
@@ -299,7 +316,7 @@ impl DataType {
                 }
                 Ok(deleted)
             }
-            _ => Err("Operation not supported on this type".to_string()),
+            _ => Err(WRONGTYPE.to_string()),
         }
     }
 }
@@ -332,7 +349,7 @@ impl DataType {
                 }
                 Ok(added)
             }
-            _ => Err("Operation not supported on this type".to_string()),
+            _ => Err(WRONGTYPE.to_string()),
         }
     }
 
@@ -347,40 +364,32 @@ impl DataType {
                 }
                 Ok(removed)
             }
-            _ => Err("Operation not supported on this type".to_string()),
+            _ => Err(WRONGTYPE.to_string()),
         }
     }
 
     pub fn zscore(&self, member: &str) -> Result<Option<f64>, String> {
         match self {
             DataType::SortedSet(z) => Ok(z.get(member).copied()),
-            _ => Err("Operation not supported on this type".to_string()),
+            _ => Err(WRONGTYPE.to_string()),
         }
     }
 
     pub fn zrange(&self, start: i64, stop: i64, with_scores: bool) -> Result<Vec<(String, Option<f64>)>, String> {
         match self {
             DataType::SortedSet(z) => {
+                // Order by score, then by member so equal scores are stable.
                 let mut sorted: Vec<(&String, &f64)> = z.iter().collect();
-                sorted.sort_by(|a, b| a.1.partial_cmp(b.1).unwrap());
-                
-                let len = sorted.len() as i64;
-                let start = if start < 0 { (len + start).max(0) } else { start } as usize;
-                let stop = if stop < 0 { (len + stop + 1).max(0) } else { stop + 1 } as usize;
-                let stop = stop.min(sorted.len());
-                
-                if start >= sorted.len() {
-                    Ok(vec![])
-                } else {
-                    Ok(sorted[start..stop]
-                        .iter()
-                        .map(|(member, score)| {
-                            ((*member).clone(), if with_scores { Some(**score) } else { None })
-                        })
-                        .collect())
-                }
+                sorted.sort_by(|a, b| a.1.total_cmp(b.1).then_with(|| a.0.cmp(b.0)));
+
+                Ok(sorted[resolve_range(start, stop, sorted.len())]
+                    .iter()
+                    .map(|(member, score)| {
+                        ((*member).clone(), if with_scores { Some(**score) } else { None })
+                    })
+                    .collect())
             }
-            _ => Err("Operation not supported on this type".to_string()),
+            _ => Err(WRONGTYPE.to_string()),
         }
     }
 }
@@ -412,7 +421,7 @@ impl DataType {
                     Err("Complex JSON paths not yet implemented".to_string())
                 }
             }
-            _ => Err("Operation not supported on this type".to_string()),
+            _ => Err(WRONGTYPE.to_string()),
         }
     }
 
@@ -426,7 +435,7 @@ impl DataType {
                     Err("Complex JSON paths not yet implemented".to_string())
                 }
             }
-            _ => Err("Operation not supported on this type".to_string()),
+            _ => Err(WRONGTYPE.to_string()),
         }
     }
 }
@@ -450,14 +459,21 @@ impl DataType {
     pub fn xadd(&mut self, id: Option<String>, fields: HashMap<String, String>) -> Result<String, String> {
         match self {
             DataType::Stream(s) => {
-                let id = id.unwrap_or_else(|| {
-                    let timestamp = SystemTime::now()
-                        .duration_since(SystemTime::UNIX_EPOCH)
-                        .unwrap()
-                        .as_millis();
-                    format!("{}-0", timestamp)
-                });
-                
+                let id = match id {
+                    Some(id) => id,
+                    None => {
+                        let now = SystemTime::now()
+                            .duration_since(SystemTime::UNIX_EPOCH)
+                            .map(|d| d.as_millis())
+                            .unwrap_or(0);
+                        // Never reuse or go below the newest existing ID.
+                        match s.last().and_then(|e| parse_stream_id(&e.id)) {
+                            Some((ms, seq)) if ms >= now => format!("{}-{}", ms, seq + 1),
+                            _ => format!("{}-0", now),
+                        }
+                    }
+                };
+
                 let entry = StreamEntry {
                     id: id.clone(),
                     timestamp: SystemTime::now(),
@@ -467,32 +483,49 @@ impl DataType {
                 s.push(entry);
                 Ok(id)
             }
-            _ => Err("Operation not supported on this type".to_string()),
+            _ => Err(WRONGTYPE.to_string()),
         }
     }
 
     pub fn xrange(&self, start: &str, end: &str, count: Option<usize>) -> Result<Vec<StreamEntry>, String> {
         match self {
             DataType::Stream(s) => {
+                let lower = match start {
+                    "-" => Some((0, 0)),
+                    other => parse_stream_id(other),
+                };
+                let upper = match end {
+                    "+" => Some((u128::MAX, u64::MAX)),
+                    other => parse_stream_id(other),
+                };
+                let (lower, upper) = match (lower, upper) {
+                    (Some(l), Some(u)) => (l, u),
+                    _ => return Err("Invalid stream ID".to_string()),
+                };
+
                 let mut result: Vec<StreamEntry> = s.iter()
-                    .filter(|entry| entry.id.as_str() >= start && entry.id.as_str() <= end)
+                    .filter(|entry| match parse_stream_id(&entry.id) {
+                        Some(id) => id >= lower && id <= upper,
+                        // Entries with free-form IDs only match a full scan.
+                        None => start == "-" && end == "+",
+                    })
                     .cloned()
                     .collect();
-                
+
                 if let Some(count) = count {
                     result.truncate(count);
                 }
                 
                 Ok(result)
             }
-            _ => Err("Operation not supported on this type".to_string()),
+            _ => Err(WRONGTYPE.to_string()),
         }
     }
 
     pub fn xlen(&self) -> Result<usize, String> {
         match self {
             DataType::Stream(s) => Ok(s.len()),
-            _ => Err("Operation not supported on this type".to_string()),
+            _ => Err(WRONGTYPE.to_string()),
         }
     }
 }

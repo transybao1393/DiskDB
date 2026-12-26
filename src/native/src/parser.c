@@ -4,6 +4,7 @@
 #include <ctype.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <errno.h>
 
 // Command lookup table for O(1) command detection
 typedef struct {
@@ -20,6 +21,7 @@ static const CommandInfo commands[] = {
     {"INCR", CMD_INCR, 1, 1},
     {"DECR", CMD_DECR, 1, 1},
     {"INCRBY", CMD_INCRBY, 2, 2},
+    {"DECRBY", CMD_DECRBY, 2, 2},
     {"APPEND", CMD_APPEND, 2, 2},
     // List operations
     {"LPUSH", CMD_LPUSH, 2, MAX_ARGS},
@@ -72,7 +74,7 @@ static CommandType get_command_type_internal(const char* cmd, size_t len) {
     if (len >= sizeof(upper)) return CMD_UNKNOWN;
     
     for (size_t i = 0; i < len; i++) {
-        upper[i] = toupper(cmd[i]);
+        upper[i] = (char)toupper((unsigned char)cmd[i]);
     }
     upper[len] = '\0';
     
@@ -192,6 +194,16 @@ ParsedRequest* parse_request(const char* input, size_t len, Arena* arena) {
         }
     }
     
+    // Refuse input with more arguments than fit, instead of silently dropping them
+    // or accepting anything after the end of the line.
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) {
+        p++;
+    }
+    if (p < end) {
+        req->error = "Too many arguments";
+        return req;
+    }
+
     // Set key for commands that have one
     if (req->arg_count > 0 && info && info->min_args >= 1) {
         req->key = req->args[0];
@@ -210,10 +222,23 @@ ParsedRequest* parse_request(const char* input, size_t len, Arena* arena) {
     // Pre-parse numeric arguments for specific commands
     switch (req->type) {
         case CMD_INCRBY:
+        case CMD_DECRBY:
             if (req->arg_count >= 2) {
+                // The input is not NUL-terminated, so copy the argument into a
+                // bounded buffer before handing it to strtoll.
+                char num[32];
+                size_t num_len = req->args[1].len;
+                if (num_len == 0 || num_len >= sizeof(num)) {
+                    req->error = "Invalid integer";
+                    break;
+                }
+                memcpy(num, req->args[1].data, num_len);
+                num[num_len] = '\0';
+
                 char* endptr;
-                req->numeric.integer_arg = strtoll(req->args[1].data, &endptr, 10);
-                if (endptr != req->args[1].data + req->args[1].len) {
+                errno = 0;
+                req->numeric.integer_arg = strtoll(num, &endptr, 10);
+                if (endptr != num + num_len || errno == ERANGE) {
                     req->error = "Invalid integer";
                 }
             }
@@ -258,22 +283,14 @@ int validate_request(const ParsedRequest* req) {
     return 1;
 }
 
-// Thread-local arena initialization
-static __thread Arena* tls_parser_arena = NULL;
-
+// Each parser owns its arena. Creating a second parser on the same thread must
+// not free the first parser's arena, so nothing is shared through thread-local
+// state here.
 Arena* parser_init_thread_arena(size_t size) {
-    if (tls_parser_arena) {
-        arena_destroy(tls_parser_arena);
-    }
-    
-    tls_parser_arena = arena_create(size);
-    return tls_parser_arena;
+    return arena_create(size);
 }
 
 void parser_cleanup_thread_arena(Arena* arena) {
-    if (arena == tls_parser_arena) {
-        tls_parser_arena = NULL;
-    }
     arena_destroy(arena);
 }
 

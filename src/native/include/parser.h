@@ -68,7 +68,9 @@ typedef enum {
     CMD_PING,
     CMD_ECHO,
     CMD_FLUSHDB,
-    CMD_INFO
+    CMD_INFO,
+    // Added after the original set; keep in sync with CommandType in src/ffi/parser.rs
+    CMD_DECRBY
 } CommandType;
 
 // Parsed request structure - zero allocation

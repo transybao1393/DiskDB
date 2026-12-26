@@ -1,16 +1,14 @@
 // Comprehensive test suite for DiskDB performance optimizations
 
-mod performance_tests;
-mod security_tests;
-mod stress_tests;
-mod memory_leak_tests;
+// The performance, security, stress and memory-leak suites are separate test
+// targets in this directory and are not repeated here.
 
 // Integration tests that use all features together
 #[cfg(test)]
 mod integration_tests {
     use diskdb::protocol::{Request, Response};
     use diskdb::storage::rocksdb_storage::RocksDBStorage;
-    use diskdb::storage::Storage;
+    
     use diskdb::commands::CommandExecutor;
     use std::sync::Arc;
     use tempfile::TempDir;

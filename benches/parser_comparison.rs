@@ -8,12 +8,13 @@ fn bench_parser_comparison(c: &mut Criterion) {
     let mut group = c.benchmark_group("parser_comparison");
     
     // Test cases
+    let large_set = format!("SET mykey {}", "x".repeat(1000));
     let test_cases = vec![
         ("simple_get", "GET mykey"),
         ("simple_set", "SET mykey myvalue"),
         ("complex_zadd", "ZADD myset 1 one 2 two 3 three 4 four 5 five"),
         ("lpush_multi", "LPUSH mylist item1 item2 item3 item4 item5"),
-        ("large_set", &format!("SET mykey {}", "x".repeat(1000))),
+        ("large_set", large_set.as_str()),
     ];
     
     for (name, cmd) in test_cases {

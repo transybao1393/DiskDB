@@ -1,5 +1,5 @@
-use crate::data_types::DataType;
-use crate::error::Result;
+use crate::data_types::{DataType, WRONGTYPE};
+use crate::error::{DiskDBError, Result};
 use async_trait::async_trait;
 
 pub mod rocksdb_storage;
@@ -21,7 +21,7 @@ pub trait Storage: Send + Sync {
     async fn get_string(&self, key: &str) -> Result<Option<String>> {
         match self.get(key).await? {
             Some(DataType::String(s)) => Ok(Some(s)),
-            Some(_) => Err(crate::error::DiskDBError::Protocol("WRONGTYPE Operation against a key holding the wrong kind of value".to_string())),
+            Some(_) => Err(DiskDBError::Command(WRONGTYPE.to_string())),
             None => Ok(None),
         }
     }
@@ -30,7 +30,7 @@ pub trait Storage: Send + Sync {
         match self.get(key).await? {
             Some(data) => match data {
                 DataType::List(_) => Ok(data),
-                _ => Err(crate::error::DiskDBError::Protocol("WRONGTYPE Operation against a key holding the wrong kind of value".to_string())),
+                _ => Err(DiskDBError::Command(WRONGTYPE.to_string())),
             },
             None => Ok(DataType::List(Vec::new())),
         }
@@ -40,7 +40,7 @@ pub trait Storage: Send + Sync {
         match self.get(key).await? {
             Some(data) => match data {
                 DataType::Set(_) => Ok(data),
-                _ => Err(crate::error::DiskDBError::Protocol("WRONGTYPE Operation against a key holding the wrong kind of value".to_string())),
+                _ => Err(DiskDBError::Command(WRONGTYPE.to_string())),
             },
             None => Ok(DataType::Set(std::collections::HashSet::new())),
         }
@@ -50,7 +50,7 @@ pub trait Storage: Send + Sync {
         match self.get(key).await? {
             Some(data) => match data {
                 DataType::Hash(_) => Ok(data),
-                _ => Err(crate::error::DiskDBError::Protocol("WRONGTYPE Operation against a key holding the wrong kind of value".to_string())),
+                _ => Err(DiskDBError::Command(WRONGTYPE.to_string())),
             },
             None => Ok(DataType::Hash(std::collections::HashMap::new())),
         }
@@ -60,7 +60,7 @@ pub trait Storage: Send + Sync {
         match self.get(key).await? {
             Some(data) => match data {
                 DataType::SortedSet(_) => Ok(data),
-                _ => Err(crate::error::DiskDBError::Protocol("WRONGTYPE Operation against a key holding the wrong kind of value".to_string())),
+                _ => Err(DiskDBError::Command(WRONGTYPE.to_string())),
             },
             None => Ok(DataType::SortedSet(std::collections::BTreeMap::new())),
         }
@@ -70,7 +70,7 @@ pub trait Storage: Send + Sync {
         match self.get(key).await? {
             Some(data) => match data {
                 DataType::Stream(_) => Ok(data),
-                _ => Err(crate::error::DiskDBError::Protocol("WRONGTYPE Operation against a key holding the wrong kind of value".to_string())),
+                _ => Err(DiskDBError::Command(WRONGTYPE.to_string())),
             },
             None => Ok(DataType::Stream(Vec::new())),
         }

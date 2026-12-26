@@ -75,7 +75,7 @@ mod security_tests {
         
         for input in malformed_inputs {
             match Request::parse(input) {
-                Err(DiskDBError::Protocol(_)) => {
+                Err(DiskDBError::Protocol(_)) | Err(DiskDBError::InvalidCommand(_)) => {
                     // Expected - parser correctly rejects malformed input
                 }
                 Ok(_) => {

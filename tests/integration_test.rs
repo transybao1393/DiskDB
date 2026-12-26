@@ -6,12 +6,23 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::time::sleep;
 
+/// A fresh database directory under the system temp dir for one test server.
+fn test_db_path(name: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!("diskdb_{}_{}", name, std::process::id()));
+    std::fs::remove_dir_all(&path).ok();
+    path
+}
+
+fn test_db_dir(name: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("diskdb_{}_{}", name, std::process::id()))
+}
+
 #[tokio::test]
 async fn test_server_basic_operations() {
     // Start server in background
     let mut config = Config::new();
     config.server_port = 16380; // Use different port for testing
-    config.database_path = std::path::PathBuf::from("./test_db");
+    config.database_path = test_db_path("test_db");
     
     let storage = Arc::new(RocksDBStorage::new(&config.database_path).unwrap());
     let server = Server::new(config, storage).unwrap();
@@ -47,7 +58,7 @@ async fn test_server_basic_operations() {
     assert_eq!(response.trim(), "(nil)");
     
     // Cleanup
-    std::fs::remove_dir_all("./test_db").ok();
+    std::fs::remove_dir_all(test_db_dir("test_db")).ok();
 }
 
 #[tokio::test]
@@ -55,7 +66,7 @@ async fn test_invalid_commands() {
     // Start server in background
     let mut config = Config::new();
     config.server_port = 16381;
-    config.database_path = std::path::PathBuf::from("./test_db2");
+    config.database_path = test_db_path("test_db2");
     
     let storage = Arc::new(RocksDBStorage::new(&config.database_path).unwrap());
     let server = Server::new(config, storage).unwrap();
@@ -83,7 +94,7 @@ async fn test_invalid_commands() {
     assert!(response.starts_with("ERROR:"));
     
     // Cleanup
-    std::fs::remove_dir_all("./test_db2").ok();
+    std::fs::remove_dir_all(test_db_dir("test_db2")).ok();
 }
 
 #[tokio::test]
@@ -91,7 +102,7 @@ async fn test_multiple_clients() {
     // Start server in background
     let mut config = Config::new();
     config.server_port = 16382;
-    config.database_path = std::path::PathBuf::from("./test_db3");
+    config.database_path = test_db_path("test_db3");
     
     let storage = Arc::new(RocksDBStorage::new(&config.database_path).unwrap());
     let server = Server::new(config, storage).unwrap();
@@ -138,5 +149,5 @@ async fn test_multiple_clients() {
     }
     
     // Cleanup
-    std::fs::remove_dir_all("./test_db3").ok();
+    std::fs::remove_dir_all(test_db_dir("test_db3")).ok();
 }

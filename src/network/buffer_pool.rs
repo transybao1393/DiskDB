@@ -155,9 +155,8 @@ impl PooledBuffer {
     
     /// Freeze the buffer into immutable Bytes
     pub fn freeze(mut self) -> Bytes {
-        let buffer = std::mem::take(&mut self.buffer);
-        std::mem::forget(self); // Prevent drop from running
-        buffer.freeze()
+        // Drop sees the emptied buffer and does not return it to the pool.
+        std::mem::take(&mut self.buffer).freeze()
     }
     
     /// Get current length
@@ -174,7 +173,7 @@ impl PooledBuffer {
 impl Drop for PooledBuffer {
     fn drop(&mut self) {
         // Only return to pool if not too large and pool has space
-        if self.buffer.capacity() <= self.size.as_usize() * 2 {
+        if self.buffer.capacity() > 0 && self.buffer.capacity() <= self.size.as_usize() * 2 {
             if let Ok(mut pool) = self.pool.lock() {
                 // Only keep if pool isn't full
                 let max_size = match self.size {

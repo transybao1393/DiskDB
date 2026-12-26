@@ -1,6 +1,10 @@
-use crate::data_types::{DataType, StreamEntry};
+use crate::data_types::DataType;
 use crate::error::Result;
-use std::collections::{HashMap, HashSet, BTreeMap};
+
+#[cfg(feature = "memory_pool")]
+use crate::data_types::StreamEntry;
+#[cfg(feature = "memory_pool")]
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[cfg(feature = "memory_pool")]
 use crate::ffi::memory::{PooledString, PooledVec, PooledBox, init_memory_pool};

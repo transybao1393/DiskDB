@@ -103,7 +103,7 @@ connection-test:
 
 # Python client test
 test-python:
-	cd clients && python test_all_datatypes.py
+	cd clients/python && python -m pytest test_diskdb.py
 
 # Clean build files
 clean:

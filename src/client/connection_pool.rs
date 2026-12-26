@@ -15,7 +15,6 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(300); // 5 minutes
 /// A pooled connection with metadata
 struct PooledConnection {
     stream: TcpStream,
-    created_at: Instant,
     last_used: Instant,
 }
 
@@ -24,7 +23,6 @@ impl PooledConnection {
         let now = Instant::now();
         Self {
             stream,
-            created_at: now,
             last_used: now,
         }
     }

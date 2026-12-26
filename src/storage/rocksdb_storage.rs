@@ -15,12 +15,6 @@ impl RocksDBStorage {
         let mut opts = Options::default();
         opts.create_if_missing(true);
         
-        // Clean up existing database for tests
-        let path_ref = path.as_ref();
-        if path_ref.exists() && path_ref.to_string_lossy().contains("test_db") {
-            std::fs::remove_dir_all(path_ref).ok();
-        }
-        
         let db = DB::open(&opts, path)?;
         
         Ok(Self {

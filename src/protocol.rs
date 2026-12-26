@@ -61,7 +61,7 @@ pub enum Request {
     Info,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Response {
     Ok,
     String(Option<String>),
@@ -80,17 +80,17 @@ impl Response {
             Ok(Response::Ok)
         } else if trimmed == "PONG" {
             Ok(Response::String(Some("PONG".to_string())))
-        } else if trimmed.starts_with("ERROR:") {
-            Ok(Response::Error(trimmed[6..].trim().to_string()))
-        } else if trimmed.starts_with("STRING:") {
-            let value = trimmed[7..].trim();
+        } else if let Some(msg) = trimmed.strip_prefix("ERROR:") {
+            Ok(Response::Error(msg.trim().to_string()))
+        } else if let Some(value) = trimmed.strip_prefix("STRING:") {
+            let value = value.trim();
             if value == "(nil)" {
                 Ok(Response::String(None))
             } else {
                 Ok(Response::String(Some(value.to_string())))
             }
-        } else if trimmed.starts_with("INTEGER:") {
-            let value = trimmed[8..].trim().parse::<i64>()
+        } else if let Some(value) = trimmed.strip_prefix("INTEGER:") {
+            let value = value.trim().parse::<i64>()
                 .map_err(|_| DiskDBError::Protocol("Invalid integer response".to_string()))?;
             Ok(Response::Integer(value))
         } else if trimmed.starts_with("ARRAY:") {
@@ -236,6 +236,14 @@ impl Request {
                 let delta = parts[2].parse::<i64>()
                     .map_err(|_| DiskDBError::Protocol("Invalid integer".to_string()))?;
                 Ok(Request::IncrBy { key: parts[1].to_string(), delta })
+            }
+            "DECRBY" => {
+                if parts.len() != 3 {
+                    return Err(DiskDBError::Protocol("DECRBY requires exactly two arguments".to_string()));
+                }
+                let delta = parts[2].parse::<i64>()
+                    .map_err(|_| DiskDBError::Protocol("Invalid integer".to_string()))?;
+                Ok(Request::DecrBy { key: parts[1].to_string(), delta })
             }
             "APPEND" => {
                 if parts.len() < 3 {
@@ -385,13 +393,16 @@ impl Request {
             
             // Sorted Set operations
             "ZADD" => {
-                if parts.len() < 4 || (parts.len() - 2) % 2 != 0 {
+                if parts.len() < 4 || !(parts.len() - 2).is_multiple_of(2) {
                     return Err(DiskDBError::Protocol("ZADD requires key and score/member pairs".to_string()));
                 }
                 let mut members = Vec::new();
                 for i in (2..parts.len()).step_by(2) {
                     let score = parts[i].parse::<f64>()
                         .map_err(|_| DiskDBError::Protocol("Invalid score".to_string()))?;
+                    if score.is_nan() {
+                        return Err(DiskDBError::Protocol("Invalid score".to_string()));
+                    }
                     let member = parts[i + 1].to_string();
                     members.push((score, member));
                 }
@@ -417,7 +428,11 @@ impl Request {
                     .map_err(|_| DiskDBError::Protocol("Invalid start index".to_string()))?;
                 let stop = parts[3].parse::<i64>()
                     .map_err(|_| DiskDBError::Protocol("Invalid stop index".to_string()))?;
-                let with_scores = parts.len() == 5 && parts[4].to_uppercase() == "WITHSCORES";
+                let with_scores = match parts.get(4) {
+                    None => false,
+                    Some(opt) if opt.eq_ignore_ascii_case("WITHSCORES") => true,
+                    Some(_) => return Err(DiskDBError::Protocol("ZRANGE only accepts the WITHSCORES option".to_string())),
+                };
                 Ok(Request::ZRange {
                     key: parts[1].to_string(),
                     start,
@@ -474,7 +489,7 @@ impl Request {
             
             // Stream operations
             "XADD" => {
-                if parts.len() < 5 || (parts.len() - 3) % 2 != 0 {
+                if parts.len() < 5 || !(parts.len() - 3).is_multiple_of(2) {
                     return Err(DiskDBError::Protocol("XADD requires key, id, and field/value pairs".to_string()));
                 }
                 let id = parts[2].to_string();
@@ -491,15 +506,15 @@ impl Request {
                 })
             }
             "XRANGE" => {
-                if parts.len() < 4 || parts.len() > 6 {
-                    return Err(DiskDBError::Protocol("XRANGE requires 3-5 arguments".to_string()));
-                }
-                let count = if parts.len() >= 6 && parts[4].to_uppercase() == "COUNT" {
-                    Some(parts[5].parse::<usize>()
-                        .map_err(|_| DiskDBError::Protocol("Invalid count".to_string()))?)
-                } else {
-                    None
+                let count = match parts.len() {
+                    4 => None,
+                    6 if parts[4].eq_ignore_ascii_case("COUNT") => {
+                        Some(parts[5].parse::<usize>()
+                            .map_err(|_| DiskDBError::Protocol("Invalid count".to_string()))?)
+                    }
+                    _ => return Err(DiskDBError::Protocol("XRANGE requires key, start, end and an optional COUNT n".to_string())),
                 };
+
                 Ok(Request::XRange {
                     key: parts[1].to_string(),
                     start: parts[2].to_string(),
@@ -563,13 +578,11 @@ impl fmt::Display for Response {
                 if arr.is_empty() {
                     writeln!(f, "(empty array)")
                 } else {
-                    for (i, item) in arr.iter().enumerate() {
-                        if i > 0 {
-                            write!(f, "\n")?;
-                        }
+                    // Every item already ends with a newline of its own.
+                    for item in arr {
                         write!(f, "{}", item)?;
                     }
-                    writeln!(f)
+                    Ok(())
                 }
             }
             Response::Null => writeln!(f, "(nil)"),

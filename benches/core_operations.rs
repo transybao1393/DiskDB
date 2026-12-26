@@ -3,7 +3,7 @@ use diskdb::storage::rocksdb_storage::RocksDBStorage;
 use diskdb::storage::Storage;
 use diskdb::data_types::DataType;
 use diskdb::commands::CommandExecutor;
-use diskdb::protocol::{Request, Response};
+use diskdb::protocol::Request;
 use std::sync::Arc;
 use std::collections::{HashMap, HashSet, BTreeMap};
 use tokio::runtime::Runtime;
@@ -234,7 +234,7 @@ fn bench_sorted_set_operations(c: &mut Criterion) {
         b.to_async(&runtime).iter(|| async {
             let request = Request::ZAdd { 
                 key: "myzset".to_string(), 
-                members: vec![("member".to_string(), 1.0)]
+                members: vec![(1.0, "member".to_string())]
             };
             executor.execute(black_box(request)).await.unwrap()
         })

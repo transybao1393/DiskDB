@@ -4,9 +4,10 @@ use crate::connection::Connection;
 use crate::error::Result;
 use crate::storage::Storage;
 use crate::tls::create_tls_acceptor;
-use log::{error, info};
+use log::{error, info, warn};
 use std::sync::Arc;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 use tokio_native_tls::TlsAcceptor;
 
 pub struct Server {
@@ -46,12 +47,31 @@ impl Server {
 
         let executor = Arc::new(CommandExecutor::new(self.storage.clone()));
 
+        let connection_limit = Arc::new(Semaphore::new(self.config.max_connections));
+
         loop {
-            let (stream, addr) = listener.accept().await?;
+            let (stream, addr) = match listener.accept().await {
+                Ok(accepted) => accepted,
+                Err(e) => {
+                    // A failed accept (e.g. out of file descriptors) must not stop the server.
+                    error!("Failed to accept connection: {}", e);
+                    continue;
+                }
+            };
+
+            let permit = match connection_limit.clone().try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    warn!("Connection limit of {} reached, rejecting {}", self.config.max_connections, addr);
+                    continue;
+                }
+            };
+
             let executor = executor.clone();
             let tls_acceptor = self.tls_acceptor.clone();
             
             tokio::spawn(async move {
+                let _permit = permit;
                 if let Err(e) = Self::handle_client(stream, addr.to_string(), executor, tls_acceptor).await {
                     error!("Error handling client {}: {}", addr, e);
                 }

@@ -7,9 +7,10 @@ use crate::network::{
 };
 use crate::storage::Storage;
 use crate::tls::create_tls_acceptor;
-use log::{error, info};
+use log::{error, info, warn};
 use std::sync::Arc;
 use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
 use tokio_native_tls::TlsAcceptor;
 
 /// Optimized server with network I/O improvements
@@ -67,13 +68,31 @@ impl OptimizedServer {
         let executor = Arc::new(CommandExecutor::new(self.storage.clone()));
         let buffer_pool = GLOBAL_BUFFER_POOL.clone();
 
+        let connection_limit = Arc::new(Semaphore::new(self.config.max_connections));
+
         loop {
-            let (stream, addr) = listener.accept().await?;
+            let (stream, addr) = match listener.accept().await {
+                Ok(accepted) => accepted,
+                Err(e) => {
+                    error!("Failed to accept connection: {}", e);
+                    continue;
+                }
+            };
+
+            let permit = match connection_limit.clone().try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    warn!("Connection limit of {} reached, rejecting {}", self.config.max_connections, addr);
+                    continue;
+                }
+            };
+
             let executor = executor.clone();
             let tls_acceptor = self.tls_acceptor.clone();
             let buffer_pool = buffer_pool.clone();
             
             tokio::spawn(async move {
+                let _permit = permit;
                 if let Err(e) = Self::handle_client(
                     stream, 
                     addr, 

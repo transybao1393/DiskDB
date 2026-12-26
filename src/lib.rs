@@ -3,7 +3,6 @@ pub mod config;
 pub mod connection;
 pub mod data_types;
 pub mod data_types_pooled;
-pub mod db;
 pub mod error;
 pub mod protocol;
 pub mod server;
@@ -17,7 +16,6 @@ pub mod client;
 pub mod ffi;
 
 pub use config::Config;
-pub use db::DiskDB;
 pub use error::{DiskDBError, Result};
 pub use server::Server;
 pub use optimized_server::OptimizedServer;

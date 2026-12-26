@@ -1,5 +1,4 @@
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
-use std::time::Instant;
 
 fn benchmark_parser_performance(c: &mut Criterion) {
     println!("\n=== Parser Performance Comparison ===\n");

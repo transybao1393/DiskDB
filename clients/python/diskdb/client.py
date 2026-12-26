@@ -105,32 +105,43 @@ class DiskDB:
             raise ConnectionError(f"Connection error: {e}")
     
     def _read_array(self, count: Optional[int] = None) -> List[str]:
-        """Read multiple lines as array response."""
-        result = []
+        """Read a multi-line array response.
+
+        The protocol sends one item per line with no length prefix, so unless
+        the caller knows the item count the end of the array is detected by a
+        short read timeout.
+        """
+        # The first line always arrives; wait for it with the normal timeout.
         try:
-            # Use shorter timeout for array reading
-            old_timeout = self.socket.gettimeout()
+            first = self._read_line()
+        except socket.error as e:
+            self.close()
+            raise ConnectionError(f"Connection error: {e}")
+
+        if first == "(empty array)":
+            return []
+        if first.startswith("ERROR:"):
+            error_msg = first[6:].strip()
+            if "WRONGTYPE" in error_msg:
+                raise TypeMismatchError(error_msg)
+            raise CommandError(error_msg)
+
+        result = [first]
+        try:
+            # Use a shorter timeout while waiting for further items
             self.socket.settimeout(0.5)
-            
-            if count:
-                # Read exact number of lines
-                for _ in range(count):
-                    result.append(self._read_line())
-            else:
-                # Read until timeout
-                while True:
-                    line = self._read_line()
-                    if not line:
-                        break
-                    result.append(line)
-                    
+
+            while count is None or len(result) < count:
+                result.append(self._read_line())
+
         except (socket.timeout, TimeoutError):
             # Expected when no more data
             pass
         finally:
             # Restore original timeout
-            self.socket.settimeout(self.timeout)
-        
+            if self.socket:
+                self.socket.settimeout(self.timeout)
+
         return result
     
     # String Operations

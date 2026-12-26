@@ -64,6 +64,8 @@ pub enum CommandType {
     Echo,
     FlushDb,
     Info,
+    // Added after the original set; keep in sync with CMD_DECRBY in parser.h
+    DecrBy,
 }
 
 #[repr(C)]
@@ -103,10 +105,10 @@ pub struct SafeParser {
     _phantom: PhantomData<*const ()>,
 }
 
-// SAFETY: The parser uses thread-local arena, so it's safe to send between threads
+// SAFETY: the parser exclusively owns its arena, so it can move to another
+// thread. It is deliberately not `Sync`: `parse` resets and writes to the
+// arena through a shared reference.
 unsafe impl Send for SafeParser {}
-// SAFETY: The parser doesn't have shared mutable state
-unsafe impl Sync for SafeParser {}
 
 impl SafeParser {
     /// Create a new parser with thread-local arena
@@ -201,6 +203,10 @@ impl SafeParser {
                 key: get_arg(0), 
                 delta: unsafe { parsed.numeric.integer_arg } 
             },
+            CommandType::DecrBy => Request::DecrBy {
+                key: get_arg(0),
+                delta: unsafe { parsed.numeric.integer_arg }
+            },
             CommandType::Append => Request::Append { 
                 key: get_arg(0), 
                 value: get_arg(1) 
@@ -227,8 +233,10 @@ impl SafeParser {
             },
             CommandType::LRange => Request::LRange { 
                 key: get_arg(0),
-                start: get_arg(1).parse().unwrap_or(0),
-                stop: get_arg(2).parse().unwrap_or(-1),
+                start: get_arg(1).parse()
+                    .map_err(|_| DiskDBError::Protocol("Invalid start index".into()))?,
+                stop: get_arg(2).parse()
+                    .map_err(|_| DiskDBError::Protocol("Invalid stop index".into()))?,
             },
             CommandType::LLen => Request::LLen { 
                 key: get_arg(0) 
@@ -284,11 +292,19 @@ impl SafeParser {
                 let key = get_arg(0);
                 let mut members = Vec::new();
                 
+                // Arguments after the key must be complete score/member pairs
+                if parsed.arg_count < 3 || (parsed.arg_count - 1) % 2 != 0 {
+                    return Err(DiskDBError::Protocol("ZADD requires key and score/member pairs".into()));
+                }
+
                 // Parse score-member pairs
                 let mut i = 1;
                 while i + 1 < parsed.arg_count as usize {
                     let score = get_arg(i).parse::<f64>()
-                        .map_err(|_| DiskDBError::Protocol("Invalid score in ZADD".into()))?;
+                        .map_err(|_| DiskDBError::Protocol("Invalid score".into()))?;
+                    if score.is_nan() {
+                        return Err(DiskDBError::Protocol("Invalid score".into()));
+                    }
                     let member = get_arg(i + 1);
                     members.push((member, score));
                     i += 2;
@@ -309,10 +325,15 @@ impl SafeParser {
             },
             CommandType::ZRange => {
                 let key = get_arg(0);
-                let start = get_arg(1).parse().unwrap_or(0);
-                let stop = get_arg(2).parse().unwrap_or(-1);
-                let with_scores = parsed.arg_count > 3 && 
-                    get_arg(3).to_uppercase() == "WITHSCORES";
+                let start = get_arg(1).parse()
+                    .map_err(|_| DiskDBError::Protocol("Invalid start index".into()))?;
+                let stop = get_arg(2).parse()
+                    .map_err(|_| DiskDBError::Protocol("Invalid stop index".into()))?;
+                let with_scores = match parsed.arg_count {
+                    3 => false,
+                    4 if get_arg(3).eq_ignore_ascii_case("WITHSCORES") => true,
+                    _ => return Err(DiskDBError::Protocol("ZRANGE only accepts the WITHSCORES option".into())),
+                };
                 Request::ZRange { key, start, stop, with_scores }
             },
             CommandType::ZCard => Request::ZCard { 
@@ -336,6 +357,10 @@ impl SafeParser {
                 let id = get_arg(1);
                 let mut fields = Vec::new();
                 
+                if parsed.arg_count < 4 || (parsed.arg_count - 2) % 2 != 0 {
+                    return Err(DiskDBError::Protocol("XADD requires key, id, and field/value pairs".into()));
+                }
+
                 // Parse field-value pairs
                 let mut i = 2;
                 while i + 1 < parsed.arg_count as usize {
@@ -352,10 +377,13 @@ impl SafeParser {
                 let key = get_arg(0);
                 let start = get_arg(1);
                 let end = get_arg(2);
-                let count = if parsed.arg_count > 4 && get_arg(3).to_uppercase() == "COUNT" {
-                    Some(get_arg(4).parse().unwrap_or(10))
-                } else {
-                    None
+                let count = match parsed.arg_count {
+                    3 => None,
+                    5 if get_arg(3).eq_ignore_ascii_case("COUNT") => Some(
+                        get_arg(4).parse()
+                            .map_err(|_| DiskDBError::Protocol("Invalid count".into()))?,
+                    ),
+                    _ => return Err(DiskDBError::Protocol("XRANGE requires key, start, end and an optional COUNT n".into())),
                 };
                 Request::XRange { key, start, end, count }
             },

@@ -8,7 +8,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_native_tls::TlsStream;
@@ -68,56 +68,66 @@ impl OptimizedConnection {
         buffer_pool: Option<Arc<BufferPool>>,
     ) -> Result<()> {
         info!("Optimized connection from: {}", addr);
-        
+
         let pool = buffer_pool.unwrap_or_else(|| GLOBAL_BUFFER_POOL.clone());
-        
-        match self {
+
+        let result = match self {
             OptimizedConnection::Plain(stream) => {
-                Self::handle_plain(stream, executor, addr, pool).await
+                let (reader, writer) = stream.into_split();
+                Self::serve(reader, writer, &executor, &addr, &pool).await
             }
             OptimizedConnection::Tls(stream) => {
-                Self::handle_tls(stream, executor, addr, pool).await
+                let (reader, writer) = tokio::io::split(stream);
+                Self::serve(reader, writer, &executor, &addr, &pool).await
             }
-        }
+        };
+
+        info!("Optimized connection closed: {}", addr);
+        result
     }
-    
-    async fn handle_plain(
-        stream: TcpStream,
-        executor: Arc<CommandExecutor>,
-        addr: String,
-        buffer_pool: Arc<BufferPool>,
-    ) -> Result<()> {
-        let (reader, mut writer) = stream.into_split();
+
+    /// Read commands line by line and answer them in batches.
+    ///
+    /// Requests that arrived together (a pipelining client) are executed and
+    /// answered with a single write. The batch is flushed as soon as no more
+    /// input is already buffered, so a client that sends one command and waits
+    /// for its reply is answered immediately.
+    async fn serve<R, W>(
+        reader: R,
+        mut writer: W,
+        executor: &CommandExecutor,
+        addr: &str,
+        buffer_pool: &BufferPool,
+    ) -> Result<()>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
         let mut reader = BufReader::with_capacity(64 * 1024, reader);
-        
-        // Pipeline support - collect multiple requests before responding
-        let mut pipeline_buffer = Vec::with_capacity(MAX_PIPELINE_DEPTH);
+        let mut pipeline: Vec<Result<Request>> = Vec::with_capacity(MAX_PIPELINE_DEPTH);
         let mut response_buffer = buffer_pool.get(4096).await;
-        
+        let mut line = String::new();
+
         loop {
-            // Read with timeout
-            let mut line = String::new();
+            line.clear();
             match timeout(READ_TIMEOUT, reader.read_line(&mut line)).await {
                 Ok(Ok(0)) => break, // Connection closed
                 Ok(Ok(_)) => {
-                    if line.trim().is_empty() {
-                        continue;
+                    if !line.trim().is_empty() {
+                        pipeline.push(Request::parse(&line));
                     }
-                    
-                    // Parse request
-                    let request_result = Request::parse(&line);
-                    pipeline_buffer.push((line.clone(), request_result));
-                    
-                    // Check if we should process the pipeline
-                    if pipeline_buffer.len() >= MAX_PIPELINE_DEPTH || 
-                       Self::should_flush_pipeline(&pipeline_buffer) {
+
+                    let more_buffered = reader.buffer().contains(&b'\n');
+                    if !pipeline.is_empty()
+                        && (pipeline.len() >= MAX_PIPELINE_DEPTH || !more_buffered)
+                    {
                         Self::process_pipeline(
-                            &mut pipeline_buffer,
-                            &executor,
+                            &mut pipeline,
+                            executor,
                             response_buffer.as_mut(),
                             &mut writer,
-                            &buffer_pool,
-                        ).await?;
+                        )
+                        .await?;
                     }
                 }
                 Ok(Err(e)) => {
@@ -125,131 +135,49 @@ impl OptimizedConnection {
                     break;
                 }
                 Err(_) => {
-                    error!("Read timeout from {}", addr);
+                    info!("Closing idle connection {}", addr);
                     break;
                 }
             }
         }
-        
-        // Process any remaining requests
-        if !pipeline_buffer.is_empty() {
-            Self::process_pipeline(
-                &mut pipeline_buffer,
-                &executor,
-                response_buffer.as_mut(),
-                &mut writer,
-                &buffer_pool,
-            ).await?;
+
+        // Answer anything still queued (e.g. a final line without a newline).
+        if !pipeline.is_empty() {
+            Self::process_pipeline(&mut pipeline, executor, response_buffer.as_mut(), &mut writer)
+                .await?;
         }
-        
-        info!("Optimized connection closed: {}", addr);
+
         Ok(())
     }
-    
-    async fn handle_tls(
-        stream: TlsStream<TcpStream>,
-        executor: Arc<CommandExecutor>,
-        addr: String,
-        buffer_pool: Arc<BufferPool>,
-    ) -> Result<()> {
-        // Similar to plain but with TLS stream
-        let (reader, mut writer) = tokio::io::split(stream);
-        let mut reader = BufReader::with_capacity(64 * 1024, reader);
-        
-        let mut pipeline_buffer = Vec::with_capacity(MAX_PIPELINE_DEPTH);
-        let mut response_buffer = buffer_pool.get(4096).await;
-        
-        loop {
-            let mut line = String::new();
-            match timeout(READ_TIMEOUT, reader.read_line(&mut line)).await {
-                Ok(Ok(0)) => break,
-                Ok(Ok(_)) => {
-                    if line.trim().is_empty() {
-                        continue;
-                    }
-                    
-                    let request_result = Request::parse(&line);
-                    pipeline_buffer.push((line.clone(), request_result));
-                    
-                    if pipeline_buffer.len() >= MAX_PIPELINE_DEPTH || 
-                       Self::should_flush_pipeline(&pipeline_buffer) {
-                        // For TLS, we can't use vectored I/O efficiently
-                        Self::process_pipeline_tls(
-                            &mut pipeline_buffer,
-                            &executor,
-                            response_buffer.as_mut(),
-                            &mut writer,
-                        ).await?;
-                    }
-                }
-                Ok(Err(e)) => {
-                    error!("Read error from {}: {}", addr, e);
-                    break;
-                }
-                Err(_) => {
-                    error!("Read timeout from {}", addr);
-                    break;
-                }
-            }
-        }
-        
-        if !pipeline_buffer.is_empty() {
-            Self::process_pipeline_tls(
-                &mut pipeline_buffer,
-                &executor,
-                response_buffer.as_mut(),
-                &mut writer,
-            ).await?;
-        }
-        
-        info!("TLS connection closed: {}", addr);
-        Ok(())
-    }
-    
-    fn should_flush_pipeline(pipeline: &[(String, Result<Request>)]) -> bool {
-        // Flush if we have any errors or special commands
-        pipeline.iter().any(|(_, result)| {
-            match result {
-                Err(_) => true,
-                Ok(req) => matches!(req, 
-                    Request::FlushDb | 
-                    Request::Info | 
-                    Request::Ping
-                ),
-            }
-        })
-    }
-    
-    async fn process_pipeline(
-        pipeline: &mut Vec<(String, Result<Request>)>,
-        executor: &Arc<CommandExecutor>,
+
+    async fn process_pipeline<W>(
+        pipeline: &mut Vec<Result<Request>>,
+        executor: &CommandExecutor,
         response_buffer: &mut BytesMut,
-        writer: &mut tokio::net::tcp::OwnedWriteHalf,
-        _buffer_pool: &Arc<BufferPool>,
-    ) -> Result<()> {
+        writer: &mut W,
+    ) -> Result<()>
+    where
+        W: AsyncWrite + Unpin,
+    {
         response_buffer.clear();
-        
-        // Process all requests and build responses
-        for (_, request_result) in pipeline.iter() {
-            let response = match request_result {
-                Ok(request) => {
-                    match executor.execute(request.clone()).await {
-                        Ok(resp) => resp,
-                        Err(e) => Response::Error(e.to_string()),
-                    }
-                }
+        let count = pipeline.len();
+
+        // Execute every request in order and collect the replies.
+        for request in pipeline.drain(..) {
+            let response = match request {
+                Ok(request) => match executor.execute(request).await {
+                    Ok(resp) => resp,
+                    Err(e) => Response::Error(e.to_string()),
+                },
                 Err(e) => Response::Error(e.to_string()),
             };
-            
-            // Write response to buffer
             response_buffer.put(response.to_string().as_bytes());
         }
-        
-        // Write all responses at once with timeout
+
+        // Write all replies at once, with a timeout.
         match timeout(WRITE_TIMEOUT, writer.write_all(response_buffer)).await {
             Ok(Ok(_)) => {
-                trace!("Sent {} responses in batch", pipeline.len());
-                pipeline.clear();
+                trace!("Sent {} responses in batch", count);
                 Ok(())
             }
             Ok(Err(e)) => {
@@ -258,51 +186,6 @@ impl OptimizedConnection {
             }
             Err(_) => {
                 error!("Write timeout");
-                Err(DiskDBError::Io(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "Write timeout",
-                )))
-            }
-        }
-    }
-    
-    async fn process_pipeline_tls<W>(
-        pipeline: &mut Vec<(String, Result<Request>)>,
-        executor: &Arc<CommandExecutor>,
-        response_buffer: &mut BytesMut,
-        writer: &mut W,
-    ) -> Result<()>
-    where
-        W: AsyncWriteExt + Unpin,
-    {
-        response_buffer.clear();
-        
-        for (_, request_result) in pipeline.iter() {
-            let response = match request_result {
-                Ok(request) => {
-                    match executor.execute(request.clone()).await {
-                        Ok(resp) => resp,
-                        Err(e) => Response::Error(e.to_string()),
-                    }
-                }
-                Err(e) => Response::Error(e.to_string()),
-            };
-            
-            response_buffer.put(response.to_string().as_bytes());
-        }
-        
-        match timeout(WRITE_TIMEOUT, writer.write_all(response_buffer)).await {
-            Ok(Ok(_)) => {
-                trace!("Sent {} TLS responses", pipeline.len());
-                pipeline.clear();
-                Ok(())
-            }
-            Ok(Err(e)) => {
-                error!("TLS write error: {}", e);
-                Err(e.into())
-            }
-            Err(_) => {
-                error!("TLS write timeout");
                 Err(DiskDBError::Io(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "Write timeout",

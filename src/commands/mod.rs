@@ -1,34 +1,88 @@
-use crate::data_types::DataType;
-use crate::error::Result;
+use crate::data_types::{DataType, WRONGTYPE};
+use crate::error::{DiskDBError, Result};
 use crate::protocol::{Request, Response};
 use crate::storage::Storage;
-use async_trait::async_trait;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use tokio::sync::Mutex;
 
-pub mod get;
-pub mod set;
-
-#[async_trait]
-pub trait Command: Send + Sync {
-    async fn execute(&self, storage: Arc<dyn Storage>) -> Result<Response>;
-}
+/// Number of lock stripes guarding read-modify-write commands.
+const LOCK_STRIPES: usize = 256;
 
 pub struct CommandExecutor {
     storage: Arc<dyn Storage>,
+    /// Striped per-key locks. Commands that read a value, change it and write
+    /// it back hold the stripe for their key, so concurrent updates to the
+    /// same key cannot overwrite each other.
+    locks: Vec<Mutex<()>>,
 }
 
 impl CommandExecutor {
     pub fn new(storage: Arc<dyn Storage>) -> Self {
-        Self { storage }
+        Self {
+            storage,
+            locks: (0..LOCK_STRIPES).map(|_| Mutex::new(())).collect(),
+        }
+    }
+
+    fn stripe(key: &str) -> usize {
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        (hasher.finish() as usize) % LOCK_STRIPES
+    }
+
+    /// Keys a request writes to. Read-only requests return nothing.
+    fn write_keys(request: &Request) -> Vec<&str> {
+        match request {
+            Request::Set { key, .. }
+            | Request::Incr { key }
+            | Request::Decr { key }
+            | Request::IncrBy { key, .. }
+            | Request::DecrBy { key, .. }
+            | Request::Append { key, .. }
+            | Request::LPush { key, .. }
+            | Request::RPush { key, .. }
+            | Request::LPop { key }
+            | Request::RPop { key }
+            | Request::SAdd { key, .. }
+            | Request::SRem { key, .. }
+            | Request::HSet { key, .. }
+            | Request::HDel { key, .. }
+            | Request::ZAdd { key, .. }
+            | Request::ZRem { key, .. }
+            | Request::JsonSet { key, .. }
+            | Request::JsonDel { key, .. }
+            | Request::XAdd { key, .. } => vec![key.as_str()],
+            Request::Del { keys } => keys.iter().map(String::as_str).collect(),
+            _ => Vec::new(),
+        }
     }
 
     pub async fn execute(&self, request: Request) -> Result<Response> {
+        // Take stripes in ascending order so multi-key commands cannot deadlock.
+        let mut stripes: Vec<usize> = Self::write_keys(&request)
+            .into_iter()
+            .map(Self::stripe)
+            .collect();
+        stripes.sort_unstable();
+        stripes.dedup();
+
+        let mut guards = Vec::with_capacity(stripes.len());
+        for stripe in stripes {
+            guards.push(self.locks[stripe].lock().await);
+        }
+
+        self.execute_locked(request).await
+    }
+
+    async fn execute_locked(&self, request: Request) -> Result<Response> {
         match request {
             // String operations
             Request::Get { key } => {
                 match self.storage.get(&key).await? {
                     Some(DataType::String(value)) => Ok(Response::String(Some(value))),
-                    Some(_) => Ok(Response::Error("WRONGTYPE Operation against a key holding the wrong kind of value".to_string())),
+                    Some(_) => Ok(Response::Error(WRONGTYPE.to_string())),
                     None => Ok(Response::Null),
                 }
             }
@@ -46,7 +100,10 @@ impl CommandExecutor {
                 self.execute_incr(&key, delta).await
             }
             Request::DecrBy { key, delta } => {
-                self.execute_incr(&key, -delta).await
+                match delta.checked_neg() {
+                    Some(delta) => self.execute_incr(&key, delta).await,
+                    None => Ok(Response::Error("Increment or decrement would overflow".to_string())),
+                }
             }
             Request::Append { key, value } => {
                 let result = match self.storage.get(&key).await? {
@@ -61,7 +118,7 @@ impl CommandExecutor {
                         self.storage.set(&key, DataType::String(value)).await?;
                         len
                     }
-                    Some(_) => return Ok(Response::Error("WRONGTYPE Operation against a key holding the wrong kind of value".to_string())),
+                    Some(_) => return Ok(Response::Error(WRONGTYPE.to_string())),
                 };
                 Ok(Response::Integer(result as i64))
             }
@@ -69,13 +126,13 @@ impl CommandExecutor {
             // List operations
             Request::LPush { key, values } => {
                 let mut data = self.storage.get_or_create_list(&key).await?;
-                let count = data.lpush(values).map_err(crate::error::DiskDBError::Database)?;
+                let count = data.lpush(values).map_err(DiskDBError::Command)?;
                 self.storage.set(&key, data).await?;
                 Ok(Response::Integer(count as i64))
             }
             Request::RPush { key, values } => {
                 let mut data = self.storage.get_or_create_list(&key).await?;
-                let count = data.rpush(values).map_err(crate::error::DiskDBError::Database)?;
+                let count = data.rpush(values).map_err(DiskDBError::Command)?;
                 self.storage.set(&key, data).await?;
                 Ok(Response::Integer(count as i64))
             }
@@ -125,7 +182,7 @@ impl CommandExecutor {
             Request::LLen { key } => {
                 match self.storage.get(&key).await? {
                     Some(DataType::List(list)) => Ok(Response::Integer(list.len() as i64)),
-                    Some(_) => Ok(Response::Error("WRONGTYPE Operation against a key holding the wrong kind of value".to_string())),
+                    Some(_) => Ok(Response::Error(WRONGTYPE.to_string())),
                     None => Ok(Response::Integer(0)),
                 }
             }
@@ -133,14 +190,14 @@ impl CommandExecutor {
             // Set operations
             Request::SAdd { key, members } => {
                 let mut data = self.storage.get_or_create_set(&key).await?;
-                let added = data.sadd(members).map_err(crate::error::DiskDBError::Database)?;
+                let added = data.sadd(members).map_err(DiskDBError::Command)?;
                 self.storage.set(&key, data).await?;
                 Ok(Response::Integer(added as i64))
             }
             Request::SRem { key, members } => {
                 match self.storage.get(&key).await? {
                     Some(mut data) => {
-                        let removed = data.srem(members).map_err(crate::error::DiskDBError::Database)?;
+                        let removed = data.srem(members).map_err(DiskDBError::Command)?;
                         if data.as_set().map(|s| s.is_empty()).unwrap_or(false) {
                             self.storage.delete(&key).await?;
                         } else {
@@ -157,7 +214,7 @@ impl CommandExecutor {
                         let members: Vec<Response> = set.into_iter().map(|v| Response::String(Some(v))).collect();
                         Ok(Response::Array(members))
                     }
-                    Some(_) => Ok(Response::Error("WRONGTYPE Operation against a key holding the wrong kind of value".to_string())),
+                    Some(_) => Ok(Response::Error(WRONGTYPE.to_string())),
                     None => Ok(Response::Array(vec![])),
                 }
             }
@@ -173,7 +230,7 @@ impl CommandExecutor {
             Request::SCard { key } => {
                 match self.storage.get(&key).await? {
                     Some(DataType::Set(set)) => Ok(Response::Integer(set.len() as i64)),
-                    Some(_) => Ok(Response::Error("WRONGTYPE Operation against a key holding the wrong kind of value".to_string())),
+                    Some(_) => Ok(Response::Error(WRONGTYPE.to_string())),
                     None => Ok(Response::Integer(0)),
                 }
             }
@@ -181,7 +238,7 @@ impl CommandExecutor {
             // Hash operations
             Request::HSet { key, field, value } => {
                 let mut data = self.storage.get_or_create_hash(&key).await?;
-                let is_new = data.hset(field, value).map_err(crate::error::DiskDBError::Database)?;
+                let is_new = data.hset(field, value).map_err(DiskDBError::Command)?;
                 self.storage.set(&key, data).await?;
                 Ok(Response::Integer(if is_new { 1 } else { 0 }))
             }
@@ -198,7 +255,7 @@ impl CommandExecutor {
             Request::HDel { key, fields } => {
                 match self.storage.get(&key).await? {
                     Some(mut data) => {
-                        let deleted = data.hdel(fields).map_err(crate::error::DiskDBError::Database)?;
+                        let deleted = data.hdel(fields).map_err(DiskDBError::Command)?;
                         if data.as_hash().map(|h| h.is_empty()).unwrap_or(false) {
                             self.storage.delete(&key).await?;
                         } else {
@@ -219,7 +276,7 @@ impl CommandExecutor {
                         }
                         Ok(Response::Array(result))
                     }
-                    Some(_) => Ok(Response::Error("WRONGTYPE Operation against a key holding the wrong kind of value".to_string())),
+                    Some(_) => Ok(Response::Error(WRONGTYPE.to_string())),
                     None => Ok(Response::Array(vec![])),
                 }
             }
@@ -228,7 +285,7 @@ impl CommandExecutor {
                     Some(DataType::Hash(hash)) => {
                         Ok(Response::Integer(if hash.contains_key(&field) { 1 } else { 0 }))
                     }
-                    Some(_) => Ok(Response::Error("WRONGTYPE Operation against a key holding the wrong kind of value".to_string())),
+                    Some(_) => Ok(Response::Error(WRONGTYPE.to_string())),
                     None => Ok(Response::Integer(0)),
                 }
             }
@@ -236,14 +293,14 @@ impl CommandExecutor {
             // Sorted Set operations
             Request::ZAdd { key, members } => {
                 let mut data = self.storage.get_or_create_sorted_set(&key).await?;
-                let added = data.zadd(members).map_err(crate::error::DiskDBError::Database)?;
+                let added = data.zadd(members).map_err(DiskDBError::Command)?;
                 self.storage.set(&key, data).await?;
                 Ok(Response::Integer(added as i64))
             }
             Request::ZRem { key, members } => {
                 match self.storage.get(&key).await? {
                     Some(mut data) => {
-                        let removed = data.zrem(members).map_err(crate::error::DiskDBError::Database)?;
+                        let removed = data.zrem(members).map_err(DiskDBError::Command)?;
                         if data.as_sorted_set().map(|z| z.is_empty()).unwrap_or(false) {
                             self.storage.delete(&key).await?;
                         } else {
@@ -287,7 +344,7 @@ impl CommandExecutor {
             Request::ZCard { key } => {
                 match self.storage.get(&key).await? {
                     Some(DataType::SortedSet(zset)) => Ok(Response::Integer(zset.len() as i64)),
-                    Some(_) => Ok(Response::Error("WRONGTYPE Operation against a key holding the wrong kind of value".to_string())),
+                    Some(_) => Ok(Response::Error(WRONGTYPE.to_string())),
                     None => Ok(Response::Integer(0)),
                 }
             }
@@ -295,15 +352,15 @@ impl CommandExecutor {
             // JSON operations
             Request::JsonSet { key, path, value } => {
                 let json_value: serde_json::Value = serde_json::from_str(&value)
-                    .map_err(|e| crate::error::DiskDBError::Protocol(format!("Invalid JSON: {}", e)))?;
+                    .map_err(|e| DiskDBError::Protocol(format!("Invalid JSON: {}", e)))?;
                 
                 let mut data = match self.storage.get(&key).await? {
                     Some(DataType::Json(j)) => DataType::Json(j),
-                    Some(_) => return Ok(Response::Error("WRONGTYPE Operation against a key holding the wrong kind of value".to_string())),
+                    Some(_) => return Ok(Response::Error(WRONGTYPE.to_string())),
                     None => DataType::Json(serde_json::Value::Null),
                 };
                 
-                data.json_set(&path, json_value).map_err(crate::error::DiskDBError::Database)?;
+                data.json_set(&path, json_value).map_err(DiskDBError::Command)?;
                 self.storage.set(&key, data).await?;
                 Ok(Response::Ok)
             }
@@ -318,13 +375,16 @@ impl CommandExecutor {
                 }
             }
             Request::JsonDel { key, path } => {
-                if path == "$" || path == "." {
-                    match self.storage.delete(&key).await? {
-                        true => Ok(Response::Integer(1)),
-                        false => Ok(Response::Integer(0)),
+                if path != "$" && path != "." {
+                    return Ok(Response::Error("Complex JSON paths not yet implemented".to_string()));
+                }
+                match self.storage.get(&key).await? {
+                    Some(DataType::Json(_)) => {
+                        self.storage.delete(&key).await?;
+                        Ok(Response::Integer(1))
                     }
-                } else {
-                    Ok(Response::Error("Complex JSON paths not yet implemented".to_string()))
+                    Some(_) => Ok(Response::Error(WRONGTYPE.to_string())),
+                    None => Ok(Response::Integer(0)),
                 }
             }
             
@@ -402,7 +462,7 @@ impl CommandExecutor {
     async fn execute_incr(&self, key: &str, delta: i64) -> Result<Response> {
         let result = match self.storage.get(key).await? {
             Some(mut data) => {
-                let new_val = data.incr(delta).map_err(crate::error::DiskDBError::Database)?;
+                let new_val = data.incr(delta).map_err(DiskDBError::Command)?;
                 self.storage.set(key, data).await?;
                 new_val
             }

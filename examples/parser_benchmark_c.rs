@@ -1,9 +1,8 @@
-#![cfg(feature = "c_parser")]
-
-use diskdb::protocol::Request;
-use std::time::Instant;
-
+#[cfg(feature = "c_parser")]
 fn main() {
+    use diskdb::protocol::Request;
+    use std::time::Instant;
+
     println!("\n=== DiskDB Parser Performance Comparison ===\n");
     
     let large_value = format!("SET largekey {}", "x".repeat(1000));

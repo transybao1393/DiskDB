@@ -22,12 +22,10 @@ mod stress_tests {
         let mut handles = vec![];
         
         // Different command patterns for each thread to increase contention
-        let command_patterns = vec![
-            vec!["GET key{}", "SET key{} value{}", "DEL key{}"],
+        let command_patterns = [vec!["GET key{}", "SET key{} value{}", "DEL key{}"],
             vec!["LPUSH list{} item{}", "RPOP list{}", "LLEN list{}"],
             vec!["HSET hash{} field{} value{}", "HGET hash{} field{}", "HDEL hash{} field{}"],
-            vec!["ZADD zset{} {} member{}", "ZREM zset{} member{}", "ZSCORE zset{} member{}"],
-        ];
+            vec!["ZADD zset{} {} member{}", "ZREM zset{} member{}", "ZSCORE zset{} member{}"]];
         
         for thread_id in 0..STRESS_THREADS {
             let counter_clone = counter.clone();
@@ -240,7 +238,7 @@ mod stress_tests {
             let commands = vec![
                 format!("SET key{} {}", i, "x".repeat(100)),
                 format!("LPUSH list{} {}", i, vec!["item"; 20].join(" ")),
-                format!("HSET hash{} {}", i, (0..10).map(|j| format!("f{} v{}", j, j)).collect::<Vec<_>>().join(" ")),
+                format!("HSET hash{} field{} {}", i, i, "v".repeat(50)),
                 format!("ZADD zset{} {}", i, (0..10).map(|j| format!("{}.0 m{}", j, j)).collect::<Vec<_>>().join(" ")),
             ];
             
@@ -282,14 +280,14 @@ mod stress_tests {
         {
             use std::process::Command;
             let output = Command::new("ps")
-                .args(&["-o", "rss=", "-p", &std::process::id().to_string()])
+                .args(["-o", "rss=", "-p", &std::process::id().to_string()])
                 .output()
                 .unwrap();
             let rss_kb = String::from_utf8_lossy(&output.stdout)
                 .trim()
                 .parse::<usize>()
                 .unwrap_or(0);
-            return rss_kb * 1024;
+            rss_kb * 1024
         }
         
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]

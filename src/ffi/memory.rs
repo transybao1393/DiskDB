@@ -303,7 +303,6 @@ impl<T> DerefMut for PooledVec<T> {
 }
 
 // Pooled string
-#[derive(Clone)]
 pub struct PooledString {
     ptr: NonNull<c_char>,
     len: usize,
@@ -338,6 +337,23 @@ impl PooledString {
         }
     }
 }
+
+// A derived Clone would copy the pointer and free the same block twice.
+impl Clone for PooledString {
+    fn clone(&self) -> Self {
+        Self::from_str(self.as_str()).expect("memory pool allocation failed")
+    }
+}
+
+// SAFETY: the pool's allocator is internally synchronised and a block may be
+// freed from a different thread than the one that allocated it. Each wrapper
+// owns its block exclusively.
+unsafe impl Send for PooledString {}
+unsafe impl Sync for PooledString {}
+unsafe impl<T: Send> Send for PooledBox<T> {}
+unsafe impl<T: Sync> Sync for PooledBox<T> {}
+unsafe impl<T: Send> Send for PooledVec<T> {}
+unsafe impl<T: Sync> Sync for PooledVec<T> {}
 
 impl Drop for PooledString {
     fn drop(&mut self) {

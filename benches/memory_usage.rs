@@ -1,9 +1,9 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion, BenchmarkId};
+use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use diskdb::storage::rocksdb_storage::RocksDBStorage;
 use diskdb::storage::Storage;
 use diskdb::data_types::DataType;
 use std::sync::Arc;
-use std::collections::{HashMap, HashSet, BTreeMap};
+use std::collections::{HashMap, BTreeMap};
 use tokio::runtime::Runtime;
 use tempfile::TempDir;
 

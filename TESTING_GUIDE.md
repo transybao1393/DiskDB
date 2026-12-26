@@ -96,7 +96,7 @@ Test specific functionality:
 python3 tests/redis_diskdb_comparison.py
 
 # Test all data types
-python3 clients/test_all_datatypes.py
+cd clients/python && python3 -m pytest test_diskdb.py
 ```
 
 ## Step 6: Performance Testing

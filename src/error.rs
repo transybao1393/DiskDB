@@ -8,7 +8,8 @@ pub enum DiskDBError {
     Protocol(String),
     Tls(native_tls::Error),
     InvalidCommand(String),
-    KeyNotFound(String),
+    /// A command was understood but cannot be applied, e.g. wrong key type.
+    Command(String),
     ConnectionClosed,
     Config(String),
 }
@@ -21,7 +22,7 @@ impl fmt::Display for DiskDBError {
             DiskDBError::Protocol(msg) => write!(f, "Protocol error: {}", msg),
             DiskDBError::Tls(e) => write!(f, "TLS error: {}", e),
             DiskDBError::InvalidCommand(cmd) => write!(f, "Invalid command: {}", cmd),
-            DiskDBError::KeyNotFound(key) => write!(f, "Key not found: {}", key),
+            DiskDBError::Command(msg) => write!(f, "{}", msg),
             DiskDBError::ConnectionClosed => write!(f, "Connection closed"),
             DiskDBError::Config(msg) => write!(f, "Configuration error: {}", msg),
         }

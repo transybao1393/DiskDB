@@ -6,10 +6,21 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::time::sleep;
 
+/// A fresh database directory under the system temp dir for one test server.
+fn test_db_path(name: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!("diskdb_{}_{}", name, std::process::id()));
+    std::fs::remove_dir_all(&path).ok();
+    path
+}
+
+fn test_db_dir(name: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("diskdb_{}_{}", name, std::process::id()))
+}
+
 async fn start_test_server(port: u16) -> tokio::task::JoinHandle<()> {
     let mut config = Config::new();
     config.server_port = port;
-    config.database_path = std::path::PathBuf::from(format!("./test_db_{}", port));
+    config.database_path = test_db_path(&port.to_string());
     
     let storage = Arc::new(RocksDBStorage::new(&config.database_path).unwrap());
     let server = Server::new(config, storage).unwrap();
@@ -64,7 +75,7 @@ async fn test_string_operations() {
     assert_eq!(send_command(&mut writer, &mut reader, "GET msg").await, "HelloWorld");
     
     // Cleanup
-    std::fs::remove_dir_all(format!("./test_db_{}", port)).ok();
+    std::fs::remove_dir_all(test_db_dir(&port.to_string())).ok();
 }
 
 #[tokio::test]
@@ -95,7 +106,7 @@ async fn test_list_operations() {
     assert_eq!(send_command(&mut writer, &mut reader, "LLEN mylist").await, "2");
     
     // Cleanup
-    std::fs::remove_dir_all(format!("./test_db_{}", port)).ok();
+    std::fs::remove_dir_all(test_db_dir(&port.to_string())).ok();
 }
 
 #[tokio::test]
@@ -129,7 +140,7 @@ async fn test_set_operations() {
     assert!(members.contains("banana") || members.contains("orange"));
     
     // Cleanup
-    std::fs::remove_dir_all(format!("./test_db_{}", port)).ok();
+    std::fs::remove_dir_all(test_db_dir(&port.to_string())).ok();
 }
 
 #[tokio::test]
@@ -163,7 +174,7 @@ async fn test_hash_operations() {
     assert!(hgetall_result.contains(&"John".to_string()));
     
     // Cleanup
-    std::fs::remove_dir_all(format!("./test_db_{}", port)).ok();
+    std::fs::remove_dir_all(test_db_dir(&port.to_string())).ok();
 }
 
 #[tokio::test]
@@ -200,7 +211,7 @@ async fn test_sorted_set_operations() {
     assert_eq!(send_command(&mut writer, &mut reader, "ZCARD leaderboard").await, "2");
     
     // Cleanup
-    std::fs::remove_dir_all(format!("./test_db_{}", port)).ok();
+    std::fs::remove_dir_all(test_db_dir(&port.to_string())).ok();
 }
 
 #[tokio::test]
@@ -226,7 +237,7 @@ async fn test_json_operations() {
     assert_eq!(send_command(&mut writer, &mut reader, "JSON.GET user $").await, "(nil)");
     
     // Cleanup
-    std::fs::remove_dir_all(format!("./test_db_{}", port)).ok();
+    std::fs::remove_dir_all(test_db_dir(&port.to_string())).ok();
 }
 
 #[tokio::test]
@@ -255,10 +266,10 @@ async fn test_stream_operations() {
     let mut line = String::new();
     reader.read_line(&mut line).await.unwrap();
     // Should get at least the first ID back
-    assert!(line.contains("-") || line.len() > 0);
+    assert!(line.contains("-") || !line.is_empty());
     
     // Cleanup
-    std::fs::remove_dir_all(format!("./test_db_{}", port)).ok();
+    std::fs::remove_dir_all(test_db_dir(&port.to_string())).ok();
 }
 
 #[tokio::test]
@@ -293,5 +304,5 @@ async fn test_utility_operations() {
     assert_eq!(send_command(&mut writer, &mut reader, "DEL mylist myset").await, "2");
     
     // Cleanup
-    std::fs::remove_dir_all(format!("./test_db_{}", port)).ok();
+    std::fs::remove_dir_all(test_db_dir(&port.to_string())).ok();
 }

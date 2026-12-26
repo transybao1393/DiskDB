@@ -1,121 +1,94 @@
-use diskdb::server::Server;
-use diskdb::optimized_server::OptimizedServer;
-use diskdb::config::Config;
-use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use diskdb::network::buffer_pool::BufferPool;
+use diskdb::storage::rocksdb_storage::RocksDBStorage;
+use diskdb::{Config, OptimizedServer};
+use std::sync::Arc;
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+use tokio::time::timeout;
 
-async fn send_command(stream: &mut TcpStream, cmd: &str) -> String {
-    stream.write_all(cmd.as_bytes()).await.unwrap();
-    stream.write_all(b"\n").await.unwrap();
-    
-    let mut buffer = vec![0; 1024];
-    let n = stream.read(&mut buffer).await.unwrap();
-    String::from_utf8_lossy(&buffer[..n]).to_string()
+async fn start_optimized_server(port: u16) -> TempDir {
+    let dir = TempDir::new().unwrap();
+    let mut config = Config::new();
+    config.server_port = port;
+
+    let storage = Arc::new(RocksDBStorage::new(dir.path()).unwrap());
+    let server = OptimizedServer::new(config, storage).unwrap();
+    tokio::spawn(async move {
+        let _ = server.start().await;
+    });
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    dir
 }
 
-async fn benchmark_server(addr: &str, name: &str, num_requests: usize) -> Duration {
-    // Wait for server to start
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    
-    let mut stream = TcpStream::connect(addr).await.unwrap();
-    
-    let start = Instant::now();
-    
-    // Benchmark SET operations
-    for i in 0..num_requests {
-        send_command(&mut stream, &format!("SET key{} value{}", i, i)).await;
-    }
-    
-    // Benchmark GET operations
-    for i in 0..num_requests {
-        send_command(&mut stream, &format!("GET key{}", i)).await;
-    }
-    
-    let elapsed = start.elapsed();
-    println!("{} - {} requests completed in {:?}", name, num_requests * 2, elapsed);
-    println!("  Throughput: {:.0} req/sec", (num_requests * 2) as f64 / elapsed.as_secs_f64());
-    
-    elapsed
-}
-
+/// A client that sends one command and waits must get its reply right away,
+/// not after the pipeline fills up or the idle timeout fires.
 #[tokio::test]
-async fn test_performance_comparison() {
-    
-    println!("\n=== DiskDB Performance Comparison ===\n");
-    
-    // Test with standard server
-    {
-        let config = Config::default();
-        let config = Config {
-            bind_address: "127.0.0.1:6380".to_string(),
-            ..config
-        };
-        
-        let server = Server::new(config.clone());
-        let server_handle = tokio::spawn(async move {
-            server.run().await.unwrap();
-        });
-        
-        let _baseline_time = benchmark_server("127.0.0.1:6380", "Standard Server", 1000).await;
-        
-        server_handle.abort();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    
-    // Test with optimized server
-    {
-        let config = Config::default();
-        let config = Config {
-            bind_address: "127.0.0.1:6381".to_string(),
-            ..config
-        };
-        
-        let server = OptimizedServer::new(config.clone());
-        let server_handle = tokio::spawn(async move {
-            server.run().await.unwrap();
-        });
-        
-        let _optimized_time = benchmark_server("127.0.0.1:6381", "Optimized Server", 1000).await;
-        
-        server_handle.abort();
+async fn optimized_server_answers_single_requests_immediately() {
+    let _dir = start_optimized_server(16420).await;
+
+    let stream = TcpStream::connect("127.0.0.1:16420").await.unwrap();
+    let (reader, mut writer) = stream.into_split();
+    let mut reader = BufReader::new(reader);
+
+    for (cmd, expected) in [("SET k v", "OK"), ("GET k", "v"), ("INCR n", "1")] {
+        writer.write_all(format!("{}\n", cmd).as_bytes()).await.unwrap();
+        let mut line = String::new();
+        timeout(Duration::from_secs(2), reader.read_line(&mut line))
+            .await
+            .expect("reply should arrive without waiting for more requests")
+            .unwrap();
+        assert_eq!(line.trim(), expected, "reply to {}", cmd);
     }
 }
 
+/// Commands sent in one write are answered in order.
 #[tokio::test]
-async fn test_network_optimizations() {
-    use diskdb::network::buffer_pool::GLOBAL_BUFFER_POOL;
-    use diskdb::client::connection_pool::ConnectionPool;
-    use std::net::SocketAddr;
-    
-    println!("\n=== Network Optimization Tests ===\n");
-    
-    // Test buffer pool
-    {
-        let pool = GLOBAL_BUFFER_POOL.clone();
-        let start = Instant::now();
-        
-        for _ in 0..10000 {
-            let mut buffer = pool.get(4096).await;
-            buffer.extend_from_slice(b"test data");
-            // Buffer automatically returned to pool when dropped
+async fn optimized_server_answers_pipelined_requests_in_order() {
+    let _dir = start_optimized_server(16421).await;
+
+    let stream = TcpStream::connect("127.0.0.1:16421").await.unwrap();
+    let (reader, mut writer) = stream.into_split();
+    let mut reader = BufReader::new(reader);
+
+    let mut batch = String::new();
+    for i in 0..250 {
+        batch.push_str(&format!("SET key{} value{}\nGET key{}\n", i, i, i));
+    }
+    writer.write_all(batch.as_bytes()).await.unwrap();
+
+    for i in 0..250 {
+        for expected in ["OK".to_string(), format!("value{}", i)] {
+            let mut line = String::new();
+            timeout(Duration::from_secs(5), reader.read_line(&mut line))
+                .await
+                .expect("pipelined reply should arrive")
+                .unwrap();
+            assert_eq!(line.trim(), expected);
         }
-        
-        let elapsed = start.elapsed();
-        println!("Buffer pool (10k allocations): {:?}", elapsed);
     }
-    
-    // Test connection pool
+}
+
+#[tokio::test]
+async fn buffer_pool_reuses_returned_buffers() {
+    let pool = BufferPool::new();
+    assert_eq!(pool.stats().medium_buffers, 0);
+
     {
-        let addr: SocketAddr = "127.0.0.1:6379".parse().unwrap();
-        let pool = ConnectionPool::new(addr);
-        
-        // Pre-warm the pool
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        
-        let stats = pool.stats().await;
-        println!("\nConnection pool stats:");
-        println!("  Active connections: {}", stats.active_connections);
-        println!("  Total capacity: {}", stats.total_capacity);
+        let mut buffer = pool.get(4096).await;
+        buffer.as_mut().extend_from_slice(b"test data");
+        assert_eq!(buffer.len(), 9);
     }
+    assert_eq!(pool.stats().medium_buffers, 1, "dropped buffer returns to the pool");
+
+    let buffer = pool.get(4096).await;
+    assert!(buffer.is_empty(), "reused buffer is cleared");
+    assert_eq!(pool.stats().medium_buffers, 0);
+
+    // A frozen buffer is handed to the caller and must not come back.
+    let frozen = buffer.freeze();
+    assert!(frozen.is_empty());
+    assert_eq!(pool.stats().medium_buffers, 0);
 }

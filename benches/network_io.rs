@@ -1,7 +1,6 @@
 use criterion::{criterion_group, criterion_main, Criterion, BenchmarkId, BatchSize};
 use diskdb::{OptimizedServer, Server, Config, OptimizedClient};
 use diskdb::storage::rocksdb_storage::RocksDBStorage;
-use diskdb::protocol::{Request, Response};
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;

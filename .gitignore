@@ -16,9 +16,10 @@ target/
 *.swo
 *~
 
-# DiskDB data directories
-diskdb/
-clients/diskdb/
+# DiskDB data directories (anchored so the Python package
+# clients/python/diskdb/ is not ignored)
+/diskdb/
+/clients/diskdb/
 data/
 *.db
 

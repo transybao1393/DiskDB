@@ -1,9 +1,8 @@
 #[cfg(test)]
 mod memory_leak_tests {
-    use std::sync::Arc;
+    #[cfg(feature = "c_parser")]
     use std::thread;
-    use std::time::Duration;
-    
+
     #[cfg(feature = "c_parser")]
     use diskdb::ffi::parser::SafeParser;
     
@@ -20,10 +19,10 @@ mod memory_leak_tests {
     fn test_parser_arena_cleanup() {
         // Test that parser arenas are properly cleaned up
         for _ in 0..10000 {
-            let parser = SafeParser::new();
+            let parser = SafeParser::new(65536).unwrap();
             let _ = parser.parse("SET key value");
             let _ = parser.parse("LPUSH list a b c d e f g h i j");
-            let _ = parser.parse("HSET hash f1 v1 f2 v2 f3 v3");
+            let _ = parser.parse("HSET hash f1 v1");
             // Parser should clean up arena on drop
         }
         
@@ -32,7 +31,7 @@ mod memory_leak_tests {
         for _ in 0..4 {
             let handle = thread::spawn(|| {
                 for _ in 0..1000 {
-                    let parser = SafeParser::new();
+                    let parser = SafeParser::new(65536).unwrap();
                     let _ = parser.parse("GET key");
                     // Arena cleaned up when parser dropped
                 }

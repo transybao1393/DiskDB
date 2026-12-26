@@ -1,12 +1,12 @@
 #[cfg(test)]
 mod performance_comparison {
     use diskdb::{Config, Server, OptimizedServer, OptimizedClient};
-    use diskdb::protocol::{Request, Response};
+    use diskdb::protocol::Request;
     use diskdb::storage::rocksdb_storage::RocksDBStorage;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
     use tempfile::TempDir;
-    use tokio::runtime::Runtime;
+    
     use tokio::io::{AsyncWriteExt, AsyncBufReadExt, BufReader};
     use std::collections::HashMap;
 
@@ -55,13 +55,14 @@ mod performance_comparison {
         let start = Instant::now();
         
         for i in 0..iterations {
-            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (reader, mut stream) = stream.into_split();
             
             // SET operation
             let cmd = format!("SET key{} value{}\n", i, i);
             stream.write_all(cmd.as_bytes()).await.unwrap();
             
-            let mut reader = BufReader::new(&mut stream);
+            let mut reader = BufReader::new(reader);
             let mut response = String::new();
             reader.read_line(&mut response).await.unwrap();
             
@@ -77,7 +78,8 @@ mod performance_comparison {
     }
 
     async fn test_bulk_operations(addr: &str, iterations: usize) -> Duration {
-        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (reader, mut stream) = stream.into_split();
         let start = Instant::now();
         
         // Bulk SET operations
@@ -87,7 +89,7 @@ mod performance_comparison {
         }
         
         // Read all responses
-        let mut reader = BufReader::new(&mut stream);
+        let mut reader = BufReader::new(reader);
         for _ in 0..iterations {
             let mut response = String::new();
             reader.read_line(&mut response).await.unwrap();
@@ -176,7 +178,7 @@ mod performance_comparison {
             ("All optimizations", vec!["c_parser", "memory_pool"]),
         ];
         
-        let mut port = 7000;
+        let mut port = 17000;
         
         for (name, features) in configurations {
             println!("Testing configuration: {}", name);

@@ -18,10 +18,6 @@
   <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-1e1b4b">
 </p>
 
-<p align="center">
-  <a href="https://www.buymeacoffee.com/transybao"><img alt="Buy Me A Coffee" src="https://www.buymeacoffee.com/assets/img/custom_images/orange_img.png"></a>
-</p>
-
 # DiskDB
 
 DiskDB stores every write on disk and speaks a simple line-based text protocol over TCP. The mark is a disk cut into layers: the levels of the LSM tree that RocksDB keeps underneath, with the newest writes on top.
@@ -94,11 +90,8 @@ LPUSH jobs a b c
 3
 LRANGE jobs 0 -1
 c
-
 b
-
 a
-
 TYPE jobs
 list
 GET missing
@@ -129,7 +122,7 @@ DiskDB is configured with environment variables. There is no config file and the
 | `DISKDB_USE_TLS` | `false` | Set to `true` or `1` to require TLS |
 | `DISKDB_CERT_PATH` | unset | Certificate file; required when TLS is on |
 | `DISKDB_KEY_PATH` | unset | Private key file; required when TLS is on |
-| `DISKDB_MAX_CONNECTIONS` | `1000` | Parsed but not enforced yet |
+| `DISKDB_MAX_CONNECTIONS` | `1000` | Connections beyond this limit are closed on accept |
 
 For TLS, the certificate file is tried first as a PKCS#12 bundle with an empty password, then as a PEM certificate paired with a PKCS#8 PEM key.
 
@@ -141,7 +134,7 @@ DISKDB_PORT=7000 DISKDB_PATH=/var/lib/diskdb RUST_LOG=info ./target/release/disk
 
 | Type | Commands |
 |---|---|
-| Strings | `SET`, `GET`, `INCR`, `DECR`, `INCRBY`, `APPEND` |
+| Strings | `SET`, `GET`, `INCR`, `DECR`, `INCRBY`, `DECRBY`, `APPEND` |
 | Lists | `LPUSH`, `RPUSH`, `LPOP`, `RPOP`, `LRANGE`, `LLEN` |
 | Sets | `SADD`, `SREM`, `SISMEMBER`, `SMEMBERS`, `SCARD` |
 | Hashes | `HSET`, `HGET`, `HDEL`, `HGETALL`, `HEXISTS` |
@@ -156,7 +149,6 @@ Notes on behaviour that differs from what the command names suggest:
 - **JSON paths.** Only the root path (`$` or `.`) works. `JSON.GET doc $.name` returns an error; fetch the whole document and pick the field in your application.
 - **`HSET`** takes exactly one field and one value per call.
 - **`FLUSHDB`** is recognised but always returns an error. To wipe the database, stop the server and delete the data directory.
-- **`DECRBY`** exists internally but the default parser does not accept it. Use `INCRBY key -n`.
 - **`INFO`** returns only the version and the storage engine name, as a four-line reply.
 - **Expiry.** There is no `EXPIRE`, `TTL` or `SET ... EX`. Keys live until deleted.
 - Using a command on a key of another type returns a `WRONGTYPE` error, as in Redis.
@@ -180,7 +172,7 @@ Responses are plain text, one line each:
 | Integer | the number in decimal |
 | Missing key or field | `(nil)` |
 | Empty array | `(empty array)` |
-| Array | one item per line, each followed by a blank line, with no count line |
+| Array | one item per line, with no count line |
 | Error | `ERROR: <message>` |
 
 Consequences of this format:
@@ -188,7 +180,7 @@ Consequences of this format:
 - **Whitespace is not preserved.** The value of `SET`, `APPEND`, `ECHO` and `JSON.SET` is the rest of the line re-joined with single spaces, so leading, trailing and repeated spaces are lost. Every other argument must be a single token with no spaces. There is no quoting: `SET k "a b"` stores the quotes as part of the value.
 - **Values cannot contain newlines** and are not binary-safe.
 - **Replies are not self-describing.** A stored string `OK`, `(nil)` or `42` looks the same as a status, a missing key or an integer.
-- **Arrays have no length prefix.** A client cannot tell where an array reply ends except by knowing the expected size or waiting for a timeout.
+- **Arrays have no length prefix.** A client cannot tell where an array reply ends except by knowing the expected size or waiting for a timeout. The Python client waits up to 0.5 seconds after the last item, so `lrange`, `smembers`, `hgetall`, `zrange` and `xrange` are slow.
 
 ## Clients
 
@@ -260,8 +252,6 @@ except DiskDBError as e:         # base class: connection and command errors
     print("diskdb error:", e)
 ```
 
-> **Known issue: array replies.** `lrange`, `smembers`, `hgetall`, `zrange` and `xrange` do not work against the current server. The server writes a blank line after every array item, the client stops reading at the first blank line, and the unread lines are then returned as the reply to the next command. Until this is fixed, avoid those five methods.
-
 `db.pipeline()` exists for code organisation only. It sends each command immediately and does not batch them.
 
 More examples are in [`clients/python/examples.py`](clients/python/examples.py).
@@ -331,7 +321,7 @@ python tests/redis_diskdb_comparison.py       # needs redis-py, a Redis on 6379 
 
 | Cargo feature | Effect |
 |---|---|
-| `c_parser` | Parse requests with the C parser in `src/native/` |
+| `c_parser` | Parse requests with the C parser in `src/native/`. It differs from the default parser: `SET`, `APPEND`, `ECHO` and `JSON.SET` take a single-token value unless it is quoted, and quotes around an argument are stripped |
 | `memory_pool` | Enable the C slab allocator and pooled types; implies `c_parser` |
 | `io_uring` | Linux only; io_uring-based accept and read loop |
 
@@ -341,7 +331,7 @@ cargo build --release --features c_parser
 
 ### Optimized server
 
-`diskdb::OptimizedServer` adds pooled buffers, request pipelining of up to 100 commands, `TCP_NODELAY` and a 30 second idle read timeout. It is available from the library only. The `diskdb` binary always starts the standard server, so to use the optimized one you need your own `main`:
+`diskdb::OptimizedServer` adds pooled buffers, batched replies for pipelined requests (up to 100 commands per write), `TCP_NODELAY` and a 30 second idle read timeout. It is available from the library only. The `diskdb` binary always starts the standard server, so to use the optimized one you need your own `main`:
 
 ```rust
 use diskdb::{storage::rocksdb_storage::RocksDBStorage, Config, OptimizedServer};
@@ -394,23 +384,27 @@ tests/                    # Rust tests and the Redis comparison script
 ## Testing
 
 ```bash
-cargo test --test data_types_test --test integration_test --no-fail-fast   # Rust tests that compile today
+cargo test                                   # Rust tests
 cargo bench                                  # Criterion benchmarks
-python clients/test_all_datatypes.py         # Python client against a running server
+cd clients/python && python -m pytest test_diskdb.py   # Python client; needs pytest and a server on port 6380
 ```
 
-> **Known issue.** A plain `cargo test` currently fails to compile. `tests/mod.rs`, `tests/optimization_test.rs` and `examples/parser_benchmark_c.rs` have fallen behind the library API, so name the test targets you want to run until they are updated. In `data_types_test`, the list, hash and sorted-set tests fail (5 of 8 pass).
+The tests behind the `c_parser` and `memory_pool` features share global allocator counters, so run them one at a time:
+
+```bash
+cargo test --features memory_pool -- --test-threads=1
+```
 
 See [TESTING_GUIDE.md](TESTING_GUIDE.md) for more detail.
 
 ## Limitations
 
-- **Read-modify-write commands are not atomic.** `INCR`, `APPEND`, `LPUSH`, `HSET`, `ZADD` and similar commands read the value, change it and write it back with no per-key lock. Two clients updating the same key at the same time can lose an update.
+- **No multi-command transactions.** Each command is atomic for its own key, but there is no way to group several commands.
 - **Collections are stored as one value.** Each list, set, hash, sorted set or stream is read and rewritten in full on every change, so the cost of an update grows with the size of the collection.
 - **No authentication.** The server binds to all interfaces. Do not expose it to an untrusted network.
 - **No expiry, replication or backup tooling.**
 - **Protocol constraints** on whitespace, newlines and array framing, as described under [Protocol](#protocol).
-- **A data path containing `test_db` is deleted on startup.** This is a test convenience in `RocksDBStorage::new`; do not use such a path for real data.
+- **No limit on line length.** A client can send an arbitrarily long line and the server will buffer it.
 - **RocksDB runs with default options.** No tuning of compression, block cache or bloom filters is applied.
 
 ## Roadmap
@@ -418,7 +412,6 @@ See [TESTING_GUIDE.md](TESTING_GUIDE.md) for more detail.
 No dates are attached to these. Roughly in priority order:
 
 - A length-prefixed or RESP-compatible protocol, so that values are binary-safe and arrays are framed
-- Atomic updates for read-modify-write commands
 - Key expiry (`EXPIRE`, `TTL`)
 - Key iteration (`SCAN`), `MGET`/`MSET` and JSON path queries
 - Starting the optimized server from the binary
