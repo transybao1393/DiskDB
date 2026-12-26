@@ -10,7 +10,6 @@ mod performance_comparison {
     use tokio::io::{AsyncWriteExt, AsyncBufReadExt, BufReader};
     use std::collections::HashMap;
 
-    const TEST_ITERATIONS: usize = 10_000;
     const CONCURRENT_CLIENTS: usize = 10;
     const PIPELINE_SIZE: usize = 50;
 
@@ -25,7 +24,6 @@ mod performance_comparison {
     #[derive(Debug)]
     struct MemoryStats {
         allocations: u64,
-        pool_hits: u64,
         hit_rate: f64,
     }
 
@@ -225,7 +223,6 @@ mod performance_comparison {
                     let stats = get_memory_stats();
                     Some(MemoryStats {
                         allocations: stats.allocations,
-                        pool_hits: stats.pool_hits,
                         hit_rate: if stats.allocations > 0 {
                             (stats.pool_hits as f64 / stats.allocations as f64) * 100.0
                         } else {

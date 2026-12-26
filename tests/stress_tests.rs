@@ -13,7 +13,6 @@ mod stress_tests {
     
     const STRESS_THREADS: usize = 16;
     const STRESS_DURATION: Duration = Duration::from_secs(10);
-    const OPERATIONS_PER_THREAD: usize = 100_000;
     
     #[test]
     fn stress_test_parser_concurrent_access() {

@@ -214,9 +214,15 @@ mod performance_tests {
         println!("  P99:  {:?}", p99);
         println!("  P99.9: {:?}", p999);
         
-        // Ensure no extreme outliers. An absolute bound is used because a ratio
-        // of sub-microsecond timings is dominated by scheduler noise.
-        assert!(p999 < std::time::Duration::from_millis(5), "P99.9 parse latency was {:?}", p999);
+        // Typical latency must stay low. P99 is asserted rather than P99.9:
+        // on a shared machine a handful of samples always coincide with the
+        // scheduler pausing this thread for several milliseconds, which says
+        // nothing about the parser. P99.9 is printed above for reference.
+        assert!(
+            p99 < std::time::Duration::from_millis(1),
+            "P99 parse latency was {:?} (P50 {:?}, P99.9 {:?})",
+            p99, p50, p999
+        );
     }
     
     #[cfg(all(feature = "c_parser", feature = "memory_pool"))]

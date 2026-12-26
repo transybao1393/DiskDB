@@ -14,7 +14,6 @@ io_uring = ["tokio-uring", "io-uring"]
 [dependencies]
 rocksdb = "0.21.0"
 tokio = { version = "1.0", features = ["full"] }
-sha2 = "0.9.8"
 native-tls = "0.2.8"
 tokio-native-tls = "0.3.0"
 log = "0.4.14"
