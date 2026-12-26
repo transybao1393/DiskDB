@@ -1,3 +1,4 @@
+use crate::auth::Password;
 use crate::error::{DiskDBError, Result};
 use std::fmt;
 
@@ -60,6 +61,24 @@ pub enum Request {
     FlushDb,
     Info,
     Backup { name: Option<String> },
+    /// Authenticate the connection. Handled by the serve loops, never by the
+    /// executor. The password is redacted in `Debug` and `to_string`.
+    Auth { username: Option<String>, password: Password },
+
+    // Commands that Redis clients send while setting up a connection.
+    /// Close the connection after replying. Closing is done by the serve
+    /// loops; the executor only answers.
+    Quit,
+    /// Protocol handshake. Only version 2 is supported. `auth` is a
+    /// username and password to authenticate with first, which is handled
+    /// by the serve loops like `AUTH`.
+    Hello { version: Option<i64>, auth: Option<(String, Password)> },
+    /// Select a database. There is only database 0.
+    Select { db: i64 },
+    /// `CLIENT <subcommand> ...`. Accepted for compatibility; nothing is stored.
+    Client { subcommand: String, args: Vec<String> },
+    /// `COMMAND ...`. Answers with an empty command table.
+    CommandInfo { args: Vec<String> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -107,75 +126,111 @@ impl Response {
 }
 
 impl Request {
-    /// Convert request to string for network transmission
+    /// The request as an argument vector, command name first, as a RESP
+    /// client sends it. Contains the password of an `AUTH` or `HELLO`
+    /// request: never log it.
+    pub(crate) fn wire_args(&self) -> Vec<String> {
+        self.args(true)
+    }
+
+    /// The request as a command line, for display. The password of an `AUTH`
+    /// or `HELLO` request is replaced by `<redacted>`.
     pub fn to_string(&self) -> String {
+        self.args(false).join(" ")
+    }
+
+    fn args(&self, reveal_password: bool) -> Vec<String> {
+        let secret = |password: &Password| {
+            if reveal_password { password.expose().to_string() } else { "<redacted>".to_string() }
+        };
+        fn with(head: &[&str], tail: &[String]) -> Vec<String> {
+            head.iter().map(|s| s.to_string()).chain(tail.iter().cloned()).collect()
+        }
         match self {
-            Request::Get { key } => format!("GET {}", key),
-            Request::Set { key, value } => format!("SET {} {}", key, value),
-            Request::Del { keys } => format!("DEL {}", keys.join(" ")),
-            Request::Exists { keys } => format!("EXISTS {}", keys.join(" ")),
-            Request::Type { key } => format!("TYPE {}", key),
-            Request::Incr { key } => format!("INCR {}", key),
-            Request::Decr { key } => format!("DECR {}", key),
-            Request::IncrBy { key, delta } => format!("INCRBY {} {}", key, delta),
-            Request::DecrBy { key, delta } => format!("DECRBY {} {}", key, delta),
-            Request::Append { key, value } => format!("APPEND {} {}", key, value),
-            Request::LPush { key, values } => format!("LPUSH {} {}", key, values.join(" ")),
-            Request::RPush { key, values } => format!("RPUSH {} {}", key, values.join(" ")),
-            Request::LPop { key } => format!("LPOP {}", key),
-            Request::RPop { key } => format!("RPOP {}", key),
-            Request::LRange { key, start, stop } => format!("LRANGE {} {} {}", key, start, stop),
-            Request::LLen { key } => format!("LLEN {}", key),
-            Request::SAdd { key, members } => format!("SADD {} {}", key, members.join(" ")),
-            Request::SRem { key, members } => format!("SREM {} {}", key, members.join(" ")),
-            Request::SMembers { key } => format!("SMEMBERS {}", key),
-            Request::SIsMember { key, member } => format!("SISMEMBER {} {}", key, member),
-            Request::SCard { key } => format!("SCARD {}", key),
-            Request::HSet { key, field, value } => format!("HSET {} {} {}", key, field, value),
-            Request::HGet { key, field } => format!("HGET {} {}", key, field),
-            Request::HDel { key, fields } => format!("HDEL {} {}", key, fields.join(" ")),
-            Request::HGetAll { key } => format!("HGETALL {}", key),
-            Request::HExists { key, field } => format!("HEXISTS {} {}", key, field),
+            Request::Get { key } => with(&["GET", key], &[]),
+            Request::Set { key, value } => with(&["SET", key, value], &[]),
+            Request::Del { keys } => with(&["DEL"], keys),
+            Request::Exists { keys } => with(&["EXISTS"], keys),
+            Request::Type { key } => with(&["TYPE", key], &[]),
+            Request::Incr { key } => with(&["INCR", key], &[]),
+            Request::Decr { key } => with(&["DECR", key], &[]),
+            Request::IncrBy { key, delta } => with(&["INCRBY", key, &delta.to_string()], &[]),
+            Request::DecrBy { key, delta } => with(&["DECRBY", key, &delta.to_string()], &[]),
+            Request::Append { key, value } => with(&["APPEND", key, value], &[]),
+            Request::LPush { key, values } => with(&["LPUSH", key], values),
+            Request::RPush { key, values } => with(&["RPUSH", key], values),
+            Request::LPop { key } => with(&["LPOP", key], &[]),
+            Request::RPop { key } => with(&["RPOP", key], &[]),
+            Request::LRange { key, start, stop } => {
+                with(&["LRANGE", key, &start.to_string(), &stop.to_string()], &[])
+            }
+            Request::LLen { key } => with(&["LLEN", key], &[]),
+            Request::SAdd { key, members } => with(&["SADD", key], members),
+            Request::SRem { key, members } => with(&["SREM", key], members),
+            Request::SMembers { key } => with(&["SMEMBERS", key], &[]),
+            Request::SIsMember { key, member } => with(&["SISMEMBER", key, member], &[]),
+            Request::SCard { key } => with(&["SCARD", key], &[]),
+            Request::HSet { key, field, value } => with(&["HSET", key, field, value], &[]),
+            Request::HGet { key, field } => with(&["HGET", key, field], &[]),
+            Request::HDel { key, fields } => with(&["HDEL", key], fields),
+            Request::HGetAll { key } => with(&["HGETALL", key], &[]),
+            Request::HExists { key, field } => with(&["HEXISTS", key, field], &[]),
             Request::ZAdd { key, members } => {
                 let pairs: Vec<String> = members.iter()
-                    .map(|(score, member)| format!("{} {}", score, member))
+                    .flat_map(|(score, member)| [score.to_string(), member.clone()])
                     .collect();
-                format!("ZADD {} {}", key, pairs.join(" "))
+                with(&["ZADD", key], &pairs)
             }
-            Request::ZRem { key, members } => format!("ZREM {} {}", key, members.join(" ")),
-            Request::ZScore { key, member } => format!("ZSCORE {} {}", key, member),
+            Request::ZRem { key, members } => with(&["ZREM", key], members),
+            Request::ZScore { key, member } => with(&["ZSCORE", key, member], &[]),
             Request::ZRange { key, start, stop, with_scores } => {
+                let mut args = with(&["ZRANGE", key, &start.to_string(), &stop.to_string()], &[]);
                 if *with_scores {
-                    format!("ZRANGE {} {} {} WITHSCORES", key, start, stop)
-                } else {
-                    format!("ZRANGE {} {} {}", key, start, stop)
+                    args.push("WITHSCORES".to_string());
                 }
+                args
             }
-            Request::ZCard { key } => format!("ZCARD {}", key),
-            Request::JsonSet { key, path, value } => format!("JSON.SET {} {} {}", key, path, value),
-            Request::JsonGet { key, path } => format!("JSON.GET {} {}", key, path),
-            Request::JsonDel { key, path } => format!("JSON.DEL {} {}", key, path),
+            Request::ZCard { key } => with(&["ZCARD", key], &[]),
+            Request::JsonSet { key, path, value } => with(&["JSON.SET", key, path, value], &[]),
+            Request::JsonGet { key, path } => with(&["JSON.GET", key, path], &[]),
+            Request::JsonDel { key, path } => with(&["JSON.DEL", key, path], &[]),
             Request::XAdd { key, id, fields } => {
-                let field_pairs: Vec<String> = fields.iter()
-                    .map(|(k, v)| format!("{} {}", k, v))
+                let pairs: Vec<String> = fields.iter()
+                    .flat_map(|(field, value)| [field.clone(), value.clone()])
                     .collect();
-                let id_str = id;
-                format!("XADD {} {} {}", key, id_str, field_pairs.join(" "))
+                with(&["XADD", key, id], &pairs)
             }
             Request::XRange { key, start, end, count } => {
-                if let Some(c) = count {
-                    format!("XRANGE {} {} {} COUNT {}", key, start, end, c)
-                } else {
-                    format!("XRANGE {} {} {}", key, start, end)
+                let mut args = with(&["XRANGE", key, start, end], &[]);
+                if let Some(count) = count {
+                    args.push("COUNT".to_string());
+                    args.push(count.to_string());
                 }
+                args
             }
-            Request::XLen { key } => format!("XLEN {}", key),
-            Request::Ping => "PING".to_string(),
-            Request::Echo { message } => format!("ECHO {}", message),
-            Request::FlushDb => "FLUSHDB".to_string(),
-            Request::Info => "INFO".to_string(),
-            Request::Backup { name: Some(name) } => format!("BACKUP {}", name),
-            Request::Backup { name: None } => "BACKUP".to_string(),
+            Request::XLen { key } => with(&["XLEN", key], &[]),
+            Request::Ping => with(&["PING"], &[]),
+            Request::Echo { message } => with(&["ECHO", message], &[]),
+            Request::FlushDb => with(&["FLUSHDB"], &[]),
+            Request::Info => with(&["INFO"], &[]),
+            Request::Backup { name: Some(name) } => with(&["BACKUP", name], &[]),
+            Request::Backup { name: None } => with(&["BACKUP"], &[]),
+            Request::Auth { username: Some(username), password } => with(&["AUTH", username, &secret(password)], &[]),
+            Request::Auth { username: None, password } => with(&["AUTH", &secret(password)], &[]),
+            Request::Quit => with(&["QUIT"], &[]),
+            Request::Hello { version, auth } => {
+                let mut args = with(&["HELLO"], &[]);
+                if version.is_some() || auth.is_some() {
+                    args.push(version.unwrap_or(2).to_string());
+                }
+                if let Some((username, password)) = auth {
+                    args.extend(["AUTH".to_string(), username.clone(), secret(password)]);
+                }
+                args
+            }
+            Request::Select { db } => with(&["SELECT", &db.to_string()], &[]),
+            Request::Client { subcommand, args } => with(&["CLIENT", subcommand], args),
+            Request::CommandInfo { args } => with(&["COMMAND"], args),
         }
     }
 }
@@ -185,6 +240,11 @@ impl Request {
         // Use C parser if feature is enabled
         #[cfg(feature = "c_parser")]
         {
+            // The C parser does not know the connection set-up commands.
+            let name = input.split_whitespace().next().unwrap_or("");
+            if ["QUIT", "HELLO", "SELECT", "CLIENT", "COMMAND"].iter().any(|known| name.eq_ignore_ascii_case(known)) {
+                return Self::parse_rust(input);
+            }
             return crate::ffi::parser::parse_request_fast(input);
         }
         
@@ -195,9 +255,74 @@ impl Request {
         }
     }
     
+    /// Parse a line-protocol request: split it on whitespace and hand the
+    /// arguments to [`Request::from_args`].
+    ///
+    /// The value of `SET`, `APPEND`, `ECHO` and `JSON.SET` is the rest of
+    /// the line, re-joined with single spaces.
     pub fn parse_rust(input: &str) -> Result<Self> {
         let parts: Vec<&str> = input.split_whitespace().collect();
-        
+        let Some(name) = parts.first() else {
+            return Err(DiskDBError::Protocol("Empty command".to_string()));
+        };
+
+        let name = name.to_uppercase();
+        // How many leading tokens stay separate arguments.
+        let separate = match name.as_str() {
+            "SET" | "APPEND" => 2,
+            "ECHO" => 1,
+            "JSON.SET" => 3,
+            // The line protocol has always ignored what follows PING.
+            "PING" => return Ok(Request::Ping),
+            _ => usize::MAX,
+        };
+        let mut args: Vec<String> = parts.iter().take(separate).map(|part| part.to_string()).collect();
+        if parts.len() > separate {
+            args.push(parts[separate..].join(" "));
+        }
+        Self::from_args(args)
+    }
+
+    /// Decode the arguments of a RESP request. Every argument must be valid
+    /// UTF-8, because values are stored as text.
+    pub fn from_resp_args(args: Vec<Vec<u8>>) -> Result<Self> {
+        let mut parts = Vec::with_capacity(args.len());
+        for (index, arg) in args.into_iter().enumerate() {
+            parts.push(String::from_utf8(arg).map_err(|_| {
+                DiskDBError::Command(format!(
+                    "ERR argument {} is not valid UTF-8: DiskDB stores text, not arbitrary bytes",
+                    index
+                ))
+            })?);
+        }
+        let name: String = parts.first().map(|name| name.chars().take(64).collect()).unwrap_or_default();
+        Self::from_args(parts).map_err(|e| match e {
+            DiskDBError::InvalidCommand(_) => DiskDBError::Command(format!("ERR unknown command '{}'", name)),
+            other => other,
+        })
+    }
+
+    /// Build a request from its arguments, command name first. Both
+    /// protocols end up here. The command name is case-insensitive; every
+    /// other argument is taken exactly as given, so it may be empty or
+    /// contain spaces and line breaks.
+    pub fn from_args(mut parts: Vec<String>) -> Result<Self> {
+        fn take(parts: &mut [String], index: usize) -> String {
+            std::mem::take(&mut parts[index])
+        }
+        /// The argument at `index`, which must be the last one.
+        fn last(parts: &mut [String], index: usize, command: &str) -> Result<String> {
+            if parts.len() != index + 1 {
+                return Err(DiskDBError::Protocol(format!(
+                    "{} takes exactly {} argument{}; options are not supported",
+                    command,
+                    index,
+                    if index == 1 { "" } else { "s" }
+                )));
+            }
+            Ok(take(parts, index))
+        }
+
         if parts.is_empty() {
             return Err(DiskDBError::Protocol("Empty command".to_string()));
         }
@@ -208,15 +333,15 @@ impl Request {
                 if parts.len() != 2 {
                     return Err(DiskDBError::Protocol("GET requires exactly one argument".to_string()));
                 }
-                Ok(Request::Get { key: parts[1].to_string() })
+                Ok(Request::Get { key: take(&mut parts, 1) })
             }
             "SET" => {
                 if parts.len() < 3 {
                     return Err(DiskDBError::Protocol("SET requires at least two arguments".to_string()));
                 }
-                let value = parts[2..].join(" ");
+                let value = last(&mut parts, 2, "SET")?;
                 Ok(Request::Set { 
-                    key: parts[1].to_string(), 
+                    key: take(&mut parts, 1), 
                     value 
                 })
             }
@@ -224,13 +349,13 @@ impl Request {
                 if parts.len() != 2 {
                     return Err(DiskDBError::Protocol("INCR requires exactly one argument".to_string()));
                 }
-                Ok(Request::Incr { key: parts[1].to_string() })
+                Ok(Request::Incr { key: take(&mut parts, 1) })
             }
             "DECR" => {
                 if parts.len() != 2 {
                     return Err(DiskDBError::Protocol("DECR requires exactly one argument".to_string()));
                 }
-                Ok(Request::Decr { key: parts[1].to_string() })
+                Ok(Request::Decr { key: take(&mut parts, 1) })
             }
             "INCRBY" => {
                 if parts.len() != 3 {
@@ -238,7 +363,7 @@ impl Request {
                 }
                 let delta = parts[2].parse::<i64>()
                     .map_err(|_| DiskDBError::Protocol("Invalid integer".to_string()))?;
-                Ok(Request::IncrBy { key: parts[1].to_string(), delta })
+                Ok(Request::IncrBy { key: take(&mut parts, 1), delta })
             }
             "DECRBY" => {
                 if parts.len() != 3 {
@@ -246,14 +371,14 @@ impl Request {
                 }
                 let delta = parts[2].parse::<i64>()
                     .map_err(|_| DiskDBError::Protocol("Invalid integer".to_string()))?;
-                Ok(Request::DecrBy { key: parts[1].to_string(), delta })
+                Ok(Request::DecrBy { key: take(&mut parts, 1), delta })
             }
             "APPEND" => {
                 if parts.len() < 3 {
                     return Err(DiskDBError::Protocol("APPEND requires at least two arguments".to_string()));
                 }
-                let value = parts[2..].join(" ");
-                Ok(Request::Append { key: parts[1].to_string(), value })
+                let value = last(&mut parts, 2, "APPEND")?;
+                Ok(Request::Append { key: take(&mut parts, 1), value })
             }
             
             // List operations
@@ -262,8 +387,8 @@ impl Request {
                     return Err(DiskDBError::Protocol("LPUSH requires at least two arguments".to_string()));
                 }
                 Ok(Request::LPush {
-                    key: parts[1].to_string(),
-                    values: parts[2..].iter().map(|s| s.to_string()).collect(),
+                    key: take(&mut parts, 1),
+                    values: parts.drain(2..).collect(),
                 })
             }
             "RPUSH" => {
@@ -271,21 +396,21 @@ impl Request {
                     return Err(DiskDBError::Protocol("RPUSH requires at least two arguments".to_string()));
                 }
                 Ok(Request::RPush {
-                    key: parts[1].to_string(),
-                    values: parts[2..].iter().map(|s| s.to_string()).collect(),
+                    key: take(&mut parts, 1),
+                    values: parts.drain(2..).collect(),
                 })
             }
             "LPOP" => {
                 if parts.len() != 2 {
                     return Err(DiskDBError::Protocol("LPOP requires exactly one argument".to_string()));
                 }
-                Ok(Request::LPop { key: parts[1].to_string() })
+                Ok(Request::LPop { key: take(&mut parts, 1) })
             }
             "RPOP" => {
                 if parts.len() != 2 {
                     return Err(DiskDBError::Protocol("RPOP requires exactly one argument".to_string()));
                 }
-                Ok(Request::RPop { key: parts[1].to_string() })
+                Ok(Request::RPop { key: take(&mut parts, 1) })
             }
             "LRANGE" => {
                 if parts.len() != 4 {
@@ -296,7 +421,7 @@ impl Request {
                 let stop = parts[3].parse::<i64>()
                     .map_err(|_| DiskDBError::Protocol("Invalid stop index".to_string()))?;
                 Ok(Request::LRange { 
-                    key: parts[1].to_string(), 
+                    key: take(&mut parts, 1), 
                     start, 
                     stop 
                 })
@@ -305,7 +430,7 @@ impl Request {
                 if parts.len() != 2 {
                     return Err(DiskDBError::Protocol("LLEN requires exactly one argument".to_string()));
                 }
-                Ok(Request::LLen { key: parts[1].to_string() })
+                Ok(Request::LLen { key: take(&mut parts, 1) })
             }
             
             // Set operations
@@ -314,8 +439,8 @@ impl Request {
                     return Err(DiskDBError::Protocol("SADD requires at least two arguments".to_string()));
                 }
                 Ok(Request::SAdd {
-                    key: parts[1].to_string(),
-                    members: parts[2..].iter().map(|s| s.to_string()).collect(),
+                    key: take(&mut parts, 1),
+                    members: parts.drain(2..).collect(),
                 })
             }
             "SREM" => {
@@ -323,30 +448,30 @@ impl Request {
                     return Err(DiskDBError::Protocol("SREM requires at least two arguments".to_string()));
                 }
                 Ok(Request::SRem {
-                    key: parts[1].to_string(),
-                    members: parts[2..].iter().map(|s| s.to_string()).collect(),
+                    key: take(&mut parts, 1),
+                    members: parts.drain(2..).collect(),
                 })
             }
             "SMEMBERS" => {
                 if parts.len() != 2 {
                     return Err(DiskDBError::Protocol("SMEMBERS requires exactly one argument".to_string()));
                 }
-                Ok(Request::SMembers { key: parts[1].to_string() })
+                Ok(Request::SMembers { key: take(&mut parts, 1) })
             }
             "SISMEMBER" => {
                 if parts.len() != 3 {
                     return Err(DiskDBError::Protocol("SISMEMBER requires exactly two arguments".to_string()));
                 }
                 Ok(Request::SIsMember {
-                    key: parts[1].to_string(),
-                    member: parts[2].to_string(),
+                    key: take(&mut parts, 1),
+                    member: take(&mut parts, 2),
                 })
             }
             "SCARD" => {
                 if parts.len() != 2 {
                     return Err(DiskDBError::Protocol("SCARD requires exactly one argument".to_string()));
                 }
-                Ok(Request::SCard { key: parts[1].to_string() })
+                Ok(Request::SCard { key: take(&mut parts, 1) })
             }
             
             // Hash operations
@@ -355,9 +480,9 @@ impl Request {
                     return Err(DiskDBError::Protocol("HSET requires exactly three arguments".to_string()));
                 }
                 Ok(Request::HSet {
-                    key: parts[1].to_string(),
-                    field: parts[2].to_string(),
-                    value: parts[3].to_string(),
+                    key: take(&mut parts, 1),
+                    field: take(&mut parts, 2),
+                    value: take(&mut parts, 3),
                 })
             }
             "HGET" => {
@@ -365,8 +490,8 @@ impl Request {
                     return Err(DiskDBError::Protocol("HGET requires exactly two arguments".to_string()));
                 }
                 Ok(Request::HGet {
-                    key: parts[1].to_string(),
-                    field: parts[2].to_string(),
+                    key: take(&mut parts, 1),
+                    field: take(&mut parts, 2),
                 })
             }
             "HDEL" => {
@@ -374,23 +499,23 @@ impl Request {
                     return Err(DiskDBError::Protocol("HDEL requires at least two arguments".to_string()));
                 }
                 Ok(Request::HDel {
-                    key: parts[1].to_string(),
-                    fields: parts[2..].iter().map(|s| s.to_string()).collect(),
+                    key: take(&mut parts, 1),
+                    fields: parts.drain(2..).collect(),
                 })
             }
             "HGETALL" => {
                 if parts.len() != 2 {
                     return Err(DiskDBError::Protocol("HGETALL requires exactly one argument".to_string()));
                 }
-                Ok(Request::HGetAll { key: parts[1].to_string() })
+                Ok(Request::HGetAll { key: take(&mut parts, 1) })
             }
             "HEXISTS" => {
                 if parts.len() != 3 {
                     return Err(DiskDBError::Protocol("HEXISTS requires exactly two arguments".to_string()));
                 }
                 Ok(Request::HExists {
-                    key: parts[1].to_string(),
-                    field: parts[2].to_string(),
+                    key: take(&mut parts, 1),
+                    field: take(&mut parts, 2),
                 })
             }
             
@@ -404,13 +529,13 @@ impl Request {
                     let score = parts[i].parse::<f64>()
                         .map_err(|_| DiskDBError::Protocol("Invalid score".to_string()))?;
                     if score.is_nan() {
-                        return Err(DiskDBError::Protocol("Invalid score".to_string()));
+                        return Err(DiskDBError::Command(crate::data_types::NOT_A_FLOAT.to_string()));
                     }
-                    let member = parts[i + 1].to_string();
+                    let member = take(&mut parts, i + 1);
                     members.push((score, member));
                 }
                 Ok(Request::ZAdd {
-                    key: parts[1].to_string(),
+                    key: take(&mut parts, 1),
                     members,
                 })
             }
@@ -419,8 +544,8 @@ impl Request {
                     return Err(DiskDBError::Protocol("ZREM requires at least two arguments".to_string()));
                 }
                 Ok(Request::ZRem {
-                    key: parts[1].to_string(),
-                    members: parts[2..].iter().map(|s| s.to_string()).collect(),
+                    key: take(&mut parts, 1),
+                    members: parts.drain(2..).collect(),
                 })
             }
             "ZRANGE" => {
@@ -437,7 +562,7 @@ impl Request {
                     Some(_) => return Err(DiskDBError::Protocol("ZRANGE only accepts the WITHSCORES option".to_string())),
                 };
                 Ok(Request::ZRange {
-                    key: parts[1].to_string(),
+                    key: take(&mut parts, 1),
                     start,
                     stop,
                     with_scores,
@@ -448,15 +573,15 @@ impl Request {
                     return Err(DiskDBError::Protocol("ZSCORE requires exactly two arguments".to_string()));
                 }
                 Ok(Request::ZScore {
-                    key: parts[1].to_string(),
-                    member: parts[2].to_string(),
+                    key: take(&mut parts, 1),
+                    member: take(&mut parts, 2),
                 })
             }
             "ZCARD" => {
                 if parts.len() != 2 {
                     return Err(DiskDBError::Protocol("ZCARD requires exactly one argument".to_string()));
                 }
-                Ok(Request::ZCard { key: parts[1].to_string() })
+                Ok(Request::ZCard { key: take(&mut parts, 1) })
             }
             
             // JSON operations
@@ -464,10 +589,10 @@ impl Request {
                 if parts.len() < 4 {
                     return Err(DiskDBError::Protocol("JSON.SET requires at least three arguments".to_string()));
                 }
-                let value = parts[3..].join(" ");
+                let value = last(&mut parts, 3, "JSON.SET")?;
                 Ok(Request::JsonSet {
-                    key: parts[1].to_string(),
-                    path: parts[2].to_string(),
+                    key: take(&mut parts, 1),
+                    path: take(&mut parts, 2),
                     value,
                 })
             }
@@ -476,8 +601,8 @@ impl Request {
                     return Err(DiskDBError::Protocol("JSON.GET requires exactly two arguments".to_string()));
                 }
                 Ok(Request::JsonGet {
-                    key: parts[1].to_string(),
-                    path: parts[2].to_string(),
+                    key: take(&mut parts, 1),
+                    path: take(&mut parts, 2),
                 })
             }
             "JSON.DEL" => {
@@ -485,8 +610,8 @@ impl Request {
                     return Err(DiskDBError::Protocol("JSON.DEL requires exactly two arguments".to_string()));
                 }
                 Ok(Request::JsonDel {
-                    key: parts[1].to_string(),
-                    path: parts[2].to_string(),
+                    key: take(&mut parts, 1),
+                    path: take(&mut parts, 2),
                 })
             }
             
@@ -495,15 +620,15 @@ impl Request {
                 if parts.len() < 5 || !(parts.len() - 3).is_multiple_of(2) {
                     return Err(DiskDBError::Protocol("XADD requires key, id, and field/value pairs".to_string()));
                 }
-                let id = parts[2].to_string();
+                let id = take(&mut parts, 2);
                 let mut fields = Vec::new();
                 for i in (3..parts.len()).step_by(2) {
                     if i + 1 < parts.len() {
-                        fields.push((parts[i].to_string(), parts[i + 1].to_string()));
+                        fields.push((take(&mut parts, i), take(&mut parts, i + 1)));
                     }
                 }
                 Ok(Request::XAdd {
-                    key: parts[1].to_string(),
+                    key: take(&mut parts, 1),
                     id,
                     fields,
                 })
@@ -519,9 +644,9 @@ impl Request {
                 };
 
                 Ok(Request::XRange {
-                    key: parts[1].to_string(),
-                    start: parts[2].to_string(),
-                    end: parts[3].to_string(),
+                    key: take(&mut parts, 1),
+                    start: take(&mut parts, 2),
+                    end: take(&mut parts, 3),
                     count,
                 })
             }
@@ -529,7 +654,7 @@ impl Request {
                 if parts.len() != 2 {
                     return Err(DiskDBError::Protocol("XLEN requires exactly one argument".to_string()));
                 }
-                Ok(Request::XLen { key: parts[1].to_string() })
+                Ok(Request::XLen { key: take(&mut parts, 1) })
             }
             
             // Utility operations
@@ -537,14 +662,14 @@ impl Request {
                 if parts.len() != 2 {
                     return Err(DiskDBError::Protocol("TYPE requires exactly one argument".to_string()));
                 }
-                Ok(Request::Type { key: parts[1].to_string() })
+                Ok(Request::Type { key: take(&mut parts, 1) })
             }
             "DEL" => {
                 if parts.len() < 2 {
                     return Err(DiskDBError::Protocol("DEL requires at least one argument".to_string()));
                 }
                 Ok(Request::Del {
-                    keys: parts[1..].iter().map(|s| s.to_string()).collect(),
+                    keys: parts.drain(1..).collect(),
                 })
             }
             "EXISTS" => {
@@ -552,15 +677,20 @@ impl Request {
                     return Err(DiskDBError::Protocol("EXISTS requires at least one argument".to_string()));
                 }
                 Ok(Request::Exists {
-                    keys: parts[1..].iter().map(|s| s.to_string()).collect(),
+                    keys: parts.drain(1..).collect(),
                 })
             }
-            "PING" => Ok(Request::Ping),
+            "PING" => match parts.len() {
+                1 => Ok(Request::Ping),
+                // PING with a message echoes it.
+                2 => Ok(Request::Echo { message: take(&mut parts, 1) }),
+                _ => Err(DiskDBError::Protocol("PING takes at most one argument".to_string())),
+            },
             "ECHO" => {
                 if parts.len() < 2 {
                     return Err(DiskDBError::Protocol("ECHO requires a message".to_string()));
                 }
-                Ok(Request::Echo { message: parts[1..].join(" ") })
+                Ok(Request::Echo { message: last(&mut parts, 1, "ECHO")? })
             }
             "FLUSHDB" => Ok(Request::FlushDb),
             "INFO" => Ok(Request::Info),
@@ -570,7 +700,61 @@ impl Request {
                 }
                 Ok(Request::Backup { name: parts.get(1).map(|s| s.to_string()) })
             }
-            
+            "AUTH" => match parts.len() {
+                2 => Ok(Request::Auth { username: None, password: Password::new(take(&mut parts, 1)) }),
+                3 => Ok(Request::Auth {
+                    username: Some(take(&mut parts, 1)),
+                    password: Password::new(take(&mut parts, 2)),
+                }),
+                _ => Err(DiskDBError::Protocol(
+                    "AUTH requires a password, or a username and a password".to_string(),
+                )),
+            },
+
+            // Connection set-up commands
+            "QUIT" => Ok(Request::Quit),
+            "HELLO" => {
+                let version = match parts.get(1) {
+                    None => None,
+                    Some(version) => Some(version.parse::<i64>().map_err(|_| {
+                        DiskDBError::Protocol("HELLO protocol version is not an integer".to_string())
+                    })?),
+                };
+                let mut auth = None;
+                let mut next = 2;
+                while next < parts.len() {
+                    let option = parts[next].to_ascii_uppercase();
+                    match option.as_str() {
+                        "AUTH" if next + 2 < parts.len() => {
+                            auth = Some((take(&mut parts, next + 1), Password::new(take(&mut parts, next + 2))));
+                            next += 3;
+                        }
+                        // The name is accepted and not stored.
+                        "SETNAME" if next + 1 < parts.len() => next += 2,
+                        _ => return Err(DiskDBError::Protocol("Syntax error in HELLO".to_string())),
+                    }
+                }
+                Ok(Request::Hello { version, auth })
+            }
+            "SELECT" => {
+                if parts.len() != 2 {
+                    return Err(DiskDBError::Protocol("SELECT requires exactly one argument".to_string()));
+                }
+                let db = parts[1].parse::<i64>()
+                    .map_err(|_| DiskDBError::Protocol("Invalid DB index".to_string()))?;
+                Ok(Request::Select { db })
+            }
+            "CLIENT" => {
+                if parts.len() < 2 {
+                    return Err(DiskDBError::Protocol("CLIENT requires a subcommand".to_string()));
+                }
+                Ok(Request::Client {
+                    subcommand: parts[1].to_ascii_uppercase(),
+                    args: parts.drain(2..).collect(),
+                })
+            }
+            "COMMAND" => Ok(Request::CommandInfo { args: parts.drain(1..).collect() }),
+
             cmd => Err(DiskDBError::InvalidCommand(cmd.to_string())),
         }
     }

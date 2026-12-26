@@ -20,7 +20,8 @@ from .exceptions import (
     DiskDBError,
     ConnectionError,
     CommandError,
-    TypeMismatchError
+    TypeMismatchError,
+    AuthenticationError
 )
 
 __version__ = "0.1.0"
@@ -30,5 +31,6 @@ __all__ = [
     "DiskDBError",
     "ConnectionError", 
     "CommandError",
-    "TypeMismatchError"
+    "TypeMismatchError",
+    "AuthenticationError"
 ]

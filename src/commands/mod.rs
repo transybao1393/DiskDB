@@ -1,6 +1,8 @@
-use crate::data_types::{DataType, WRONGTYPE};
+use crate::clock::{Clock, SystemClock};
+use crate::data_types::{parse_stream_range, DataType, XAddId, NOT_A_FLOAT, WRONGTYPE};
 use crate::error::{DiskDBError, Result};
 use crate::protocol::{Request, Response};
+use crate::storage::engine::EngineContext;
 use crate::storage::Storage;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -10,20 +12,42 @@ use tokio::sync::Mutex;
 /// Number of lock stripes guarding read-modify-write commands.
 const LOCK_STRIPES: usize = 256;
 
+/// Executes parsed requests against a [`Storage`].
+///
+/// Each executor has its own key locks, so everything that should see
+/// read-modify-write commands (`INCR`, `LPUSH`, `HSET`, ...) as atomic must
+/// go through the same executor. [`Database`](crate::Database) owns one and
+/// hands it to the servers it creates.
 pub struct CommandExecutor {
     storage: Arc<dyn Storage>,
     /// Striped per-key locks. Commands that read a value, change it and write
     /// it back hold the stripe for their key, so concurrent updates to the
     /// same key cannot overwrite each other.
     locks: Vec<Mutex<()>>,
+    /// The time source for time-dependent commands (`XADD key *`).
+    clock: Arc<dyn Clock>,
 }
 
 impl CommandExecutor {
     pub fn new(storage: Arc<dyn Storage>) -> Self {
+        Self::with_clock(storage, Arc::new(SystemClock))
+    }
+
+    /// Like [`CommandExecutor::new`], with the time taken from `clock`
+    /// instead of the system. Tests pass a
+    /// [`ManualClock`](crate::clock::ManualClock) to make time-dependent
+    /// replies repeatable.
+    pub fn with_clock(storage: Arc<dyn Storage>, clock: Arc<dyn Clock>) -> Self {
         Self {
             storage,
             locks: (0..LOCK_STRIPES).map(|_| Mutex::new(())).collect(),
+            clock,
         }
+    }
+
+    /// The storage this executor reads and writes.
+    pub fn storage(&self) -> &Arc<dyn Storage> {
+        &self.storage
     }
 
     fn stripe(key: &str) -> usize {
@@ -59,7 +83,43 @@ impl CommandExecutor {
         }
     }
 
+    /// The argument checks that do not depend on what is stored. They run
+    /// before any key is looked at and before a storage format's own engine
+    /// sees the request, so every engine gets requests that passed them:
+    ///
+    /// - `ZADD`: no score is NaN.
+    /// - `XADD`: the ID is `*`, `<ms>-*`, `<ms>` or `<ms>-<seq>`, and not `0-0`.
+    /// - `XRANGE`: both bounds are `-`, `+`, `<ms>` or `<ms>-<seq>`.
+    /// - `DEL`: a key named more than once is kept once, so it is deleted
+    ///   and counted once.
+    ///
+    /// Returns the request to run, or the error reply.
+    fn checked(mut request: Request) -> std::result::Result<Request, Response> {
+        match &mut request {
+            Request::ZAdd { members, .. } if members.iter().any(|(score, _)| score.is_nan()) => {
+                return Err(Response::Error(NOT_A_FLOAT.to_string()));
+            }
+            Request::XAdd { id, .. } => {
+                XAddId::parse(id).map_err(Response::Error)?;
+            }
+            Request::XRange { start, end, .. } => {
+                parse_stream_range(start, end).map_err(Response::Error)?;
+            }
+            Request::Del { keys } => {
+                let mut seen = std::collections::HashSet::new();
+                keys.retain(|key| seen.insert(key.clone()));
+            }
+            _ => {}
+        }
+        Ok(request)
+    }
+
     pub async fn execute(&self, request: Request) -> Result<Response> {
+        let request = match Self::checked(request) {
+            Ok(request) => request,
+            Err(reply) => return Ok(reply),
+        };
+
         // Take stripes in ascending order so multi-key commands cannot deadlock.
         let mut stripes: Vec<usize> = Self::write_keys(&request)
             .into_iter()
@@ -77,6 +137,13 @@ impl CommandExecutor {
     }
 
     async fn execute_locked(&self, request: Request) -> Result<Response> {
+        // A storage format with an engine of its own runs the request there,
+        // under the locks taken by `execute`. Format 1 has none and runs on
+        // the code below.
+        if let Some(engine) = self.storage.command_engine() {
+            return engine.execute(request, EngineContext { clock: self.clock.as_ref() }).await;
+        }
+
         match request {
             // String operations
             Request::Get { key } => {
@@ -391,9 +458,8 @@ impl CommandExecutor {
             // Stream operations
             Request::XAdd { key, id, fields } => {
                 let mut data = self.storage.get_or_create_stream(&key).await?;
-                let id_option = if id == "*" { None } else { Some(id) };
                 let fields_map: std::collections::HashMap<String, String> = fields.into_iter().collect();
-                match data.xadd(id_option, fields_map) {
+                match data.xadd_at(Some(id), fields_map, self.clock.now_ms()) {
                     Ok(entry_id) => {
                         self.storage.set(&key, data).await?;
                         Ok(Response::String(Some(entry_id)))
@@ -455,6 +521,42 @@ impl CommandExecutor {
                 let path = self.storage.backup(name.as_deref()).await?;
                 Ok(Response::String(Some(path)))
             }
+            // Authentication is per connection and is decided by the serve
+            // loops. A request that gets here came from embedded use.
+            Request::Auth { .. } => Ok(Response::Error(crate::auth::NOT_A_CONNECTION.to_string())),
+            // Connection set-up commands. Closing after QUIT and the AUTH
+            // option of HELLO belong to the serve loops.
+            Request::Quit => Ok(Response::Ok),
+            Request::Hello { version: Some(version), .. } if version != 2 => {
+                Ok(Response::Error(crate::auth::NOPROTO.to_string()))
+            }
+            Request::Hello { auth: Some(_), .. } => Ok(Response::Error(crate::auth::NOT_A_CONNECTION.to_string())),
+            Request::Hello { .. } => {
+                let text = |value: &str| Response::String(Some(value.to_string()));
+                Ok(Response::Array(vec![
+                    text("server"), text("diskdb"),
+                    text("version"), text(env!("CARGO_PKG_VERSION")),
+                    text("proto"), Response::Integer(2),
+                    text("id"), Response::Integer(0),
+                    text("mode"), text("standalone"),
+                    text("role"), text("master"),
+                    text("modules"), Response::Array(vec![]),
+                ]))
+            }
+            Request::Select { db: 0 } => Ok(Response::Ok),
+            Request::Select { .. } => Ok(Response::Error("ERR DB index is out of range".to_string())),
+            Request::Client { subcommand, .. } => match subcommand.as_str() {
+                // Accepted and ignored.
+                "SETNAME" | "SETINFO" => Ok(Response::Ok),
+                "GETNAME" => Ok(Response::Null),
+                "ID" => Ok(Response::Integer(0)),
+                _ => Ok(Response::Error(format!("ERR unknown CLIENT subcommand '{}'", subcommand))),
+            },
+            Request::CommandInfo { args } => match args.first().map(|arg| arg.to_ascii_uppercase()).as_deref() {
+                Some("COUNT") => Ok(Response::Integer(0)),
+                // No command table: clients treat it as "nothing known".
+                _ => Ok(Response::Array(vec![])),
+            },
             Request::Info => {
                 // Return basic server info
                 let info = "# Server\nversion:0.1.0\n# Storage\nengine:rocksdb".to_string();

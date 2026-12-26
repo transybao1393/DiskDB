@@ -71,7 +71,8 @@ typedef enum {
     CMD_INFO,
     // Added after the original set; keep in sync with CommandType in src/ffi/parser.rs
     CMD_DECRBY,
-    CMD_BACKUP
+    CMD_BACKUP,
+    CMD_AUTH
 } CommandType;
 
 // Parsed request structure - zero allocation

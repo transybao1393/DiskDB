@@ -3,9 +3,21 @@
 Test suite for DiskDB Python package
 """
 
+import os
 import sys
 import pytest
-from diskdb import DiskDB, DiskDBError, TypeMismatchError
+import re
+from diskdb import DiskDB, DiskDBError, CommandError, TypeMismatchError, AuthenticationError
+
+# A stream entry ID as the server returns it.
+STREAM_ID = re.compile(r"[0-9]+-[0-9]+\Z")
+
+
+def stream_id(text):
+    """An entry ID as a (ms, seq) pair, for comparison."""
+    ms, seq = text.split("-")
+    return int(ms), int(seq)
+
 
 # Test if server is running
 try:
@@ -16,6 +28,92 @@ except:
     print("ERROR: DiskDB server is not running on localhost:6380")
     print("Please start the server with: cargo run --release")
     sys.exit(1)
+
+
+# Path of the server's Unix socket (the server's DISKDB_UNIX_SOCKET). The
+# Unix socket tests are skipped when it is not set.
+UNIX_SOCKET_PATH = os.environ.get("DISKDB_TEST_UNIX_SOCKET")
+
+
+@pytest.mark.skipif(not UNIX_SOCKET_PATH, reason="DISKDB_TEST_UNIX_SOCKET is not set")
+class TestDiskDBUnixSocket:
+    """Test connecting over a Unix domain socket."""
+
+    def test_round_trip_and_shared_data(self):
+        with DiskDB(unix_socket_path=UNIX_SOCKET_PATH) as unix_db:
+            unix_db.delete("unix_key", "unix_list")
+            assert unix_db.set("unix_key", "unix_value") is True
+            assert unix_db.get("unix_key") == "unix_value"
+            assert unix_db.rpush("unix_list", "a", "b") == 2
+            assert unix_db.lrange("unix_list", 0, -1) == ["a", "b"]
+
+            # The same data is visible over TCP.
+            with DiskDB() as tcp_db:
+                assert tcp_db.get("unix_key") == "unix_value"
+                tcp_db.set("unix_key", "from_tcp")
+            assert unix_db.get("unix_key") == "from_tcp"
+            unix_db.delete("unix_key", "unix_list")
+
+    def test_missing_socket_raises_connection_error(self):
+        with pytest.raises(DiskDBError):
+            DiskDB(unix_socket_path=UNIX_SOCKET_PATH + ".missing")
+
+
+# A second server that requires a password: its port and its password (the
+# server's DISKDB_PASSWORD). The tests against it are skipped unless both are
+# set. The server on port 6380 used by every other test has no password.
+AUTH_PORT = os.environ.get("DISKDB_TEST_AUTH_PORT")
+AUTH_PASSWORD = os.environ.get("DISKDB_TEST_PASSWORD")
+
+
+@pytest.mark.skipif(not (AUTH_PORT and AUTH_PASSWORD),
+                    reason="DISKDB_TEST_AUTH_PORT and DISKDB_TEST_PASSWORD are not both set")
+class TestDiskDBPassword:
+    """Test against a server that requires a password."""
+
+    def test_password_authenticates_the_connection(self):
+        with DiskDB(port=int(AUTH_PORT), password=AUTH_PASSWORD) as db:
+            db.delete("auth_key")
+            assert db.set("auth_key", "auth_value") is True
+            assert db.get("auth_key") == "auth_value"
+            db.delete("auth_key")
+
+    def test_reconnect_authenticates_again(self):
+        db = DiskDB(port=int(AUTH_PORT), password=AUTH_PASSWORD)
+        db.close()
+        assert db.set("auth_key", "again") is True
+        db.delete("auth_key")
+        db.close()
+
+    def test_wrong_password_raises(self):
+        with pytest.raises(AuthenticationError) as raised:
+            DiskDB(port=int(AUTH_PORT), password=AUTH_PASSWORD + "-wrong")
+        assert AUTH_PASSWORD not in str(raised.value)
+
+    def test_commands_without_a_password_raise(self):
+        with DiskDB(port=int(AUTH_PORT)) as db:
+            with pytest.raises(AuthenticationError):
+                db.set("auth_key", "never")
+            with pytest.raises(AuthenticationError):
+                db.lrange("auth_key", 0, -1)
+        with DiskDB(port=int(AUTH_PORT), password=AUTH_PASSWORD) as db:
+            assert db.get("auth_key") is None
+
+
+class TestDiskDBPasswordArgument:
+    """Password handling that needs no password on the server."""
+
+    def test_password_for_a_server_without_one_raises(self):
+        with pytest.raises(AuthenticationError):
+            DiskDB(password="not-needed")
+
+    def test_unusable_passwords_are_rejected_before_connecting(self):
+        for bad in ["", "two words", "line\nbreak", "tab\tseparated"]:
+            with pytest.raises(ValueError):
+                DiskDB(port=1, password=bad)
+
+    def test_auth_error_is_a_command_error(self):
+        assert issubclass(AuthenticationError, DiskDBError)
 
 
 class TestDiskDBStrings:
@@ -44,6 +142,109 @@ class TestDiskDBStrings:
         length = self.db.append("msg", "World")
         assert length == 10
         assert self.db.get("msg") == "HelloWorld"
+
+
+class TestDiskDBExactValues:
+    """Values, keys and members are stored exactly as given."""
+
+    VALUES = [
+        "two words",
+        "  leading and trailing  ",
+        "double  space",
+        "line one\nline two",
+        "crlf\r\nline",
+        "tab\tseparated",
+        "",
+        "(nil)",
+        "OK",
+        "42",
+        "ERROR: not an error",
+        "h\u00e9llo w\u00f6rld \u2713 \u65e5\u672c\u8a9e",
+    ]
+
+    def setup_method(self):
+        self.db = DiskDB()
+        self.db.delete("exact", "exact list", "exact set", "exact hash", "exact zset", "exact json")
+
+    def teardown_method(self):
+        self.db.delete("exact", "exact list", "exact set", "exact hash", "exact zset", "exact json")
+        self.db.close()
+
+    def test_string_values_round_trip(self):
+        for value in self.VALUES:
+            assert self.db.set("exact", value) is True
+            assert self.db.get("exact") == value
+
+    def test_append_keeps_whitespace(self):
+        self.db.set("exact", "a")
+        assert self.db.append("exact", "  b\n") == 5
+        assert self.db.get("exact") == "a  b\n"
+
+    def test_keys_with_spaces_and_newlines(self):
+        for key in ["exact key with spaces", "exact\nkey"]:
+            self.db.delete(key)
+            assert self.db.set(key, "v") is True
+            assert self.db.get(key) == "v"
+            assert self.db.exists(key) == 1
+            assert self.db.type(key) == "string"
+            assert self.db.delete(key) == 1
+
+    def test_list_items_round_trip(self):
+        assert self.db.rpush("exact list", *self.VALUES) == len(self.VALUES)
+        assert self.db.lrange("exact list", 0, -1) == self.VALUES
+        assert self.db.lpop("exact list") == self.VALUES[0]
+        assert self.db.rpop("exact list") == self.VALUES[-1]
+
+    def test_set_members_round_trip(self):
+        assert self.db.sadd("exact set", *self.VALUES) == len(self.VALUES)
+        assert self.db.smembers("exact set") == set(self.VALUES)
+        assert self.db.sismember("exact set", "two words") is True
+        assert self.db.sismember("exact set", "two") is False
+
+    def test_hash_fields_and_values_round_trip(self):
+        for value in self.VALUES:
+            self.db.hset("exact hash", "field " + value, value)
+        assert self.db.hgetall("exact hash") == {"field " + value: value for value in self.VALUES}
+        assert self.db.hget("exact hash", "field two words") == "two words"
+
+    def test_sorted_set_members_round_trip(self):
+        self.db.zadd("exact zset", {"first member": 1, "second\nmember": 2.5})
+        assert self.db.zrange("exact zset", 0, -1) == ["first member", "second\nmember"]
+        assert self.db.zrange("exact zset", 0, -1, withscores=True) == [("first member", 1.0), ("second\nmember", 2.5)]
+        assert self.db.zscore("exact zset", "second\nmember") == 2.5
+
+    def test_json_strings_keep_their_whitespace(self):
+        document = {"text": "two  spaces\nand a line break", "list": ["a b", ""]}
+        assert self.db.json_set("exact json", "$", document) is True
+        assert self.db.json_get("exact json", "$") == document
+
+    def test_a_value_larger_than_the_line_limit(self):
+        value = "0123456789abcdef" * (2 * 1024 * 1024 // 16)
+        assert self.db.set("exact", value) is True
+        assert self.db.get("exact") == value
+
+    def test_array_replies_do_not_wait_for_a_timeout(self):
+        import time
+        self.db.rpush("exact list", "a", "b", "c")
+        self.db.sadd("exact set", "a")
+        self.db.hset("exact hash", "f", "v")
+        self.db.zadd("exact zset", {"m": 1})
+        start = time.monotonic()
+        for _ in range(50):
+            assert self.db.lrange("exact list", 0, -1) == ["a", "b", "c"]
+            assert self.db.smembers("exact set") == {"a"}
+            assert self.db.hgetall("exact hash") == {"f": "v"}
+            assert self.db.zrange("exact zset", 0, -1) == ["m"]
+            assert self.db.lrange("exact missing", 0, -1) == []
+        # 250 array replies. Waiting 0.5 seconds for the end of each, as the
+        # line protocol required, would take more than two minutes.
+        assert time.monotonic() - start < 60
+
+    def test_error_replies_inside_and_after_arrays_keep_the_connection_in_step(self):
+        self.db.set("exact", "a string")
+        with pytest.raises(TypeMismatchError):
+            self.db.lrange("exact", 0, -1)
+        assert self.db.get("exact") == "a string"
 
 
 class TestDiskDBLists:
@@ -167,6 +368,19 @@ class TestDiskDBSortedSets:
         assert self.db.zrem("myzset", "bob") == 1
         assert self.db.zcard("myzset") == 2
 
+    def test_nan_scores_are_refused(self):
+        for nan in (float("nan"), -float("nan")):
+            with pytest.raises(CommandError, match="value is not a valid float"):
+                self.db.zadd("myzset", {"member": nan})
+        # One NaN refuses the whole command.
+        with pytest.raises(CommandError, match="value is not a valid float"):
+            self.db.zadd("myzset", {"a": 1, "member": float("nan")})
+        assert self.db.exists("myzset") == 0
+        # Infinities are scores.
+        assert self.db.zadd("myzset", {"top": float("inf"), "bottom": float("-inf"), "mid": 0}) == 3
+        assert self.db.zrange("myzset", 0, -1) == ["bottom", "mid", "top"]
+        assert self.db.zscore("myzset", "top") == float("inf")
+
 
 class TestDiskDBJSON:
     """Test JSON operations."""
@@ -215,17 +429,107 @@ class TestDiskDBStreams:
     def test_stream_operations(self):
         # Add entries
         id1 = self.db.xadd("mystream", {"field1": "value1", "field2": "value2"})
-        assert "-" in id1  # Auto-generated ID
+        assert STREAM_ID.match(id1)  # Auto-generated ID
         
         id2 = self.db.xadd("mystream", {"field3": "value3"})
-        assert "-" in id2
+        assert STREAM_ID.match(id2)
+        assert stream_id(id2) > stream_id(id1)
         
         # Check length
         assert self.db.xlen("mystream") == 2
         
         # Range query
         entries = self.db.xrange("mystream", "-", "+")
-        assert len(entries) >= 2
+        assert entries == [
+            {"id": id1, "fields": {"field1": "value1", "field2": "value2"}},
+            {"id": id2, "fields": {"field3": "value3"}},
+        ]
+
+    def test_explicit_ids_follow_the_redis_rule(self):
+        assert self.db.xadd("mystream", {"f": "v"}, id="5") == "5-0"
+        assert self.db.xadd("mystream", {"f": "v"}, id="5-*") == "5-1"
+        assert self.db.xadd("mystream", {"f": "v"}, id="5-7") == "5-7"
+        # Leading zeros are accepted; the canonical form comes back.
+        assert self.db.xadd("mystream", {"f": "v"}, id="006-01") == "6-1"
+        assert self.db.xadd("mystream", {"f": "v"}, id="10-*") == "10-0"
+
+        for too_small in ("10-0", "9-99", "6", "9-*"):
+            with pytest.raises(CommandError, match="equal or smaller than the target stream top item"):
+                self.db.xadd("mystream", {"f": "v"}, id=too_small)
+        with pytest.raises(CommandError, match="must be greater than 0-0"):
+            self.db.xadd("mystream", {"f": "v"}, id="0-0")
+        for invalid in ("", "abc", "free form", "5-", "-5", "1-2-3", " 11-1", "18446744073709551616-0"):
+            with pytest.raises(CommandError, match="Invalid stream ID"):
+                self.db.xadd("mystream", {"f": "v"}, id=invalid)
+
+        # An automatic ID continues from the last one.
+        latest = self.db.xadd("mystream", {"f": "v"})
+        assert stream_id(latest) > (10, 0)
+        assert self.db.xlen("mystream") == 6
+        ids = [entry["id"] for entry in self.db.xrange("mystream")]
+        assert ids == ["5-0", "5-1", "5-7", "6-1", "10-0", latest]
+
+    def test_the_last_sequence_number_and_the_last_id(self):
+        top = "18446744073709551615"
+        assert self.db.xadd("mystream", {"f": "v"}, id=f"99999999999999-{top}") == f"99999999999999-{top}"
+        # The sequence number is full: the next millisecond is used.
+        assert self.db.xadd("mystream", {"f": "v"}) == "100000000000000-0"
+        assert self.db.xadd("mystream", {"f": "v"}, id=f"{top}-{top}") == f"{top}-{top}"
+        with pytest.raises(CommandError, match="exhausted the last possible ID"):
+            self.db.xadd("mystream", {"f": "v"})
+        assert self.db.xlen("mystream") == 3
+
+    def test_xrange_bounds(self):
+        for entry_id in ("5-0", "5-1", "6-0", "7-3", "10-0"):
+            self.db.xadd("mystream", {"n": entry_id}, id=entry_id)
+        ids = lambda *args, **kwargs: [entry["id"] for entry in self.db.xrange("mystream", *args, **kwargs)]
+        assert ids() == ["5-0", "5-1", "6-0", "7-3", "10-0"]
+        # "<ms>" is the whole millisecond; IDs compare as numbers.
+        assert ids("5", "5") == ["5-0", "5-1"]
+        assert ids("5-1", "7") == ["5-1", "6-0", "7-3"]
+        assert ids("7", "10") == ["7-3", "10-0"]
+        assert ids("-", "+", count=2) == ["5-0", "5-1"]
+        assert ids("-", "+", count=0) == []
+        assert ids("11", "+") == []
+        for start, end in (("abc", "+"), ("-", ""), ("-", "5-*")):
+            with pytest.raises(CommandError, match="Invalid stream ID"):
+                self.db.xrange("mystream", start, end)
+        # An invalid bound is an error for a missing stream too.
+        with pytest.raises(CommandError, match="Invalid stream ID"):
+            self.db.xrange("no-such-stream", "abc", "+")
+        assert self.db.xrange("no-such-stream") == []
+
+    def test_xrange_splits_entries_exactly(self):
+        # Field names and values that the old parser took for entry IDs:
+        # anything with a "-" in it.
+        awkward = [
+            ("1-1", {"user-id": "a-b", "note": "-", "": "", "when": "2026-01-02"}),
+            ("1-2", {"id": "1-1", "next": "9-9", "f": "1-3"}),
+            # A field named like an ID that is not above its entry's ID.
+            ("2-0", {"1-5": "x", "2-0": "2-1", "0-0": "5-5"}),
+            ("3-0", {"multi\nline": "two  spaces ", "+": "*"}),
+        ]
+        for entry_id, fields in awkward:
+            assert self.db.xadd("mystream", fields, id=entry_id) == entry_id
+        entries = self.db.xrange("mystream")
+        assert entries == [{"id": entry_id, "fields": fields} for entry_id, fields in awkward]
+        assert self.db.xrange("mystream", "1-2", "2") == [
+            {"id": entry_id, "fields": fields} for entry_id, fields in awkward[1:3]
+        ]
+
+    def test_stream_reply_parser(self):
+        parse = DiskDB._parse_stream_entries
+        assert parse([]) == []
+        assert parse(["1-0", "a", "b"]) == [{"id": "1-0", "fields": {"a": "b"}}]
+        assert parse(["1-0", "a", "2-0", "3-0", "c", "d"]) == [
+            {"id": "1-0", "fields": {"a": "2-0"}},
+            {"id": "3-0", "fields": {"c": "d"}},
+        ]
+        # IDs compare as numbers: 9-0 is below 10-0.
+        assert [entry["id"] for entry in parse(["9-0", "a", "b", "10-0", "a", "b"])] == ["9-0", "10-0"]
+        assert parse(["10-0", "9-0", "b"]) == [{"id": "10-0", "fields": {"9-0": "b"}}]
+        with pytest.raises(DiskDBError):
+            parse(["1-0", "a", "b", "c"])
 
 
 class TestDiskDBUtility:
@@ -259,6 +563,17 @@ class TestDiskDBUtility:
         assert self.db.delete("key1") == 1
         assert self.db.exists("key1") == 0
         assert self.db.delete("key2", "nonexistent") == 1
+
+    def test_delete_counts_a_repeated_key_once(self):
+        self.db.set("key1", "value1")
+        self.db.set("key2", "value2")
+        # EXISTS counts every mention of a key, DEL counts each key once.
+        assert self.db.exists("key1", "key1") == 2
+        assert self.db.delete("key1", "key1") == 1
+        assert self.db.delete("key1", "key1") == 0
+        self.db.set("key1", "value1")
+        assert self.db.delete("key2", "key1", "key2", "nonexistent", "key1") == 2
+        assert self.db.exists("key1", "key2") == 0
 
 
 class TestDiskDBErrors:

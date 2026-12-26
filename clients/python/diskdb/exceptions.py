@@ -23,6 +23,11 @@ class TypeMismatchError(CommandError):
     pass
 
 
+class AuthenticationError(CommandError):
+    """Raised when the server refuses the password, or requires one that was not given."""
+    pass
+
+
 class TimeoutError(DiskDBError):
     """Raised when operation times out."""
     pass

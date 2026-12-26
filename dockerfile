@@ -40,7 +40,13 @@ RUN cp target/release/diskdb /app/
 RUN chmod +x /app/diskdb
 
 # Listen on all interfaces so the published port is reachable from the host.
-# The server has no authentication: publish the port only to trusted networks.
+# On a non-loopback address the server refuses to start without a password
+# (protected mode), and this image deliberately contains none. Supply one when
+# the container is started:
+#   docker run -e DISKDB_PASSWORD ...                      (taken from your shell)
+#   docker run -e DISKDB_PASSWORD_FILE=/run/secrets/... ...  (a mounted secret)
+# Without TLS the password crosses the network in clear text: publish the port
+# only to trusted networks.
 ENV DISKDB_BIND=0.0.0.0
 
 # Expose port 6380 for testing

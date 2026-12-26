@@ -1,7 +1,10 @@
+use crate::auth::{ConnectionAuth, Password};
 use crate::commands::CommandExecutor;
-use crate::config::ConnectionLimits;
+use crate::config::{ConnectionLimits, UNAUTHENTICATED_MAX_REQUEST_ARGS, UNAUTHENTICATED_MAX_REQUEST_BYTES};
 use crate::error::{DiskDBError, Result};
 use crate::protocol::{Request, Response};
+use crate::resp::{self, ReplyShape};
+use crate::shutdown::ShutdownSignal;
 use log::{error, info};
 use std::sync::Arc;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -12,6 +15,9 @@ use tokio_native_tls::TlsStream;
 pub enum Connection {
     Plain(TcpStream),
     Tls(TlsStream<TcpStream>),
+    /// A client on the Unix domain socket. Never wrapped in TLS.
+    #[cfg(unix)]
+    Unix(tokio::net::UnixStream),
 }
 
 impl Connection {
@@ -20,17 +26,25 @@ impl Connection {
         executor: Arc<CommandExecutor>,
         addr: String,
         limits: ConnectionLimits,
+        password: Option<Arc<Password>>,
+        shutdown: ShutdownSignal,
     ) -> Result<()> {
         info!("New connection from: {}", addr);
+        let auth = ConnectionAuth::new(password);
 
         match self {
             Connection::Plain(stream) => {
                 let (reader, writer) = stream.into_split();
-                Self::serve(reader, writer, &executor, limits).await;
+                Self::serve(reader, writer, &executor, limits, auth, shutdown).await;
             }
             Connection::Tls(stream) => {
                 let (reader, writer) = tokio::io::split(stream);
-                Self::serve(reader, writer, &executor, limits).await;
+                Self::serve_with(reader, writer, &executor, limits, auth, shutdown, CloseOrder::DiscardFirst).await;
+            }
+            #[cfg(unix)]
+            Connection::Unix(stream) => {
+                let (reader, writer) = stream.into_split();
+                Self::serve(reader, writer, &executor, limits, auth, shutdown).await;
             }
         }
 
@@ -38,55 +52,254 @@ impl Connection {
         Ok(())
     }
 
-    /// Read one command per line, execute it and write the reply, until the
-    /// peer disconnects, goes idle for too long, sends an over-long line or an
-    /// I/O error occurs.
-    async fn serve<R, W>(reader: R, mut writer: W, executor: &CommandExecutor, limits: ConnectionLimits)
-    where
+    /// Read one request at a time, execute it and write the reply, until the
+    /// peer disconnects, goes idle for too long, sends `QUIT`, sends an
+    /// over-long line or a malformed RESP request, or an I/O error occurs.
+    ///
+    /// Each request is answered in the protocol it arrived in: a RESP
+    /// request (first byte `*`) gets a RESP2 reply, anything else is a line
+    /// and gets the line protocol's text reply.
+    ///
+    /// `auth` decides for each request whether it is executed: with a server
+    /// password, everything before a successful `AUTH` is refused, and the
+    /// connection is closed after too many failed attempts.
+    ///
+    /// `shutdown` is observed only while waiting for the next request.
+    /// Executing a command and writing its reply are never interrupted by it,
+    /// so a command that has started is always answered before the
+    /// connection closes.
+    async fn serve<R, W>(
+        reader: R,
+        writer: W,
+        executor: &CommandExecutor,
+        limits: ConnectionLimits,
+        auth: ConnectionAuth,
+        shutdown: ShutdownSignal,
+    ) where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        Self::serve_with(reader, writer, executor, limits, auth, shutdown, CloseOrder::ShutdownFirst).await
+    }
+
+    /// [`Connection::serve`] for a stream that is closed in `close_order`
+    /// after an error reply (see [`close_after_error`]).
+    async fn serve_with<R, W>(
+        reader: R,
+        mut writer: W,
+        executor: &CommandExecutor,
+        limits: ConnectionLimits,
+        mut auth: ConnectionAuth,
+        mut shutdown: ShutdownSignal,
+        close_order: CloseOrder,
+    ) where
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
     {
         let mut reader = BufReader::new(reader);
-        let mut line = Vec::new();
+        let mut requests = RequestReader::new();
+        let mut reply = Vec::new();
 
         loop {
-            let read = read_line_limited(&mut reader, &mut line, limits.max_line_bytes);
-            let read = match limits.idle_timeout {
-                Some(idle) => match timeout(idle, read).await {
-                    Ok(read) => read,
-                    Err(_) => {
-                        info!("Closing idle connection");
-                        break;
+            // Dropping the read when shutdown wins loses at most a partly
+            // received request, which was never executed.
+            let authenticated = auth.is_authenticated();
+            let read = tokio::select! {
+                biased;
+                _ = shutdown.triggered() => {
+                    info!("Closing connection for shutdown");
+                    break;
+                }
+                read = async {
+                    let read = requests.read(&mut reader, &limits, authenticated);
+                    match limits.idle_timeout {
+                        Some(idle) => timeout(idle, read).await.ok(),
+                        None => Some(read.await),
                     }
-                },
-                None => read.await,
+                } => read,
+            };
+            let read = match read {
+                Some(read) => read,
+                None => {
+                    info!("Closing idle connection");
+                    break;
+                }
             };
 
-            let response = match read {
-                Ok(LineRead::Eof) => break,
-                Ok(LineRead::TooLong) => {
+            reply.clear();
+            let close = match read {
+                Ok(Incoming::Eof) => break,
+                Ok(Incoming::LineTooLong) => {
                     // The rest of the line is unread, so the stream cannot be
                     // resynchronised: report the error and close.
                     let _ = writer.write_all(line_too_long(limits.max_line_bytes).to_string().as_bytes()).await;
-                    close_after_error(&mut reader, &mut writer).await;
+                    close_after_error(&mut reader, &mut writer, close_order).await;
                     break;
                 }
-                Ok(LineRead::Line) => match execute_line(&line, executor).await {
-                    Some(response) => response,
+                Ok(Incoming::Line) => match parse_line(requests.line()) {
+                    Some(request) => {
+                        let (response, close) = auth.run(request, executor).await;
+                        reply.extend_from_slice(response.to_string().as_bytes());
+                        close
+                    }
+                    // A blank line.
                     None => continue,
                 },
+                Ok(Incoming::Resp(args)) => {
+                    let request = Request::from_resp_args(args);
+                    let shape = ReplyShape::of(&request);
+                    let (response, close) = auth.run(request, executor).await;
+                    resp::encode_response(&response, shape, &mut reply);
+                    close
+                }
+                // `*0`: nothing to answer.
+                Ok(Incoming::RespEmpty) => continue,
+                Ok(Incoming::RespError(message)) => {
+                    // The framing is lost, so the stream cannot be
+                    // resynchronised: report the error and close.
+                    resp::encode_error(&resp_protocol_error(&message), &mut reply);
+                    let _ = writer.write_all(&reply).await;
+                    close_after_error(&mut reader, &mut writer, close_order).await;
+                    break;
+                }
                 Err(e) => {
                     error!("Failed to read from stream: {}", e);
                     break;
                 }
             };
 
-            if let Err(e) = writer.write_all(response.to_string().as_bytes()).await {
+            if let Err(e) = writer.write_all(&reply).await {
                 error!("Failed to write response: {}", e);
+                break;
+            }
+            // Do not keep the memory of one large reply for the rest of the
+            // connection.
+            if reply.capacity() > MAX_RETAINED_REPLY_BYTES {
+                reply = Vec::new();
+            }
+            if close {
+                // QUIT, or too many failed AUTH attempts. The client may
+                // have sent more already, so close without resetting the
+                // connection.
+                info!("Closing connection after QUIT or too many failed AUTH attempts");
+                close_after_error(&mut reader, &mut writer, close_order).await;
                 break;
             }
         }
     }
+}
+
+/// Largest reply buffer a connection keeps between requests.
+const MAX_RETAINED_REPLY_BYTES: usize = 64 * 1024;
+
+/// One request as it arrived, in either protocol.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Incoming {
+    /// The peer closed the connection. A partly received RESP request is
+    /// dropped.
+    Eof,
+    /// A line-protocol request: the line is in [`RequestReader::line`].
+    Line,
+    /// A line longer than the limit. The rest of it is unread.
+    LineTooLong,
+    /// The arguments of a RESP request, command name first.
+    Resp(Vec<Vec<u8>>),
+    /// A RESP request with no arguments, which gets no reply.
+    RespEmpty,
+    /// Malformed or over-sized RESP. The stream cannot be resynchronised.
+    RespError(String),
+}
+
+/// Reads requests of both protocols from one connection.
+///
+/// The protocol is detected per request from its first byte: `*` starts a
+/// RESP array, anything else a line. A line is read with
+/// [`read_line_limited`]; a RESP request is fed to a [`resp::Decoder`] as
+/// its bytes arrive, so nothing is allocated for bytes that were only
+/// announced.
+pub(crate) struct RequestReader {
+    line: Vec<u8>,
+    decoder: resp::Decoder,
+}
+
+impl RequestReader {
+    pub(crate) fn new() -> Self {
+        Self { line: Vec::new(), decoder: resp::Decoder::new() }
+    }
+
+    /// The line that the last [`Incoming::Line`] refers to.
+    pub(crate) fn line(&self) -> &[u8] {
+        &self.line
+    }
+
+    /// Read the next request. `authenticated` selects the RESP size limits
+    /// (see [`resp_limits`]).
+    ///
+    /// If the returned future is dropped before it completes, the partly
+    /// received request is lost and the connection must be closed.
+    pub(crate) async fn read<R>(
+        &mut self,
+        reader: &mut R,
+        limits: &ConnectionLimits,
+        authenticated: bool,
+    ) -> std::io::Result<Incoming>
+    where
+        R: AsyncBufRead + Unpin,
+    {
+        match reader.fill_buf().await?.first() {
+            None => return Ok(Incoming::Eof),
+            Some(b'*') => {}
+            Some(_) => {
+                return Ok(match read_line_limited(reader, &mut self.line, limits.max_line_bytes).await? {
+                    LineRead::Eof => Incoming::Eof,
+                    LineRead::Line => Incoming::Line,
+                    LineRead::TooLong => Incoming::LineTooLong,
+                });
+            }
+        }
+
+        let resp_limits = resp_limits(limits, authenticated);
+        self.decoder.reset();
+        loop {
+            let available = reader.fill_buf().await?;
+            if available.is_empty() {
+                return Ok(Incoming::Eof);
+            }
+            let (used, status) = self.decoder.feed(available, &resp_limits);
+            reader.consume(used);
+            match status {
+                resp::Status::NeedMore => {}
+                resp::Status::Request => return Ok(Incoming::Resp(self.decoder.take_args())),
+                resp::Status::Empty => return Ok(Incoming::RespEmpty),
+                resp::Status::Error(message) => return Ok(Incoming::RespError(message)),
+            }
+        }
+    }
+}
+
+/// The size limits for the next RESP request of a connection. Before the
+/// connection has authenticated (which only happens when the server has a
+/// password) the limits are much smaller, so that a peer that has not
+/// shown the password cannot make the server buffer a large request.
+pub(crate) fn resp_limits(limits: &ConnectionLimits, authenticated: bool) -> resp::Limits {
+    if authenticated {
+        resp::Limits {
+            max_args: limits.max_request_args,
+            max_bytes: limits.max_request_bytes,
+            unauthenticated: false,
+        }
+    } else {
+        resp::Limits {
+            max_args: limits.max_request_args.min(UNAUTHENTICATED_MAX_REQUEST_ARGS),
+            max_bytes: limits.max_request_bytes.min(UNAUTHENTICATED_MAX_REQUEST_BYTES),
+            unauthenticated: true,
+        }
+    }
+}
+
+/// The text of the error reply to malformed RESP.
+pub(crate) fn resp_protocol_error(message: &str) -> String {
+    format!("ERR Protocol error: {}", message)
 }
 
 /// Outcome of reading one request line.
@@ -145,13 +358,34 @@ where
     }
 }
 
+/// The order in which [`close_after_error`] ends our side of a connection
+/// and discards the client's pending input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CloseOrder {
+    /// Shut down the write side, then discard input. Right for TCP and Unix
+    /// sockets: the client sees the end of the stream at once, and the
+    /// socket stays readable.
+    ShutdownFirst,
+    /// Discard input, then shut down. Needed for TLS: shutting down ends
+    /// the session, after which nothing can be read from it.
+    DiscardFirst,
+}
+
 /// Close a connection whose client may still be sending.
 ///
 /// Closing a socket that has unread input makes the kernel reset the
-/// connection, which can discard a reply the client has not read yet. So
-/// finish our side, then discard what the client already sent (bounded in
-/// both time and size) before the caller drops the connection.
-pub(crate) async fn close_after_error<R, W>(reader: &mut R, writer: &mut W)
+/// connection at once. A reset throws away replies that are still waiting
+/// in our send buffer (small writes are held back there until earlier ones
+/// are acknowledged) and can discard replies the client has not read yet.
+/// So the client's input is discarded, bounded in both time and size,
+/// before the caller drops the connection.
+///
+/// On a plain socket our side is finished first, so a client that waits for
+/// the end of the stream gets it immediately. A TLS session cannot be read
+/// after it has been shut down, so there the input is discarded first: a
+/// client that neither closes nor stops sending sees the end of the stream
+/// only after the bound has passed.
+pub(crate) async fn close_after_error<R, W>(reader: &mut R, writer: &mut W, order: CloseOrder)
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -159,7 +393,11 @@ where
     const MAX_DISCARD: usize = 1024 * 1024;
     const MAX_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
-    let _ = writer.shutdown().await;
+    if order == CloseOrder::ShutdownFirst {
+        let _ = writer.shutdown().await;
+    } else {
+        let _ = writer.flush().await;
+    }
     let _ = timeout(MAX_WAIT, async {
         let mut discarded = 0;
         while discarded < MAX_DISCARD {
@@ -174,6 +412,9 @@ where
         }
     })
     .await;
+    if order == CloseOrder::DiscardFirst {
+        let _ = writer.shutdown().await;
+    }
 }
 
 pub(crate) fn line_too_long(max_bytes: usize) -> Response {
@@ -187,17 +428,6 @@ pub(crate) fn parse_line(line: &[u8]) -> Option<Result<Request>> {
         Ok(text) => Some(Request::parse(text)),
         Err(_) => Some(Err(DiskDBError::Protocol("request is not valid UTF-8".to_string()))),
     }
-}
-
-/// Parse and execute one request line. `None` means the line was blank.
-async fn execute_line(line: &[u8], executor: &CommandExecutor) -> Option<Response> {
-    Some(match parse_line(line)? {
-        Ok(request) => match executor.execute(request).await {
-            Ok(response) => response,
-            Err(e) => Response::Error(e.to_string()),
-        },
-        Err(e) => Response::Error(e.to_string()),
-    })
 }
 
 #[cfg(test)]
@@ -250,10 +480,371 @@ mod tests {
         assert_eq!(read_all(&[b'x'; 1000], 8).await[0].0, LineRead::TooLong);
     }
 
+    use crate::shutdown::{self, DataThenShutdown};
+    use crate::storage::rocksdb_storage::RocksDBStorage;
+    use crate::storage::Storage;
+    use std::time::Duration;
+
+    /// Only reached if the loop never observes the shutdown.
+    const DEADLINE: Duration = Duration::from_secs(60);
+
+    #[tokio::test]
+    async fn shutdown_closes_an_idle_connection() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage: Arc<dyn Storage> = Arc::new(RocksDBStorage::new(dir.path()).unwrap());
+        let executor = CommandExecutor::new(storage);
+        let (trigger, signal) = shutdown::channel();
+        // A client that never sends anything.
+        let reader = DataThenShutdown { data: None, trigger: shutdown::channel().0 };
+        let mut output = Vec::new();
+        trigger.trigger();
+
+        timeout(DEADLINE, Connection::serve(reader, &mut output, &executor, ConnectionLimits::default(), ConnectionAuth::open(), signal))
+            .await
+            .expect("an idle connection did not close on shutdown");
+        assert!(output.is_empty());
+    }
+
+    #[tokio::test]
+    async fn shutdown_answers_the_command_in_flight_and_reads_nothing_more() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage: Arc<dyn Storage> = Arc::new(RocksDBStorage::new(dir.path()).unwrap());
+        let executor = CommandExecutor::new(storage.clone());
+        let (trigger, signal) = shutdown::channel();
+        // Shutdown fires while the first command is being received.
+        let reader = DataThenShutdown { data: Some(b"SET a 1\nSET b 2\n".to_vec()), trigger };
+        let mut output = Vec::new();
+
+        timeout(DEADLINE, Connection::serve(reader, &mut output, &executor, ConnectionLimits::default(), ConnectionAuth::open(), signal))
+            .await
+            .expect("the connection did not close on shutdown");
+
+        assert_eq!(output, b"OK\n", "exactly the command in flight is answered");
+        assert!(storage.get("a").await.unwrap().is_some());
+        assert!(storage.get("b").await.unwrap().is_none(), "a command was read after shutdown");
+    }
+
     #[test]
     fn blank_and_invalid_lines() {
         assert!(parse_line(b"  \r\n").is_none());
         assert!(matches!(parse_line(b"PING\n"), Some(Ok(Request::Ping))));
         assert!(matches!(parse_line(&[b'G', 0xff, b'\n']), Some(Err(_))));
+    }
+
+    async fn serve_input(input: &[u8], auth: ConnectionAuth) -> (Arc<dyn Storage>, String) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage: Arc<dyn Storage> = Arc::new(RocksDBStorage::new(dir.path()).unwrap());
+        let executor = CommandExecutor::new(storage.clone());
+        let (_trigger, signal) = shutdown::channel();
+        let mut output = Vec::new();
+        timeout(DEADLINE, Connection::serve(input, &mut output, &executor, ConnectionLimits::default(), auth, signal))
+            .await
+            .expect("the connection did not close at end of input");
+        (storage, String::from_utf8(output).unwrap())
+    }
+
+    fn password_auth() -> ConnectionAuth {
+        ConnectionAuth::new(Some(Arc::new(Password::new("pw"))))
+    }
+
+    #[tokio::test]
+    async fn requests_are_refused_until_auth_succeeds() {
+        let (storage, output) = serve_input(b"SET before 1\nAUTH pw\nSET after 2\n", password_auth()).await;
+        assert_eq!(output, "ERROR: NOAUTH Authentication required.\nOK\nOK\n");
+        assert!(storage.get("before").await.unwrap().is_none(), "a request ahead of AUTH was executed");
+        assert!(storage.get("after").await.unwrap().is_some());
+    }
+
+    async fn read_requests(input: &[u8], capacity: usize, limits: &ConnectionLimits) -> Vec<Incoming> {
+        let mut reader = BufReader::with_capacity(capacity, input);
+        let mut requests = RequestReader::new();
+        let mut out = Vec::new();
+        loop {
+            let incoming = requests.read(&mut reader, limits, true).await.unwrap();
+            let done = matches!(incoming, Incoming::Eof | Incoming::LineTooLong | Incoming::RespError(_));
+            out.push(incoming);
+            if done {
+                return out;
+            }
+        }
+    }
+
+    fn resp_args(args: &[&[u8]]) -> Incoming {
+        Incoming::Resp(args.iter().map(|arg| arg.to_vec()).collect())
+    }
+
+    #[tokio::test]
+    async fn the_protocol_is_detected_for_each_request() {
+        let input = b"PING\n*2\r\n$3\r\nGET\r\n$3\r\na\nb\r\nGET k\r\n*0\r\n\r\n*1\r\n$4\r\nPING\r\n";
+        for capacity in [1, 3, 8192] {
+            let read = read_requests(input, capacity, &ConnectionLimits::default()).await;
+            assert_eq!(
+                read,
+                vec![
+                    Incoming::Line,
+                    resp_args(&[b"GET", b"a\nb"]),
+                    Incoming::Line,
+                    Incoming::RespEmpty,
+                    // The blank line.
+                    Incoming::Line,
+                    resp_args(&[b"PING"]),
+                    Incoming::Eof,
+                ],
+                "capacity {}",
+                capacity
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_partial_resp_request_at_end_of_input_is_dropped() {
+        let read = read_requests(b"*2\r\n$3\r\nGET\r\n$3\r\nab", 4, &ConnectionLimits::default()).await;
+        assert_eq!(read, vec![Incoming::Eof]);
+    }
+
+    #[tokio::test]
+    async fn each_protocol_has_its_own_size_limit() {
+        let limits = ConnectionLimits { max_line_bytes: 8, max_request_bytes: 64, ..ConnectionLimits::default() };
+        // A RESP request longer than the line limit.
+        let read = read_requests(b"*2\r\n$4\r\nECHO\r\n$20\r\n01234567890123456789\r\n", 4, &limits).await;
+        assert_eq!(read[0], resp_args(&[b"ECHO", b"01234567890123456789"]));
+        // One past the RESP limit.
+        let read = read_requests(b"*2\r\n$4\r\nECHO\r\n$50\r\n", 4, &limits).await;
+        assert_eq!(read, vec![Incoming::RespError("request exceeds 64 bytes".to_string())]);
+        // The line limit still governs lines.
+        assert_eq!(read_requests(b"ECHO 0123456789\n", 4, &limits).await, vec![Incoming::LineTooLong]);
+    }
+
+    #[test]
+    fn unauthenticated_connections_get_the_reduced_limits() {
+        let limits = ConnectionLimits::default();
+        let full = resp_limits(&limits, true);
+        assert_eq!((full.max_args, full.max_bytes), (1024 * 1024, 64 * 1024 * 1024));
+        let reduced = resp_limits(&limits, false);
+        assert_eq!((reduced.max_args, reduced.max_bytes), (10, 16 * 1024));
+        // A configured limit below the reduced one wins.
+        let small = ConnectionLimits { max_request_bytes: 100, ..limits };
+        assert_eq!(resp_limits(&small, false).max_bytes, 100);
+    }
+
+    async fn serve_bytes(input: &[u8], auth: ConnectionAuth) -> (Arc<dyn Storage>, Vec<u8>) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage: Arc<dyn Storage> = Arc::new(RocksDBStorage::new(dir.path()).unwrap());
+        let executor = CommandExecutor::new(storage.clone());
+        let (_trigger, signal) = shutdown::channel();
+        let mut output = Vec::new();
+        timeout(DEADLINE, Connection::serve(input, &mut output, &executor, ConnectionLimits::default(), auth, signal))
+            .await
+            .expect("the connection did not close at end of input");
+        (storage, output)
+    }
+
+    #[tokio::test]
+    async fn each_request_is_answered_in_its_own_protocol() {
+        let input = b"SET a 1\n*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$3\r\nx y\r\nGET b\n*2\r\n$3\r\nGET\r\n$1\r\na\r\n*2\r\n$3\r\nGET\r\n$4\r\nnone\r\nGET none\n";
+        let (_storage, output) = serve_bytes(input, ConnectionAuth::open()).await;
+        assert_eq!(String::from_utf8(output).unwrap(), "OK\n+OK\r\nx y\n$1\r\n1\r\n$-1\r\n(nil)\n");
+    }
+
+    #[tokio::test]
+    async fn malformed_resp_is_reported_and_nothing_after_it_is_read() {
+        let (storage, output) =
+            serve_bytes(b"*1\r\n$4\r\nPING\r\n*1\r\n:5\r\nSET late 1\n", ConnectionAuth::open()).await;
+        assert_eq!(String::from_utf8(output).unwrap(), "+PONG\r\n-ERR Protocol error: expected '$', got ':'\r\n");
+        assert!(storage.get("late").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn quit_is_answered_and_nothing_after_it_is_read() {
+        let (storage, output) = serve_bytes(b"*1\r\n$4\r\nQUIT\r\nSET late 1\n", ConnectionAuth::open()).await;
+        assert_eq!(output, b"+OK\r\n");
+        assert!(storage.get("late").await.unwrap().is_none());
+        let (storage, output) = serve_bytes(b"QUIT\nSET late 1\n", ConnectionAuth::open()).await;
+        assert_eq!(output, b"OK\n");
+        assert!(storage.get("late").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn resp_requests_are_refused_until_auth_succeeds() {
+        let input = b"*3\r\n$3\r\nSET\r\n$6\r\nbefore\r\n$1\r\n1\r\n*2\r\n$4\r\nAUTH\r\n$2\r\npw\r\n*3\r\n$3\r\nSET\r\n$5\r\nafter\r\n$1\r\n2\r\n";
+        let (storage, output) = serve_bytes(input, password_auth()).await;
+        assert_eq!(String::from_utf8(output).unwrap(), "-NOAUTH Authentication required.\r\n+OK\r\n+OK\r\n");
+        assert!(storage.get("before").await.unwrap().is_none());
+        assert!(storage.get("after").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn the_reduced_limits_apply_until_auth_succeeds() {
+        // Eleven arguments: one more than an unauthenticated connection may send.
+        let mut big = b"*11\r\n$5\r\nRPUSH\r\n$1\r\nl\r\n".to_vec();
+        big.extend_from_slice(&b"$1\r\nx\r\n".repeat(9));
+
+        let (storage, output) = serve_bytes(&big, password_auth()).await;
+        assert_eq!(String::from_utf8(output).unwrap(), "-ERR Protocol error: unauthenticated multibulk length\r\n");
+        assert!(storage.get("l").await.unwrap().is_none());
+
+        let mut input = b"*2\r\n$4\r\nAUTH\r\n$2\r\npw\r\n".to_vec();
+        input.extend_from_slice(&big);
+        let (storage, output) = serve_bytes(&input, password_auth()).await;
+        assert_eq!(String::from_utf8(output).unwrap(), "+OK\r\n:9\r\n");
+        assert!(storage.get("l").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn shutdown_drops_a_half_received_resp_request() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage: Arc<dyn Storage> = Arc::new(RocksDBStorage::new(dir.path()).unwrap());
+        let executor = CommandExecutor::new(storage.clone());
+        let (trigger, signal) = shutdown::channel();
+        // Shutdown fires while the second request is incomplete, and the
+        // rest of it never arrives.
+        let data = b"*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$5\r\nab".to_vec();
+        let reader = DataThenShutdown { data: Some(data), trigger };
+        let mut output = Vec::new();
+
+        timeout(DEADLINE, Connection::serve(reader, &mut output, &executor, ConnectionLimits::default(), ConnectionAuth::open(), signal))
+            .await
+            .expect("the connection did not close on shutdown");
+
+        assert_eq!(output, b"+OK\r\n", "exactly the complete request is answered");
+        assert!(storage.get("a").await.unwrap().is_some());
+        assert!(storage.get("b").await.unwrap().is_none(), "an incomplete request was executed");
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_a_read_that_is_inside_a_resp_request() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage: Arc<dyn Storage> = Arc::new(RocksDBStorage::new(dir.path()).unwrap());
+        let executor = CommandExecutor::new(storage.clone());
+        // The request is half received and the trigger fires later, while
+        // the loop is waiting inside the request.
+        let (trigger, signal) = shutdown::channel();
+        let reader = DataThenShutdown {
+            data: Some(b"*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$5\r\nab".to_vec()),
+            trigger: shutdown::channel().0,
+        };
+        let mut output = Vec::new();
+        {
+            let serve = Connection::serve(reader, &mut output, &executor, ConnectionLimits::default(), ConnectionAuth::open(), signal);
+            tokio::pin!(serve);
+            // Let the loop consume the data and block in the read.
+            for _ in 0..10 {
+                tokio::select! {
+                    biased;
+                    _ = &mut serve => panic!("the connection closed before shutdown"),
+                    _ = tokio::task::yield_now() => {}
+                }
+            }
+            trigger.trigger();
+            timeout(DEADLINE, serve).await.expect("the connection did not close on shutdown");
+        }
+
+        assert!(output.is_empty());
+        assert!(storage.get("b").await.unwrap().is_none());
+    }
+
+    /// Whatever arrives, the loop answers or closes; it never panics or
+    /// waits for something other than input.
+    #[tokio::test]
+    async fn pseudo_random_input_never_panics_or_hangs() {
+        for seed in 0..300 {
+            let input = resp::fuzz_input(seed, 1 + (seed as usize % 60));
+            serve_bytes(&input, ConnectionAuth::open()).await;
+            serve_bytes(&input, password_auth()).await;
+        }
+    }
+
+    /// A writer that records when it was shut down, in a log shared with
+    /// `LoggedReader`.
+    struct LoggedWriter(Arc<std::sync::Mutex<Vec<&'static str>>>);
+
+    impl AsyncWrite for LoggedWriter {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+            self.0.lock().unwrap().push("shutdown");
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A reader that records each read that returned data and the end of
+    /// its input.
+    struct LoggedReader {
+        input: &'static [u8],
+        log: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    }
+
+    impl AsyncRead for LoggedReader {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let take = self.input.len().min(buf.remaining());
+            buf.put_slice(&self.input[..take]);
+            self.input = &self.input[take..];
+            self.log.lock().unwrap().push(if take > 0 { "read" } else { "eof" });
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// What `serve_with` does, in order, to a stream whose client sent five
+    /// failed `AUTH`s followed by more input.
+    async fn close_events(order: CloseOrder) -> Vec<&'static str> {
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage: Arc<dyn Storage> = Arc::new(RocksDBStorage::new(dir.path()).unwrap());
+        let executor = CommandExecutor::new(storage);
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        // The lockout is reached within the first read; the rest of the
+        // input is longer than the read buffer.
+        let input: &'static [u8] = Vec::leak([b"AUTH no\n".repeat(5), vec![b'x'; 20_000]].concat());
+        let reader = LoggedReader { input, log: log.clone() };
+        let writer = LoggedWriter(log.clone());
+        let (_trigger, signal) = shutdown::channel();
+        timeout(
+            DEADLINE,
+            Connection::serve_with(reader, writer, &executor, ConnectionLimits::default(), password_auth(), signal, order),
+        )
+        .await
+        .expect("the connection did not close");
+        let events = log.lock().unwrap().clone();
+        events
+    }
+
+    #[tokio::test]
+    async fn a_plain_stream_is_shut_down_before_pending_input_is_discarded() {
+        let events = close_events(CloseOrder::ShutdownFirst).await;
+        assert_eq!(events.first(), Some(&"read"));
+        assert_eq!(events[1], "shutdown", "{:?}", events);
+        assert!(events[2..].iter().filter(|event| **event == "read").count() >= 2, "{:?}", events);
+        assert_eq!(events.last(), Some(&"eof"));
+    }
+
+    #[tokio::test]
+    async fn a_tls_stream_is_shut_down_after_pending_input_is_discarded() {
+        let events = close_events(CloseOrder::DiscardFirst).await;
+        assert!(events.iter().filter(|event| **event == "read").count() >= 3, "{:?}", events);
+        assert_eq!(events[events.len() - 2..], ["eof", "shutdown"], "{:?}", events);
+        assert_eq!(events.iter().filter(|event| **event == "shutdown").count(), 1, "{:?}", events);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_read_after_too_many_failed_attempts() {
+        let mut input = b"AUTH no\n".repeat(crate::auth::MAX_AUTH_FAILURES as usize);
+        input.extend_from_slice(b"AUTH pw\nSET late 1\n");
+        let (storage, output) = serve_input(&input, password_auth()).await;
+        let wrong = "ERROR: WRONGPASS invalid username-password pair or user is disabled.\n";
+        assert_eq!(output, wrong.repeat(crate::auth::MAX_AUTH_FAILURES as usize));
+        assert!(storage.get("late").await.unwrap().is_none(), "a request behind the lockout was executed");
     }
 }

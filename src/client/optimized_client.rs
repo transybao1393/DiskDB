@@ -4,13 +4,17 @@ use crate::protocol::{Request, Response};
 use crate::network::buffer_pool::GLOBAL_BUFFER_POOL;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use crate::resp;
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 use tokio::time::{timeout, Duration};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Optimized DiskDB client with connection pooling and pipelining
+/// Optimized DiskDB client with connection pooling and pipelining.
+///
+/// Requests are sent in the Redis wire protocol (RESP2), so arguments may
+/// contain spaces and line breaks, and array replies arrive complete.
 pub struct OptimizedClient {
     pool: Arc<ConnectionPool>,
     pipeline_enabled: bool,
@@ -81,8 +85,9 @@ impl OptimizedClient {
         
         // Get buffer from pool
         let mut write_buffer = GLOBAL_BUFFER_POOL.get(256).await;
-        write_buffer.as_mut().extend_from_slice(request.to_string().as_bytes());
-        write_buffer.as_mut().extend_from_slice(b"\n");
+        let mut encoded = Vec::new();
+        resp::encode_request(&request.wire_args(), &mut encoded);
+        write_buffer.as_mut().extend_from_slice(&encoded);
         
         // Send request
         match timeout(REQUEST_TIMEOUT, stream.write_all(write_buffer.as_mut())).await {
@@ -96,12 +101,10 @@ impl OptimizedClient {
         
         // Read response
         let mut reader = BufReader::new(stream);
-        let mut line = String::new();
-        
-        match timeout(REQUEST_TIMEOUT, reader.read_line(&mut line)).await {
-            Ok(Ok(0)) => Err(DiskDBError::ConnectionClosed),
-            Ok(Ok(_)) => Response::parse(&line),
-            Ok(Err(e)) => Err(e.into()),
+
+        match timeout(REQUEST_TIMEOUT, resp::read_reply(&mut reader)).await {
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(e)) => Err(reply_error(e)),
             Err(_) => Err(DiskDBError::Io(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "Response timeout",
@@ -120,10 +123,11 @@ impl OptimizedClient {
         
         // Build request buffer
         let mut write_buffer = GLOBAL_BUFFER_POOL.get(4096).await;
+        let mut encoded = Vec::new();
         for request in &requests {
-            write_buffer.as_mut().extend_from_slice(request.to_string().as_bytes());
-            write_buffer.as_mut().extend_from_slice(b"\n");
+            resp::encode_request(&request.wire_args(), &mut encoded);
         }
+        write_buffer.as_mut().extend_from_slice(&encoded);
         
         // Send all requests
         match timeout(REQUEST_TIMEOUT, stream.write_all(write_buffer.as_mut())).await {
@@ -140,13 +144,9 @@ impl OptimizedClient {
         let mut responses = Vec::with_capacity(requests.len());
         
         for _ in 0..requests.len() {
-            let mut line = String::new();
-            match timeout(REQUEST_TIMEOUT, reader.read_line(&mut line)).await {
-                Ok(Ok(0)) => return Err(DiskDBError::ConnectionClosed),
-                Ok(Ok(_)) => {
-                    responses.push(Response::parse(&line)?);
-                }
-                Ok(Err(e)) => return Err(e.into()),
+            match timeout(REQUEST_TIMEOUT, resp::read_reply(&mut reader)).await {
+                Ok(Ok(response)) => responses.push(response),
+                Ok(Err(e)) => return Err(reply_error(e)),
                 Err(_) => return Err(DiskDBError::Io(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "Pipeline response timeout",
@@ -199,6 +199,15 @@ impl OptimizedClient {
         // Flush any pending pipeline requests
         let _ = self.flush_pipeline().await;
         Ok(())
+    }
+}
+
+/// Map a failure to read a reply onto the crate's error type.
+fn reply_error(error: std::io::Error) -> DiskDBError {
+    match error.kind() {
+        std::io::ErrorKind::UnexpectedEof => DiskDBError::ConnectionClosed,
+        std::io::ErrorKind::InvalidData => DiskDBError::Protocol(error.to_string()),
+        _ => DiskDBError::Io(error),
     }
 }
 

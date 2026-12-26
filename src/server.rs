@@ -1,23 +1,52 @@
+use crate::auth::Password;
 use crate::commands::CommandExecutor;
 use crate::config::{Config, ConnectionLimits};
 use crate::connection::Connection;
 use crate::error::Result;
+use crate::listener::{Accepted, Listeners};
+use crate::shutdown::{self, ShutdownSignal};
 use crate::storage::Storage;
 use crate::tls::create_tls_acceptor;
 use log::{error, info, warn};
+use std::future::Future;
+use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
-use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio_native_tls::TlsAcceptor;
 
 pub struct Server {
     config: Config,
     storage: Arc<dyn Storage>,
+    executor: Arc<CommandExecutor>,
     tls_acceptor: Option<TlsAcceptor>,
 }
 
 impl Server {
+    /// Create a server with its own [`CommandExecutor`] for `storage`.
+    ///
+    /// Read-modify-write commands such as `INCR` are atomic only among
+    /// callers of the same executor. Do not run two servers created this way
+    /// on one storage handle, and do not combine one with a
+    /// [`Database`](crate::Database) or an executor of your own on the same
+    /// storage: concurrent updates to a key from the two sides can be lost.
+    /// Use [`Server::with_executor`], [`Database::server`](crate::Database::server)
+    /// or [`Database::optimized_server`](crate::Database::optimized_server)
+    /// to share one executor instead.
     pub fn new(config: Config, storage: Arc<dyn Storage>) -> Result<Self> {
+        Self::with_executor(config, Arc::new(CommandExecutor::new(storage)))
+    }
+
+    /// Create a server that executes commands through `executor`, on the
+    /// storage that executor was created with.
+    ///
+    /// Every server and embedded handle given the same executor shares its
+    /// key locks, so their read-modify-write commands stay atomic with
+    /// respect to each other. `Config::database_path`, `sync_mode`,
+    /// `block_cache_mb` and `backup_path` are not used here: they were
+    /// decided when the storage was opened.
+    pub fn with_executor(config: Config, executor: Arc<CommandExecutor>) -> Result<Self> {
         let tls_acceptor = if config.use_tls {
             let cert_path = config.cert_path.as_ref()
                 .ok_or_else(|| crate::error::DiskDBError::Protocol("TLS enabled but cert_path not provided".to_string()))?;
@@ -31,27 +60,101 @@ impl Server {
 
         Ok(Self {
             config,
-            storage,
+            storage: executor.storage().clone(),
+            executor,
             tls_acceptor,
         })
     }
 
+    /// Serve until an error stops the server.
     pub async fn start(&self) -> Result<()> {
-        let addr = self.config.listen_addr()?;
-        let listener = TcpListener::bind(addr).await?;
-        info!("Server listening on {}", addr);
-        
+        self.start_with_shutdown(std::future::pending()).await
+    }
+
+    /// Serve until `shutdown` completes, then shut down gracefully.
+    ///
+    /// The listeners are closed, idle connections are closed at once and busy
+    /// ones after the command they are executing has been answered.
+    /// Connections still open after `Config::shutdown_timeout_secs` are
+    /// aborted. Finally the storage is flushed to disk.
+    pub async fn start_with_shutdown(&self, shutdown: impl Future<Output = ()> + Send) -> Result<()> {
+        self.bind().await?.serve_with_shutdown(shutdown).await
+    }
+
+    /// Bind the configured listeners without serving yet.
+    ///
+    /// The returned value reports the addresses in use, which is how a caller
+    /// that set `Config::server_port` to 0 learns the port the operating
+    /// system assigned. Clients that connect before `serve` is called wait in
+    /// the listen queue.
+    pub async fn bind(&self) -> Result<BoundServer> {
+        let listeners = Listeners::bind(&self.config, false).await?;
+        info!("Server listening on {}", listeners.describe());
+
         if self.config.use_tls {
             info!("TLS enabled");
         }
 
-        let executor = Arc::new(CommandExecutor::new(self.storage.clone()));
+        Ok(BoundServer {
+            config: self.config.clone(),
+            storage: self.storage.clone(),
+            executor: self.executor.clone(),
+            tls_acceptor: self.tls_acceptor.clone(),
+            listeners,
+        })
+    }
+}
 
-        let connection_limit = Arc::new(Semaphore::new(self.config.max_connections));
-        let limits = self.config.connection_limits();
+/// A [`Server`] whose listeners are bound and that is ready to serve.
+///
+/// Dropping it closes the listeners and removes the Unix socket file.
+pub struct BoundServer {
+    config: Config,
+    storage: Arc<dyn Storage>,
+    executor: Arc<CommandExecutor>,
+    tls_acceptor: Option<TlsAcceptor>,
+    listeners: Listeners,
+}
+
+impl BoundServer {
+    /// The TCP address being listened on, with the real port when port 0 was
+    /// configured. `None` when TCP is disabled.
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        self.listeners.tcp_addr()
+    }
+
+    /// The Unix socket being listened on, if one is configured.
+    pub fn unix_socket_path(&self) -> Option<&Path> {
+        self.listeners.unix_path()
+    }
+
+    /// Serve until an error stops the server.
+    pub async fn serve(self) -> Result<()> {
+        self.serve_with_shutdown(std::future::pending()).await
+    }
+
+    /// Serve until `shutdown` completes, then shut down gracefully as
+    /// described for [`Server::start_with_shutdown`].
+    pub async fn serve_with_shutdown(self, shutdown: impl Future<Output = ()> + Send) -> Result<()> {
+        let Self { config, storage, executor, tls_acceptor, listeners } = self;
+        // One limit for all listeners.
+        let connection_limit = Arc::new(Semaphore::new(config.max_connections));
+        let limits = config.connection_limits();
+        let password = config.password.clone().map(Arc::new);
+
+        let (trigger, signal) = shutdown::channel();
+        let mut connections = JoinSet::new();
+        tokio::pin!(shutdown);
 
         loop {
-            let (stream, addr) = match listener.accept().await {
+            let accepted = tokio::select! {
+                biased;
+                _ = &mut shutdown => break,
+                // Reap finished connection tasks so the set does not grow.
+                Some(_) = connections.join_next(), if !connections.is_empty() => continue,
+                accepted = listeners.accept() => accepted,
+            };
+            let accepted = match accepted {
                 Ok(accepted) => accepted,
                 Err(e) => {
                     // A failed accept (e.g. out of file descriptors) must not stop the server.
@@ -59,46 +162,72 @@ impl Server {
                     continue;
                 }
             };
+            let addr = accepted.peer();
 
             let permit = match connection_limit.clone().try_acquire_owned() {
                 Ok(permit) => permit,
                 Err(_) => {
-                    warn!("Connection limit of {} reached, rejecting {}", self.config.max_connections, addr);
+                    warn!("Connection limit of {} reached, rejecting {}", config.max_connections, addr);
                     continue;
                 }
             };
 
             let executor = executor.clone();
-            let tls_acceptor = self.tls_acceptor.clone();
+            let tls_acceptor = tls_acceptor.clone();
+            let signal = signal.clone();
+            let password = password.clone();
             
-            tokio::spawn(async move {
+            connections.spawn(async move {
                 let _permit = permit;
-                if let Err(e) = Self::handle_client(stream, addr.to_string(), executor, tls_acceptor, limits).await {
+                if let Err(e) = Self::handle_client(accepted, addr.clone(), executor, tls_acceptor, limits, password, signal).await {
                     error!("Error handling client {}: {}", addr, e);
                 }
             });
         }
+
+        // Stop accepting: from here on new connection attempts are refused,
+        // and the Unix socket file is gone.
+        let addr = listeners.describe();
+        drop(listeners);
+        info!("Server on {} stopped accepting connections", addr);
+        // Release this server's reference; the connection tasks, and anyone
+        // sharing the executor, hold the others.
+        drop(executor);
+        shutdown::finish(&trigger, &mut connections, config.shutdown_timeout(), storage.as_ref()).await
     }
 
     async fn handle_client(
-        stream: TcpStream,
+        accepted: Accepted,
         addr: String,
         executor: Arc<CommandExecutor>,
         tls_acceptor: Option<TlsAcceptor>,
         limits: ConnectionLimits,
+        password: Option<Arc<Password>>,
+        mut shutdown: ShutdownSignal,
     ) -> Result<()> {
-        let connection = if let Some(acceptor) = tls_acceptor {
-            match acceptor.accept(stream).await {
-                Ok(tls_stream) => Connection::Tls(tls_stream),
-                Err(e) => {
-                    error!("TLS handshake failed for {}: {}", addr, e);
-                    return Err(e.into());
+        let connection = match (accepted, tls_acceptor) {
+            (Accepted::Tcp(stream, _), Some(acceptor)) => {
+                // A handshake in progress when shutdown starts is abandoned: no
+                // request has been read yet.
+                let handshake = tokio::select! {
+                    biased;
+                    _ = shutdown.triggered() => return Ok(()),
+                    handshake = acceptor.accept(stream) => handshake,
+                };
+                match handshake {
+                    Ok(tls_stream) => Connection::Tls(tls_stream),
+                    Err(e) => {
+                        error!("TLS handshake failed for {}: {}", addr, e);
+                        return Err(e.into());
+                    }
                 }
             }
-        } else {
-            Connection::Plain(stream)
+            (Accepted::Tcp(stream, _), None) => Connection::Plain(stream),
+            // TLS does not apply to the Unix socket.
+            #[cfg(unix)]
+            (Accepted::Unix(stream), _) => Connection::Unix(stream),
         };
 
-        connection.handle(executor, addr, limits).await
+        connection.handle(executor, addr, limits, password, shutdown).await
     }
 }

@@ -2,7 +2,11 @@ use crate::data_types::{DataType, WRONGTYPE};
 use crate::error::{DiskDBError, Result};
 use async_trait::async_trait;
 
+pub mod engine;
+pub mod format;
 pub mod rocksdb_storage;
+
+use engine::CommandEngine;
 
 #[async_trait]
 pub trait Storage: Send + Sync {
@@ -23,6 +27,20 @@ pub trait Storage: Send + Sync {
         Err(DiskDBError::Command("BACKUP is not supported by this storage engine".to_string()))
     }
     
+    /// Force everything written so far to stable storage. Engines with
+    /// nothing to flush can keep this default, which does nothing.
+    async fn flush(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// The engine that runs commands for this storage's on-disk format, if
+    /// the format has one of its own. With the default `None`,
+    /// [`CommandExecutor`](crate::commands::CommandExecutor) runs commands
+    /// with its built-in code on top of `get` and `set`.
+    fn command_engine(&self) -> Option<&dyn CommandEngine> {
+        None
+    }
+
     // Type-safe get operations
     async fn get_string(&self, key: &str) -> Result<Option<String>> {
         match self.get(key).await? {

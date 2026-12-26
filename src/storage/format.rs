@@ -1,0 +1,192 @@
+//! On-disk storage format version.
+//!
+//! Every database carries a marker with two numbers: `format_version`, the
+//! format its data is written in, and `min_reader_version`, the oldest format
+//! version a binary must understand to read and write that data safely. A
+//! purely additive change bumps only `format_version`; a breaking change bumps
+//! both, and a binary refuses to open data whose `min_reader_version` is newer
+//! than the version it supports. Each future format is expected to come with
+//! both a reader and a writer, so that a migration can be run in either
+//! direction (upgrade or downgrade); none of that machinery exists yet.
+
+use crate::error::{DiskDBError, Result};
+use std::fmt;
+
+/// The newest format this binary can read and write. A database whose
+/// `min_reader_version` is above this is refused.
+pub const MAX_SUPPORTED_FORMAT_VERSION: u32 = 1;
+
+/// The format a new, empty database is created in.
+pub const DEFAULT_NEW_FORMAT_VERSION: u32 = 1;
+
+/// The format this binary writes to a new or unmarked database.
+///
+/// Version 1 is one RocksDB entry per user key holding a bincode-serialized
+/// `DataType`, plus the marker. Version 0 is the same layout without the
+/// marker (everything written before the marker existed).
+pub const CURRENT_FORMAT_VERSION: u32 = DEFAULT_NEW_FORMAT_VERSION;
+
+/// Keys starting with this byte are reserved for internal records and are
+/// never visible to client commands.
+/// Any future key iteration (KEYS, SCAN, ...) must skip this prefix.
+pub const RESERVED_KEY_PREFIX: u8 = 0x00;
+
+/// The reserved key that holds the format marker, in the default keyspace.
+pub const FORMAT_MARKER_KEY: &[u8] = b"\x00diskdb\x00format";
+
+/// First four bytes of an encoded marker.
+pub const FORMAT_MARKER_MAGIC: [u8; 4] = *b"DKDB";
+
+/// Length of an encoded marker: magic, then two little-endian `u32`s.
+pub const FORMAT_MARKER_LEN: usize = 12;
+
+/// True if `key` is in the namespace reserved for internal records.
+pub fn is_reserved_key(key: &[u8]) -> bool {
+    key.first() == Some(&RESERVED_KEY_PREFIX)
+}
+
+/// The format marker stored in every database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FormatMarker {
+    /// The format the data is written in.
+    pub format_version: u32,
+    /// The oldest format version a binary must understand to use the data.
+    pub min_reader_version: u32,
+}
+
+impl FormatMarker {
+    /// The marker this binary writes to a new or unmarked database.
+    pub const CURRENT: FormatMarker = FormatMarker {
+        format_version: CURRENT_FORMAT_VERSION,
+        min_reader_version: CURRENT_FORMAT_VERSION,
+    };
+
+    /// Encode as magic, `format_version`, `min_reader_version` (little-endian).
+    pub fn encode(&self) -> [u8; FORMAT_MARKER_LEN] {
+        let mut out = [0u8; FORMAT_MARKER_LEN];
+        out[0..4].copy_from_slice(&FORMAT_MARKER_MAGIC);
+        out[4..8].copy_from_slice(&self.format_version.to_le_bytes());
+        out[8..12].copy_from_slice(&self.min_reader_version.to_le_bytes());
+        out
+    }
+
+    /// Decode a stored marker, rejecting anything that is not exactly a
+    /// well-formed marker.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() != FORMAT_MARKER_LEN {
+            return Err(DiskDBError::Database(format!(
+                "Corrupt storage format marker: expected {} bytes, found {}",
+                FORMAT_MARKER_LEN,
+                bytes.len()
+            )));
+        }
+        if bytes[0..4] != FORMAT_MARKER_MAGIC {
+            return Err(DiskDBError::Database(format!(
+                "Corrupt storage format marker: bad magic {:02x?}",
+                &bytes[0..4]
+            )));
+        }
+        let word = |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+        Ok(FormatMarker { format_version: word(4), min_reader_version: word(8) })
+    }
+
+    /// True if a binary supporting `supported` may open data with this marker.
+    pub fn readable_by(&self, supported: u32) -> bool {
+        self.min_reader_version <= supported
+    }
+
+    /// Check that this binary may open data with this marker.
+    pub fn check_supported(&self) -> Result<()> {
+        if self.readable_by(MAX_SUPPORTED_FORMAT_VERSION) {
+            Ok(())
+        } else {
+            Err(DiskDBError::Database(format!(
+                "Unsupported storage format: the database is at format version {} and needs a reader \
+                 that supports at least format version {}, but this binary supports format version {}. \
+                 Use a newer DiskDB binary to open it.",
+                self.format_version, self.min_reader_version, MAX_SUPPORTED_FORMAT_VERSION
+            )))
+        }
+    }
+}
+
+impl fmt::Display for FormatMarker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "format version {} (minimum reader version {})", self.format_version, self.min_reader_version)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_marker_is_one_one() {
+        assert_eq!(CURRENT_FORMAT_VERSION, 1);
+        assert_eq!(DEFAULT_NEW_FORMAT_VERSION, 1);
+        assert_eq!(MAX_SUPPORTED_FORMAT_VERSION, 1);
+        assert_eq!(FormatMarker::CURRENT, FormatMarker { format_version: 1, min_reader_version: 1 });
+    }
+
+    #[test]
+    fn encoding_is_magic_then_two_little_endian_u32() {
+        let marker = FormatMarker { format_version: 0x0102_0304, min_reader_version: 7 };
+        assert_eq!(
+            marker.encode(),
+            [b'D', b'K', b'D', b'B', 0x04, 0x03, 0x02, 0x01, 0x07, 0x00, 0x00, 0x00]
+        );
+    }
+
+    #[test]
+    fn encode_decode_round_trips() {
+        for (format_version, min_reader_version) in [(1, 1), (2, 1), (2, 2), (u32::MAX, 0), (u32::MAX, u32::MAX)] {
+            let marker = FormatMarker { format_version, min_reader_version };
+            assert_eq!(FormatMarker::decode(&marker.encode()).unwrap(), marker);
+        }
+    }
+
+    #[test]
+    fn decode_rejects_wrong_length() {
+        let good = FormatMarker::CURRENT.encode();
+        for bad in [&good[..0], &good[..4], &good[..11]] {
+            let err = FormatMarker::decode(bad).unwrap_err().to_string();
+            assert!(err.contains("Corrupt storage format marker"), "{}", err);
+        }
+        let mut long = good.to_vec();
+        long.push(0);
+        assert!(FormatMarker::decode(&long).is_err());
+    }
+
+    #[test]
+    fn decode_rejects_bad_magic() {
+        let mut bytes = FormatMarker::CURRENT.encode();
+        bytes[0] = b'X';
+        let err = FormatMarker::decode(&bytes).unwrap_err().to_string();
+        assert!(err.contains("bad magic"), "{}", err);
+    }
+
+    #[test]
+    fn support_check_uses_only_the_minimum_reader_version() {
+        assert!(FormatMarker { format_version: 1, min_reader_version: 1 }.check_supported().is_ok());
+        assert!(FormatMarker { format_version: 9, min_reader_version: 1 }.check_supported().is_ok());
+        assert!(FormatMarker { format_version: 1, min_reader_version: 0 }.check_supported().is_ok());
+
+        let err = FormatMarker { format_version: 3, min_reader_version: 2 }
+            .check_supported()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("format version 3"), "{}", err);
+        assert!(err.contains("at least format version 2"), "{}", err);
+        assert!(err.contains("supports format version 1"), "{}", err);
+    }
+
+    #[test]
+    fn reserved_keys_start_with_nul() {
+        assert!(is_reserved_key(FORMAT_MARKER_KEY));
+        assert!(is_reserved_key(b"\x00"));
+        assert!(is_reserved_key(b"\x00anything"));
+        assert!(!is_reserved_key(b""));
+        assert!(!is_reserved_key(b"key"));
+        assert!(!is_reserved_key(b"k\x00ey"));
+    }
+}

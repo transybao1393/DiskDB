@@ -65,6 +65,8 @@ static const CommandInfo commands[] = {
     {"FLUSHDB", CMD_FLUSHDB, 0, 0},
     {"INFO", CMD_INFO, 0, 1},
     {"BACKUP", CMD_BACKUP, 0, 1},
+    // AUTH <password> or AUTH <username> <password>
+    {"AUTH", CMD_AUTH, 1, 2},
     {NULL, CMD_UNKNOWN, 0, 0}
 };
 

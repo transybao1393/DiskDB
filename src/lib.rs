@@ -1,11 +1,17 @@
+pub mod auth;
+pub mod clock;
 pub mod commands;
 pub mod config;
 pub mod connection;
 pub mod data_types;
 pub mod data_types_pooled;
+pub mod database;
 pub mod error;
+mod listener;
 pub mod protocol;
+mod resp;
 pub mod server;
+pub mod shutdown;
 pub mod storage;
 pub mod tls;
 pub mod network;
@@ -15,9 +21,11 @@ pub mod client;
 #[cfg(feature = "c_parser")]
 pub mod ffi;
 
+pub use auth::Password;
 pub use config::Config;
+pub use database::Database;
 pub use error::{DiskDBError, Result};
-pub use server::Server;
-pub use optimized_server::OptimizedServer;
+pub use server::{BoundServer, Server};
+pub use optimized_server::{BoundOptimizedServer, OptimizedServer};
 pub use storage::Storage;
 pub use client::OptimizedClient;

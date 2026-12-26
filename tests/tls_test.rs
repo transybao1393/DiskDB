@@ -13,7 +13,7 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::time::{sleep, timeout};
+use tokio::time::timeout;
 use tokio_native_tls::TlsStream;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -60,13 +60,10 @@ fn generate_cert(dir: &Path) -> TestCert {
     TestCert { cert, key }
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
-
-fn tls_config(dir: &Path, cert: &TestCert, port: u16) -> Config {
+/// TLS on a port assigned by the operating system.
+fn tls_config(dir: &Path, cert: &TestCert) -> Config {
     Config {
-        server_port: port,
+        server_port: 0,
         database_path: dir.join("db"),
         use_tls: true,
         cert_path: Some(cert.cert.clone()),
@@ -79,27 +76,17 @@ fn storage(config: &Config) -> Arc<RocksDBStorage> {
     Arc::new(RocksDBStorage::new(&config.database_path).unwrap())
 }
 
-async fn wait_until_listening(port: u16) {
-    for _ in 0..100 {
-        if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
-            return;
-        }
-        sleep(Duration::from_millis(50)).await;
-    }
-    panic!("server did not start listening on port {}", port);
-}
-
-/// Start the basic server with TLS on a free port.
+/// Start the basic server with TLS on a port assigned by the operating
+/// system. The listener is bound before this returns.
 async fn start_tls_server() -> (TempDir, TestCert, u16) {
     let dir = TempDir::new().unwrap();
     let cert = generate_cert(dir.path());
-    let port = free_port();
-    let config = tls_config(dir.path(), &cert, port);
-    let server = Server::new(config.clone(), storage(&config)).unwrap();
+    let config = tls_config(dir.path(), &cert);
+    let bound = Server::new(config.clone(), storage(&config)).unwrap().bind().await.unwrap();
+    let port = bound.local_addr().unwrap().port();
     tokio::spawn(async move {
-        let _ = server.start().await;
+        let _ = bound.serve().await;
     });
-    wait_until_listening(port).await;
     (dir, cert, port)
 }
 
@@ -260,13 +247,12 @@ async fn client_rejects_a_certificate_it_does_not_trust() {
 async fn optimized_server_serves_tls_and_pipelined_requests() {
     let dir = TempDir::new().unwrap();
     let cert = generate_cert(dir.path());
-    let port = free_port();
-    let config = tls_config(dir.path(), &cert, port);
-    let server = OptimizedServer::new(config.clone(), storage(&config)).unwrap();
+    let config = tls_config(dir.path(), &cert);
+    let bound = OptimizedServer::new(config.clone(), storage(&config)).unwrap().bind().await.unwrap();
+    let port = bound.local_addr().unwrap().port();
     tokio::spawn(async move {
-        let _ = server.start().await;
+        let _ = bound.serve().await;
     });
-    wait_until_listening(port).await;
 
     let mut client = Client::connect(port, &cert).await;
 
@@ -289,7 +275,7 @@ async fn optimized_server_serves_tls_and_pipelined_requests() {
 fn tls_requires_certificate_and_key_paths() {
     let dir = TempDir::new().unwrap();
     let cert = generate_cert(dir.path());
-    let base = tls_config(dir.path(), &cert, free_port());
+    let base = tls_config(dir.path(), &cert);
     let storage = storage(&base);
 
     let no_cert = Config { cert_path: None, ..base.clone() };
@@ -307,7 +293,7 @@ fn tls_requires_certificate_and_key_paths() {
 fn tls_rejects_missing_or_invalid_certificate_files() {
     let dir = TempDir::new().unwrap();
     let cert = generate_cert(dir.path());
-    let base = tls_config(dir.path(), &cert, free_port());
+    let base = tls_config(dir.path(), &cert);
     let storage = storage(&base);
 
     let missing = Config { cert_path: Some(dir.path().join("nope.pem")), ..base.clone() };
@@ -318,4 +304,48 @@ fn tls_rejects_missing_or_invalid_certificate_files() {
     let garbage = Config { cert_path: Some(garbage_path), ..base };
     assert!(Server::new(garbage, storage).is_err(), "invalid certificate accepted");
 
+}
+
+/// TLS applies to TCP only: with TLS on, the Unix socket still speaks plain
+/// text, and both reach the same data.
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_socket_is_plain_text_when_tls_is_on() {
+    for optimized in [false, true] {
+        // A short path: socket paths are limited to about 100 bytes.
+        let dir = tempfile::Builder::new().prefix("dk").tempdir_in("/tmp").unwrap();
+        let cert = generate_cert(dir.path());
+        let socket = dir.path().join("s.sock");
+        let config = Config { unix_socket_path: Some(socket.clone()), ..tls_config(dir.path(), &cert) };
+        let port = if optimized {
+            let bound = OptimizedServer::new(config.clone(), storage(&config)).unwrap().bind().await.unwrap();
+            let port = bound.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let _ = bound.serve().await;
+            });
+            port
+        } else {
+            let bound = Server::new(config.clone(), storage(&config)).unwrap().bind().await.unwrap();
+            let port = bound.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let _ = bound.serve().await;
+            });
+            port
+        };
+
+        let mut tls = Client::connect(port, &cert).await;
+        assert_eq!(tls.command("SET shared over-tls").await, "OK");
+
+        let mut unix = BufReader::new(tokio::net::UnixStream::connect(&socket).await.unwrap());
+        unix.get_mut().write_all(b"GET shared\nSET back over-unix\n").await.unwrap();
+        for expected in ["over-tls", "OK"] {
+            let mut line = String::new();
+            timeout(IO_TIMEOUT, unix.read_line(&mut line))
+                .await
+                .expect("no plain-text reply on the Unix socket")
+                .unwrap();
+            assert_eq!(line.trim_end(), expected, "optimized: {}", optimized);
+        }
+        assert_eq!(tls.command("GET back").await, "over-unix");
+    }
 }

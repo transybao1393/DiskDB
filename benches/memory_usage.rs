@@ -13,6 +13,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct AllocCounter;
 
+// Without this the counters below would never be updated.
+#[global_allocator]
+static GLOBAL: AllocCounter = AllocCounter;
+
 static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
 static DEALLOCATED: AtomicUsize = AtomicUsize::new(0);
 
@@ -37,7 +41,9 @@ fn reset_alloc_counter() {
 }
 
 fn get_allocated_bytes() -> usize {
-    ALLOCATED.load(Ordering::SeqCst) - DEALLOCATED.load(Ordering::SeqCst)
+    // Memory allocated before a reset can be freed after it, so the
+    // difference may be negative; report that as zero.
+    ALLOCATED.load(Ordering::SeqCst).saturating_sub(DEALLOCATED.load(Ordering::SeqCst))
 }
 
 fn bench_memory_per_key_type(c: &mut Criterion) {
@@ -62,7 +68,7 @@ fn bench_memory_per_key_type(c: &mut Criterion) {
                 }
                 
                 let after = get_allocated_bytes();
-                black_box((after - before) / 100) // Memory per key
+                black_box(after.saturating_sub(before) / 100) // Memory per key
             })
         })
     });
@@ -84,7 +90,7 @@ fn bench_memory_per_key_type(c: &mut Criterion) {
                 }
                 
                 let after = get_allocated_bytes();
-                black_box((after - before) / 10) // Memory per list
+                black_box(after.saturating_sub(before) / 10) // Memory per list
             })
         })
     });
@@ -108,7 +114,7 @@ fn bench_memory_per_key_type(c: &mut Criterion) {
                 }
                 
                 let after = get_allocated_bytes();
-                black_box((after - before) / 10) // Memory per hash
+                black_box(after.saturating_sub(before) / 10) // Memory per hash
             })
         })
     });
@@ -206,7 +212,7 @@ fn bench_memory_fragmentation(c: &mut Criterion) {
                 }
                 
                 let final_allocated = get_allocated_bytes();
-                black_box((final_allocated - initial) / 1000) // Average memory per surviving key
+                black_box(final_allocated.saturating_sub(initial) / 1000) // Average memory per surviving key
             })
         })
     });

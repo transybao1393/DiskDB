@@ -5,9 +5,6 @@ mod performance_tests {
     use std::sync::Arc;
     use std::thread;
     
-    #[cfg(feature = "c_parser")]
-    use diskdb::ffi::parser::SafeParser;
-    
     #[cfg(feature = "memory_pool")]
     use diskdb::ffi::memory::{init_memory_pool, get_memory_stats, reset_memory_stats};
     
@@ -228,7 +225,6 @@ mod performance_tests {
     #[cfg(all(feature = "c_parser", feature = "memory_pool"))]
     #[test]
     fn test_combined_optimization_impact() {
-        use diskdb::data_types::DataType;
         use diskdb::data_types_pooled::PooledStorageOps;
         
         init_memory_pool().unwrap();
@@ -247,10 +243,10 @@ mod performance_tests {
             for cmd in &commands {
                 let request = Request::parse(cmd).unwrap();
                 match request {
-                    Request::Set { key, value } => {
+                    Request::Set { value, .. } => {
                         let _ = PooledStorageOps::create_string(&value);
                     }
-                    Request::LPush { key, values } => {
+                    Request::LPush { values, .. } => {
                         let _ = PooledStorageOps::create_list(values.len());
                     }
                     _ => {}

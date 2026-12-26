@@ -127,8 +127,11 @@ docker-build:
 	docker build -t diskdb:$(VERSION) .
 
 # Docker run
+# The image listens on all interfaces, so the server refuses to start without
+# a password. It is passed through from the environment, not written here.
 docker-run:
-	docker run -p 6380:6380 --rm diskdb:$(VERSION)
+	@test -n "$$DISKDB_PASSWORD" || { echo "Set DISKDB_PASSWORD first, for example: DISKDB_PASSWORD='choose-a-password' make docker-run"; exit 1; }
+	docker run -p 6380:6380 -e DISKDB_PASSWORD --rm diskdb:$(VERSION)
 
 # Show help
 help:

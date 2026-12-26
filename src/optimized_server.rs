@@ -1,27 +1,56 @@
+use crate::auth::Password;
 use crate::commands::CommandExecutor;
 use crate::config::{Config, ConnectionLimits};
 use crate::error::Result;
+use crate::listener::{Accepted, Listeners};
 use crate::network::{
     buffer_pool::GLOBAL_BUFFER_POOL,
-    optimized_connection::{create_optimized_listener, OptimizedConnection},
+    optimized_connection::OptimizedConnection,
 };
+use crate::shutdown::{self, ShutdownSignal};
 use crate::storage::Storage;
 use crate::tls::create_tls_acceptor;
 use log::{error, info, warn};
+use std::future::Future;
+use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
-use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio_native_tls::TlsAcceptor;
 
 /// Optimized server with network I/O improvements
 pub struct OptimizedServer {
     config: Config,
     storage: Arc<dyn Storage>,
+    executor: Arc<CommandExecutor>,
     tls_acceptor: Option<TlsAcceptor>,
 }
 
 impl OptimizedServer {
+    /// Create a server with its own [`CommandExecutor`] for `storage`.
+    ///
+    /// Read-modify-write commands such as `INCR` are atomic only among
+    /// callers of the same executor. Do not run two servers created this way
+    /// on one storage handle, and do not combine one with a
+    /// [`Database`](crate::Database) or an executor of your own on the same
+    /// storage: concurrent updates to a key from the two sides can be lost.
+    /// Use [`OptimizedServer::with_executor`], [`Database::server`](crate::Database::server)
+    /// or [`Database::optimized_server`](crate::Database::optimized_server)
+    /// to share one executor instead.
     pub fn new(config: Config, storage: Arc<dyn Storage>) -> Result<Self> {
+        Self::with_executor(config, Arc::new(CommandExecutor::new(storage)))
+    }
+
+    /// Create a server that executes commands through `executor`, on the
+    /// storage that executor was created with.
+    ///
+    /// Every server and embedded handle given the same executor shares its
+    /// key locks, so their read-modify-write commands stay atomic with
+    /// respect to each other. `Config::database_path`, `sync_mode`,
+    /// `block_cache_mb` and `backup_path` are not used here: they were
+    /// decided when the storage was opened.
+    pub fn with_executor(config: Config, executor: Arc<CommandExecutor>) -> Result<Self> {
         let tls_acceptor = if config.use_tls {
             let cert_path = config.cert_path.as_ref()
                 .ok_or_else(|| crate::error::DiskDBError::Protocol("TLS enabled but cert_path not provided".to_string()))?;
@@ -35,112 +64,78 @@ impl OptimizedServer {
 
         Ok(Self {
             config,
-            storage,
+            storage: executor.storage().clone(),
+            executor,
             tls_acceptor,
         })
     }
 
+    /// Serve until an error stops the server.
     pub async fn start(&self) -> Result<()> {
-        let addr = self.config.listen_addr()?.to_string();
-        
-        // Use io_uring on Linux if available
+        self.start_with_shutdown(std::future::pending()).await
+    }
+
+    /// Serve until `shutdown` completes, then shut down gracefully.
+    ///
+    /// The listeners are closed, idle connections are closed at once and busy
+    /// ones after the requests they have already read have been answered.
+    /// Connections still open after `Config::shutdown_timeout_secs` are
+    /// aborted. Finally the storage is flushed to disk.
+    ///
+    /// The io_uring server (Linux with the `io_uring` feature, TLS off, TCP
+    /// only, no password) does not support shutdown: there `shutdown` is
+    /// ignored. It does not support `AUTH` either, so a server with a
+    /// password never uses it.
+    pub async fn start_with_shutdown(&self, shutdown: impl Future<Output = ()> + Send) -> Result<()> {
+        // Use io_uring on Linux if available. It binds its own TCP listener
+        // and knows nothing about the Unix socket.
         #[cfg(all(target_os = "linux", feature = "io_uring"))]
         {
-            if !self.config.use_tls {
+            // The io_uring server does not authenticate connections, so it
+            // is never used when a password is configured, and protected
+            // mode is checked before handing over to it.
+            self.config.validate_listeners()?;
+            if !self.config.use_tls
+                && self.config.tcp_enabled
+                && self.config.unix_socket_path.is_none()
+                && self.config.password.is_none()
+            {
+                let addr = self.config.listen_addr()?.to_string();
                 info!("Starting io_uring optimized server on {}", addr);
-                let executor = Arc::new(CommandExecutor::new(self.storage.clone()));
+                warn!("The io_uring server does not support graceful shutdown");
+                let executor = self.executor.clone();
                 return crate::network::io_uring_server::create_io_uring_server(&addr, executor).await;
             }
         }
-        
-        // Use optimized TCP listener
-        let listener = create_optimized_listener(&addr).await?;
-        info!("Optimized server listening on {}", addr);
-        
+
+        self.bind().await?.serve_with_shutdown(shutdown).await
+    }
+
+    /// Bind the configured listeners without serving yet.
+    ///
+    /// The returned value reports the addresses in use, which is how a caller
+    /// that set `Config::server_port` to 0 learns the port the operating
+    /// system assigned. Clients that connect before `serve` is called wait in
+    /// the listen queue.
+    ///
+    /// A server bound this way never uses io_uring.
+    pub async fn bind(&self) -> Result<BoundOptimizedServer> {
+        let listeners = Listeners::bind(&self.config, true).await?;
+        info!("Optimized server listening on {}", listeners.describe());
+
         if self.config.use_tls {
             info!("TLS enabled");
         }
-        
-        // Pre-allocate buffers
-        info!("Pre-allocating network buffers...");
-        GLOBAL_BUFFER_POOL.preallocate(200, 100, 20);
 
-        let executor = Arc::new(CommandExecutor::new(self.storage.clone()));
-        let buffer_pool = GLOBAL_BUFFER_POOL.clone();
-
-        let connection_limit = Arc::new(Semaphore::new(self.config.max_connections));
-        let limits = self.config.connection_limits();
-
-        loop {
-            let (stream, addr) = match listener.accept().await {
-                Ok(accepted) => accepted,
-                Err(e) => {
-                    error!("Failed to accept connection: {}", e);
-                    continue;
-                }
-            };
-
-            let permit = match connection_limit.clone().try_acquire_owned() {
-                Ok(permit) => permit,
-                Err(_) => {
-                    warn!("Connection limit of {} reached, rejecting {}", self.config.max_connections, addr);
-                    continue;
-                }
-            };
-
-            let executor = executor.clone();
-            let tls_acceptor = self.tls_acceptor.clone();
-            let buffer_pool = buffer_pool.clone();
-            
-            tokio::spawn(async move {
-                let _permit = permit;
-                if let Err(e) = Self::handle_client(
-                    stream, 
-                    addr, 
-                    executor, 
-                    tls_acceptor,
-                    buffer_pool,
-                    limits,
-                ).await {
-                    error!("Error handling client {}: {}", addr, e);
-                }
-            });
-        }
+        Ok(BoundOptimizedServer {
+            config: self.config.clone(),
+            storage: self.storage.clone(),
+            executor: self.executor.clone(),
+            tls_acceptor: self.tls_acceptor.clone(),
+            listeners,
+        })
     }
 
-    async fn handle_client(
-        stream: TcpStream,
-        addr: std::net::SocketAddr,
-        executor: Arc<CommandExecutor>,
-        tls_acceptor: Option<TlsAcceptor>,
-        buffer_pool: Arc<crate::network::buffer_pool::BufferPool>,
-        limits: ConnectionLimits,
-    ) -> Result<()> {
-        // Create optimized connection
-        let mut connection = OptimizedConnection::accept(stream, addr).await?;
-        
-        // Handle TLS if enabled
-        if let Some(acceptor) = tls_acceptor {
-            match connection {
-                OptimizedConnection::Plain(stream) => {
-                    match acceptor.accept(stream).await {
-                        Ok(tls_stream) => {
-                            connection = OptimizedConnection::Tls(tls_stream);
-                        }
-                        Err(e) => {
-                            error!("TLS handshake failed for {}: {}", addr, e);
-                            return Err(e.into());
-                        }
-                    }
-                }
-                _ => unreachable!(),
-            }
-        }
-
-        // Handle with optimizations
-        connection.handle(executor, addr.to_string(), Some(buffer_pool), limits).await
-    }
-    
     /// Get server statistics
     pub fn stats(&self) -> ServerStats {
         let buffer_stats = GLOBAL_BUFFER_POOL.stats();
@@ -156,6 +151,160 @@ impl OptimizedServer {
                 buffer_pooling: true,
             },
         }
+    }
+}
+
+/// An [`OptimizedServer`] whose listeners are bound and that is ready to
+/// serve.
+///
+/// Dropping it closes the listeners and removes the Unix socket file.
+pub struct BoundOptimizedServer {
+    config: Config,
+    storage: Arc<dyn Storage>,
+    executor: Arc<CommandExecutor>,
+    tls_acceptor: Option<TlsAcceptor>,
+    listeners: Listeners,
+}
+
+impl BoundOptimizedServer {
+    /// The TCP address being listened on, with the real port when port 0 was
+    /// configured. `None` when TCP is disabled.
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        self.listeners.tcp_addr()
+    }
+
+    /// The Unix socket being listened on, if one is configured.
+    pub fn unix_socket_path(&self) -> Option<&Path> {
+        self.listeners.unix_path()
+    }
+
+    /// Serve until an error stops the server.
+    pub async fn serve(self) -> Result<()> {
+        self.serve_with_shutdown(std::future::pending()).await
+    }
+
+    /// Serve until `shutdown` completes, then shut down gracefully as
+    /// described for [`OptimizedServer::start_with_shutdown`].
+    pub async fn serve_with_shutdown(self, shutdown: impl Future<Output = ()> + Send) -> Result<()> {
+        let Self { config, storage, executor, tls_acceptor, listeners } = self;
+
+        // Pre-allocate buffers
+        info!("Pre-allocating network buffers...");
+        GLOBAL_BUFFER_POOL.preallocate(200, 100, 20);
+
+        let buffer_pool = GLOBAL_BUFFER_POOL.clone();
+
+        // One limit for all listeners.
+        let connection_limit = Arc::new(Semaphore::new(config.max_connections));
+        let limits = config.connection_limits();
+        let password = config.password.clone().map(Arc::new);
+
+        let (trigger, signal) = shutdown::channel();
+        let mut connections = JoinSet::new();
+        tokio::pin!(shutdown);
+
+        loop {
+            let accepted = tokio::select! {
+                biased;
+                _ = &mut shutdown => break,
+                // Reap finished connection tasks so the set does not grow.
+                Some(_) = connections.join_next(), if !connections.is_empty() => continue,
+                accepted = listeners.accept() => accepted,
+            };
+            let accepted = match accepted {
+                Ok(accepted) => accepted,
+                Err(e) => {
+                    error!("Failed to accept connection: {}", e);
+                    continue;
+                }
+            };
+            let addr = accepted.peer();
+
+            let permit = match connection_limit.clone().try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    warn!("Connection limit of {} reached, rejecting {}", config.max_connections, addr);
+                    continue;
+                }
+            };
+
+            let executor = executor.clone();
+            let tls_acceptor = tls_acceptor.clone();
+            let buffer_pool = buffer_pool.clone();
+            let signal = signal.clone();
+            let password = password.clone();
+            
+            connections.spawn(async move {
+                let _permit = permit;
+                if let Err(e) = Self::handle_client(
+                    accepted,
+                    addr.clone(),
+                    executor, 
+                    tls_acceptor,
+                    buffer_pool,
+                    limits,
+                    password,
+                    signal,
+                ).await {
+                    error!("Error handling client {}: {}", addr, e);
+                }
+            });
+        }
+
+        // Stop accepting: from here on new connection attempts are refused,
+        // and the Unix socket file is gone.
+        let addr = listeners.describe();
+        drop(listeners);
+        info!("Optimized server on {} stopped accepting connections", addr);
+        // Release this server's reference; the connection tasks, and anyone
+        // sharing the executor, hold the others.
+        drop(executor);
+        shutdown::finish(&trigger, &mut connections, config.shutdown_timeout(), storage.as_ref()).await
+    }
+
+    async fn handle_client(
+        accepted: Accepted,
+        addr: String,
+        executor: Arc<CommandExecutor>,
+        tls_acceptor: Option<TlsAcceptor>,
+        buffer_pool: Arc<crate::network::buffer_pool::BufferPool>,
+        limits: ConnectionLimits,
+        password: Option<Arc<Password>>,
+        mut shutdown: ShutdownSignal,
+    ) -> Result<()> {
+        let connection = match accepted {
+            Accepted::Tcp(stream, peer) => {
+                // Create optimized connection
+                let connection = OptimizedConnection::accept(stream, peer).await?;
+
+                // Handle TLS if enabled
+                match (connection, tls_acceptor) {
+                    (OptimizedConnection::Plain(stream), Some(acceptor)) => {
+                        // A handshake in progress when shutdown starts is
+                        // abandoned: no request has been read yet.
+                        let handshake = tokio::select! {
+                            biased;
+                            _ = shutdown.triggered() => return Ok(()),
+                            handshake = acceptor.accept(stream) => handshake,
+                        };
+                        match handshake {
+                            Ok(tls_stream) => OptimizedConnection::Tls(tls_stream),
+                            Err(e) => {
+                                error!("TLS handshake failed for {}: {}", addr, e);
+                                return Err(e.into());
+                            }
+                        }
+                    }
+                    (connection, _) => connection,
+                }
+            }
+            // TLS and the TCP socket options do not apply to the Unix socket.
+            #[cfg(unix)]
+            Accepted::Unix(stream) => OptimizedConnection::Unix(stream),
+        };
+
+        // Handle with optimizations
+        connection.handle(executor, addr, Some(buffer_pool), limits, password, shutdown).await
     }
 }
 

@@ -30,7 +30,6 @@ extern "C" {
     fn memory_pool_init(config: *const MemoryPoolConfig) -> i32;
     fn memory_pool_shutdown();
     fn pool_alloc(size: usize) -> *mut c_void;
-    fn pool_calloc(count: usize, size: usize) -> *mut c_void;
     fn pool_free(ptr: *mut c_void, size: usize);
     fn pool_realloc(ptr: *mut c_void, old_size: usize, new_size: usize) -> *mut c_void;
     fn pool_strdup(str: *const c_char) -> *mut c_char;

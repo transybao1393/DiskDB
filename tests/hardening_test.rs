@@ -17,52 +17,41 @@ use tokio::time::{sleep, timeout};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
-
-async fn wait_until_listening(port: u16) {
-    for _ in 0..100 {
-        if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
-            return;
-        }
-        sleep(Duration::from_millis(50)).await;
-    }
-    panic!("server did not start listening on port {}", port);
-}
-
 #[derive(Clone, Copy)]
 enum Kind {
     Basic,
     Optimized,
 }
 
-/// Start a server of the given kind on a free port.
+/// Start a server of the given kind on a port assigned by the operating
+/// system. The listener is bound before this returns.
 async fn start(kind: Kind, configure: impl FnOnce(&mut Config)) -> (TempDir, u16) {
     let dir = TempDir::new().unwrap();
-    let port = free_port();
     let mut config = Config {
-        server_port: port,
+        server_port: 0,
         database_path: dir.path().join("db"),
         ..Config::default()
     };
     configure(&mut config);
     let storage = Arc::new(RocksDBStorage::new(&config.database_path).unwrap());
-    match kind {
+    let port = match kind {
         Kind::Basic => {
-            let server = Server::new(config, storage).unwrap();
+            let bound = Server::new(config, storage).unwrap().bind().await.unwrap();
+            let port = bound.local_addr().unwrap().port();
             tokio::spawn(async move {
-                let _ = server.start().await;
+                let _ = bound.serve().await;
             });
+            port
         }
         Kind::Optimized => {
-            let server = OptimizedServer::new(config, storage).unwrap();
+            let bound = OptimizedServer::new(config, storage).unwrap().bind().await.unwrap();
+            let port = bound.local_addr().unwrap().port();
             tokio::spawn(async move {
-                let _ = server.start().await;
+                let _ = bound.serve().await;
             });
+            port
         }
-    }
-    wait_until_listening(port).await;
+    };
     (dir, port)
 }
 
@@ -264,7 +253,7 @@ async fn invalid_bind_address_is_a_startup_error() {
         let dir = TempDir::new().unwrap();
         let config = Config {
             bind_address: "not-an-address".to_string(),
-            server_port: free_port(),
+            server_port: 0,
             database_path: dir.path().join("db"),
             ..Config::default()
         };
@@ -301,12 +290,18 @@ async fn binding_all_interfaces_is_opt_in() {
         eprintln!("skipping: this machine has no non-loopback address");
         return;
     };
-    let (_dir, port) = start(Kind::Basic, |c| c.bind_address = "0.0.0.0".to_string()).await;
+    // Protected mode refuses a non-loopback bind without a password.
+    let (_dir, port) = start(Kind::Basic, |c| {
+        c.bind_address = "0.0.0.0".to_string();
+        c.password = Some("hardening-test-password".into());
+    })
+    .await;
     let stream = timeout(IO_TIMEOUT, TcpStream::connect((ip, port)))
         .await
         .expect("connect timed out")
         .expect("server bound to 0.0.0.0 refused a connection on the external address");
     let mut client = Client { stream: BufReader::new(stream) };
+    assert_eq!(client.command("AUTH hardening-test-password").await, "OK");
     assert_eq!(client.command("PING").await, "PONG");
 }
 
@@ -426,6 +421,7 @@ async fn tuned_storage_round_trips_and_survives_reopen() {
         block_cache_bytes: 1024 * 1024,
         background_threads: 2,
         backup_dir: None,
+        ..StorageOptions::default()
     };
 
     {

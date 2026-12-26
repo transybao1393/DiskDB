@@ -67,6 +67,7 @@ pub enum CommandType {
     // Added after the original set; keep in sync with CMD_DECRBY in parser.h
     DecrBy,
     Backup,
+    Auth,
 }
 
 #[repr(C)]
@@ -304,7 +305,7 @@ impl SafeParser {
                     let score = get_arg(i).parse::<f64>()
                         .map_err(|_| DiskDBError::Protocol("Invalid score".into()))?;
                     if score.is_nan() {
-                        return Err(DiskDBError::Protocol("Invalid score".into()));
+                        return Err(DiskDBError::Command(crate::data_types::NOT_A_FLOAT.to_string()));
                     }
                     let member = get_arg(i + 1);
                     members.push((member, score));
@@ -411,6 +412,14 @@ impl SafeParser {
             CommandType::Info => Request::Info,
             CommandType::Backup => Request::Backup {
                 name: if parsed.arg_count > 0 { Some(get_arg(0)) } else { None },
+            },
+            CommandType::Auth => {
+                use crate::auth::Password;
+                if parsed.arg_count >= 2 {
+                    Request::Auth { username: Some(get_arg(0)), password: Password::new(get_arg(1)) }
+                } else {
+                    Request::Auth { username: None, password: Password::new(get_arg(0)) }
+                }
             },
             CommandType::Unknown => {
                 return Err(DiskDBError::Protocol("Unknown command".into()));

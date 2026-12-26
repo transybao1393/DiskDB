@@ -1,3 +1,4 @@
+use crate::auth::Password;
 use crate::error::{DiskDBError, Result};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -6,39 +7,144 @@ use std::time::Duration;
 /// Default cap on the length of one request line.
 pub const DEFAULT_MAX_LINE_BYTES: usize = 1024 * 1024;
 
+/// Default cap on the size of one RESP request.
+pub const DEFAULT_MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
+
+/// Most arguments one RESP request may have, counting the command name.
+pub const MAX_REQUEST_ARGS: usize = 1024 * 1024;
+
+/// Cap on the size of one RESP request on a connection that has not
+/// authenticated yet, when the server has a password.
+pub const UNAUTHENTICATED_MAX_REQUEST_BYTES: usize = 16 * 1024;
+
+/// Most arguments of one RESP request on a connection that has not
+/// authenticated yet, when the server has a password.
+pub const UNAUTHENTICATED_MAX_REQUEST_ARGS: usize = 10;
+
 /// Per-connection limits applied while reading requests.
 #[derive(Debug, Clone, Copy)]
 pub struct ConnectionLimits {
     /// Longest accepted request line, in bytes, not counting the newline.
+    /// Applies to line-protocol requests.
     pub max_line_bytes: usize,
+    /// Largest accepted RESP request, in bytes, counting its length headers
+    /// and line terminators.
+    pub max_request_bytes: usize,
+    /// Most arguments in one RESP request, counting the command name.
+    pub max_request_args: usize,
     /// Close a connection that sends nothing for this long. `None` waits forever.
     pub idle_timeout: Option<Duration>,
 }
 
 impl Default for ConnectionLimits {
     fn default() -> Self {
-        Self { max_line_bytes: DEFAULT_MAX_LINE_BYTES, idle_timeout: None }
+        Self {
+            max_line_bytes: DEFAULT_MAX_LINE_BYTES,
+            max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
+            max_request_args: MAX_REQUEST_ARGS,
+            idle_timeout: None,
+        }
     }
+}
+
+/// When writes are forced to stable storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SyncMode {
+    /// Sync the write-ahead log before acknowledging each write.
+    Always,
+    /// Sync the write-ahead log from a background thread about once a second.
+    #[default]
+    EverySec,
+    /// Never sync explicitly; the operating system decides when data reaches disk.
+    No,
+}
+
+impl SyncMode {
+    /// The name accepted by `DISKDB_SYNC`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SyncMode::Always => "always",
+            SyncMode::EverySec => "everysec",
+            SyncMode::No => "no",
+        }
+    }
+}
+
+impl std::fmt::Display for SyncMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for SyncMode {
+    type Err = DiskDBError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "always" => Ok(SyncMode::Always),
+            "everysec" => Ok(SyncMode::EverySec),
+            "no" => Ok(SyncMode::No),
+            _ => Err(DiskDBError::Config(format!(
+                "Invalid sync mode '{}': expected one of always, everysec, no",
+                s
+            ))),
+        }
+    }
+}
+
+/// Parse an octal file mode of permission bits only, such as `600` or `0660`.
+fn parse_socket_mode(text: &str) -> Option<u32> {
+    let text = text.trim();
+    if text.is_empty() || text.len() > 4 || !text.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+        return None;
+    }
+    u32::from_str_radix(text, 8).ok().filter(|mode| *mode <= 0o777)
 }
 
 #[derive(Debug, Clone)]
 pub struct Config {
     /// IP address to listen on. Defaults to the loopback interface.
     pub bind_address: String,
+    /// TCP port to listen on. 0 lets the operating system pick a free port;
+    /// `Server::bind` reports which one.
     pub server_port: u16,
+    /// Listen on TCP. May only be turned off when `unix_socket_path` is set.
+    pub tcp_enabled: bool,
+    /// Also listen on a Unix domain socket at this path (Unix only). TLS is
+    /// never used on this socket, even when `use_tls` is on.
+    pub unix_socket_path: Option<PathBuf>,
+    /// File mode of the Unix socket. Defaults to `0o600`: owner only.
+    pub unix_socket_mode: u32,
     pub database_path: PathBuf,
     /// Directory that `BACKUP` writes to. Defaults to `<database_path>-backups`.
     pub backup_path: Option<PathBuf>,
-    /// Longest accepted request line, in bytes.
+    /// Longest accepted request line, in bytes. Applies to line-protocol
+    /// requests.
     pub max_line_bytes: usize,
+    /// Largest accepted RESP request, in bytes, counting its length headers
+    /// and line terminators. Before a connection has authenticated the
+    /// limit is [`UNAUTHENTICATED_MAX_REQUEST_BYTES`] if that is smaller.
+    pub max_request_bytes: usize,
     /// Seconds a connection may stay silent before it is closed. 0 uses the
     /// server's default (no timeout for `Server`, 30 seconds for `OptimizedServer`).
     pub idle_timeout_secs: u64,
     /// RocksDB block cache size in megabytes.
     pub block_cache_mb: usize,
+    /// When writes are synced to disk. Defaults to once a second.
+    pub sync_mode: SyncMode,
+    /// Seconds a shutdown waits for open connections to finish before the
+    /// remaining ones are aborted.
+    pub shutdown_timeout_secs: u64,
     pub use_tls: bool,
     pub cert_path: Option<PathBuf>,
     pub key_path: Option<PathBuf>,
+    /// Shared password that every network connection (TCP, TLS and Unix
+    /// socket) must present with `AUTH` before any other command. `None`
+    /// means no authentication. Its `Debug` output is redacted.
+    pub password: Option<Password>,
+    /// Refuse to listen on a non-loopback TCP address without a password.
+    /// On by default.
+    pub protected_mode: bool,
     pub max_connections: usize,
     pub thread_pool_size: usize,
 }
@@ -48,12 +154,64 @@ impl Config {
         Self::default()
     }
 
-    pub fn from_env() -> Self {
+    /// Read the configuration from `DISKDB_*` environment variables.
+    ///
+    /// Fails if `DISKDB_SYNC` is set to a value that is not a sync mode, if
+    /// `DISKDB_UNIX_SOCKET_PERM` is not an octal file mode, if `DISKDB_TCP`
+    /// or `DISKDB_PROTECTED_MODE` is not an on/off value, if the password
+    /// settings are unusable (both `DISKDB_PASSWORD` and
+    /// `DISKDB_PASSWORD_FILE` set, an unreadable or empty password file, a
+    /// password the protocol cannot carry), or if the listeners asked for
+    /// cannot be provided (see [`Config::validate_listeners`]).
+    pub fn from_env() -> Result<Self> {
         let mut config = Self::default();
+
+        if let Ok(sync) = std::env::var("DISKDB_SYNC") {
+            // An empty value is treated as unset, like `DISKDB_BIND`.
+            if !sync.trim().is_empty() {
+                config.sync_mode = sync.parse().map_err(|_| {
+                    DiskDBError::Config(format!(
+                        "Invalid DISKDB_SYNC value '{}': expected one of always, everysec, no",
+                        sync
+                    ))
+                })?;
+            }
+        }
 
         if let Ok(bind) = std::env::var("DISKDB_BIND") {
             if !bind.trim().is_empty() {
                 config.bind_address = bind.trim().to_string();
+            }
+        }
+
+        if let Ok(path) = std::env::var("DISKDB_UNIX_SOCKET") {
+            if !path.is_empty() {
+                config.unix_socket_path = Some(PathBuf::from(path));
+            }
+        }
+
+        if let Ok(mode) = std::env::var("DISKDB_UNIX_SOCKET_PERM") {
+            if !mode.trim().is_empty() {
+                config.unix_socket_mode = parse_socket_mode(&mode).ok_or_else(|| {
+                    DiskDBError::Config(format!(
+                        "Invalid DISKDB_UNIX_SOCKET_PERM value '{}': expected an octal file mode such as 600 or 660",
+                        mode
+                    ))
+                })?;
+            }
+        }
+
+        if let Ok(tcp) = std::env::var("DISKDB_TCP") {
+            match tcp.trim().to_ascii_lowercase().as_str() {
+                "" => {}
+                "off" | "false" | "0" => config.tcp_enabled = false,
+                "on" | "true" | "1" => config.tcp_enabled = true,
+                _ => {
+                    return Err(DiskDBError::Config(format!(
+                        "Invalid DISKDB_TCP value '{}': expected on or off",
+                        tcp
+                    )))
+                }
             }
         }
 
@@ -69,9 +227,23 @@ impl Config {
             }
         }
 
+        if let Ok(max_request) = std::env::var("DISKDB_MAX_REQUEST_BYTES") {
+            if let Ok(m) = max_request.parse::<usize>() {
+                if m > 0 {
+                    config.max_request_bytes = m;
+                }
+            }
+        }
+
         if let Ok(idle) = std::env::var("DISKDB_IDLE_TIMEOUT") {
             if let Ok(secs) = idle.parse() {
                 config.idle_timeout_secs = secs;
+            }
+        }
+
+        if let Ok(grace) = std::env::var("DISKDB_SHUTDOWN_TIMEOUT") {
+            if let Ok(secs) = grace.parse() {
+                config.shutdown_timeout_secs = secs;
             }
         }
 
@@ -109,7 +281,96 @@ impl Config {
             }
         }
         
-        config
+        config.password = password_from_env()?;
+
+        if let Ok(mode) = std::env::var("DISKDB_PROTECTED_MODE") {
+            match mode.trim().to_ascii_lowercase().as_str() {
+                "" => {}
+                "off" | "false" | "0" | "no" => config.protected_mode = false,
+                "on" | "true" | "1" | "yes" => config.protected_mode = true,
+                _ => {
+                    return Err(DiskDBError::Config(format!(
+                        "Invalid DISKDB_PROTECTED_MODE value '{}': expected on or off",
+                        mode
+                    )))
+                }
+            }
+        }
+
+        config.validate_listeners()?;
+        Ok(config)
+    }
+
+    /// Check that the configured listeners can be provided: at least one of
+    /// TCP and the Unix socket must be on, and the Unix socket needs a Unix
+    /// platform. Also checks that the password, if any, is one a client can
+    /// send, and applies protected mode: a TCP listener on a non-loopback
+    /// address needs a password unless `protected_mode` is off. The Unix
+    /// socket is local and never needs one. The servers check all of this
+    /// again when they bind.
+    pub fn validate_listeners(&self) -> Result<()> {
+        if cfg!(not(unix)) && self.unix_socket_path.is_some() {
+            return Err(DiskDBError::Config(
+                "Unix domain sockets (DISKDB_UNIX_SOCKET) are not supported on this platform".to_string(),
+            ));
+        }
+        if !self.tcp_enabled && self.unix_socket_path.is_none() {
+            return Err(DiskDBError::Config(
+                "TCP is disabled (DISKDB_TCP=off) and no Unix socket is configured (DISKDB_UNIX_SOCKET): the server would have nothing to listen on".to_string(),
+            ));
+        }
+        if self.unix_socket_mode > 0o777 {
+            return Err(DiskDBError::Config(format!(
+                "Invalid Unix socket mode {:o}: expected permission bits between 000 and 777",
+                self.unix_socket_mode
+            )));
+        }
+        if let Some(password) = &self.password {
+            password.validate()?;
+        }
+        if self.protected_mode && self.password.is_none() {
+            if let Some(ip) = self.remote_tcp_address() {
+                return Err(DiskDBError::Config(format!(
+                    "Protected mode: refusing to listen on the non-loopback address {} without a password. \
+                     Set a password (DISKDB_PASSWORD or DISKDB_PASSWORD_FILE), or bind to a loopback address \
+                     (DISKDB_BIND=127.0.0.1). To accept unauthenticated connections from other hosts anyway, \
+                     set DISKDB_PROTECTED_MODE=off",
+                    ip
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The TCP address to listen on, if TCP is enabled and the address is
+    /// not a loopback one (127.0.0.0/8 or ::1). An address that does not
+    /// parse is left for [`Config::listen_addr`] to report.
+    fn remote_tcp_address(&self) -> Option<IpAddr> {
+        if !self.tcp_enabled {
+            return None;
+        }
+        self.bind_address.parse::<IpAddr>().ok().filter(|ip| !ip.is_loopback())
+    }
+
+    /// Warnings about the configured listeners that the servers log when
+    /// they bind. Never contains the password.
+    pub fn listener_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if let Some(ip) = self.remote_tcp_address() {
+            if self.password.is_none() {
+                warnings.push(format!(
+                    "Protected mode is off and no password is set: anyone who can reach {} has full access",
+                    ip
+                ));
+            } else if !self.use_tls {
+                warnings.push(format!(
+                    "A password is set but TLS is off on the non-loopback address {}: \
+                     the password and all data cross the network in clear text. Enable TLS for remote access",
+                    ip
+                ));
+            }
+        }
+        warnings
     }
 
     /// The socket address to listen on.
@@ -123,10 +384,17 @@ impl Config {
         Ok(SocketAddr::new(ip, self.server_port))
     }
 
+    /// How long a shutdown waits for open connections before aborting them.
+    pub fn shutdown_timeout(&self) -> Duration {
+        Duration::from_secs(self.shutdown_timeout_secs)
+    }
+
     /// Limits applied to each client connection.
     pub fn connection_limits(&self) -> ConnectionLimits {
         ConnectionLimits {
             max_line_bytes: self.max_line_bytes,
+            max_request_bytes: self.max_request_bytes,
+            max_request_args: MAX_REQUEST_ARGS,
             idle_timeout: match self.idle_timeout_secs {
                 0 => None,
                 secs => Some(Duration::from_secs(secs)),
@@ -140,16 +408,77 @@ impl Default for Config {
         Self {
             bind_address: "127.0.0.1".to_string(),
             server_port: 6380,
+            tcp_enabled: true,
+            unix_socket_path: None,
+            unix_socket_mode: 0o600,
             database_path: PathBuf::from("diskdb"),
             backup_path: None,
             max_line_bytes: DEFAULT_MAX_LINE_BYTES,
+            max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
             idle_timeout_secs: 0,
             block_cache_mb: 64,
+            sync_mode: SyncMode::default(),
+            shutdown_timeout_secs: 5,
             use_tls: false,
             cert_path: None,
             key_path: None,
+            password: None,
+            protected_mode: true,
             max_connections: 1000,
             thread_pool_size: num_cpus::get(),
         }
     }
+}
+/// Read the password from `DISKDB_PASSWORD` or from the file named by
+/// `DISKDB_PASSWORD_FILE`. An empty variable counts as unset. No error
+/// contains the password.
+fn password_from_env() -> Result<Option<Password>> {
+    let inline = std::env::var_os("DISKDB_PASSWORD").filter(|value| !value.is_empty());
+    let file = std::env::var_os("DISKDB_PASSWORD_FILE").filter(|value| !value.is_empty());
+
+    let password = match (inline, file) {
+        (None, None) => return Ok(None),
+        (Some(_), Some(_)) => {
+            return Err(DiskDBError::Config(
+                "Both DISKDB_PASSWORD and DISKDB_PASSWORD_FILE are set: use only one".to_string(),
+            ))
+        }
+        (Some(value), None) => value.into_string().map_err(|_| {
+            DiskDBError::Config("DISKDB_PASSWORD is not valid UTF-8".to_string())
+        })?,
+        (None, Some(path)) => {
+            let path = PathBuf::from(path);
+            let bytes = std::fs::read(&path).map_err(|e| {
+                DiskDBError::Config(format!(
+                    "Cannot read the password file {} (DISKDB_PASSWORD_FILE): {}",
+                    path.display(),
+                    e
+                ))
+            })?;
+            let mut text = String::from_utf8(bytes).map_err(|_| {
+                DiskDBError::Config(format!(
+                    "The password file {} (DISKDB_PASSWORD_FILE) is not valid UTF-8",
+                    path.display()
+                ))
+            })?;
+            // Files written by an editor or `echo` end with one newline.
+            if text.ends_with('\n') {
+                text.pop();
+                if text.ends_with('\r') {
+                    text.pop();
+                }
+            }
+            if text.is_empty() {
+                return Err(DiskDBError::Config(format!(
+                    "The password file {} (DISKDB_PASSWORD_FILE) is empty",
+                    path.display()
+                )));
+            }
+            text
+        }
+    };
+
+    let password = Password::new(password);
+    password.validate()?;
+    Ok(Some(password))
 }

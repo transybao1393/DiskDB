@@ -200,7 +200,7 @@ mod stress_tests {
             16384, 32768, 65536, 131072, 262144,
         ];
         
-        for (thread_id, &size) in sizes.iter().enumerate() {
+        for &size in sizes.iter() {
             let handle = thread::spawn(move || {
                 for _ in 0..100 {
                     // Allocate string of specific size

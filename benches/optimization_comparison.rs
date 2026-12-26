@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use diskdb::data_types_pooled::PooledStorageOps;
 
 #[cfg(feature = "memory_pool")]
-use diskdb::ffi::memory::{init_memory_pool, get_memory_stats, reset_memory_stats};
+use diskdb::ffi::memory::init_memory_pool;
 
 fn benchmark_parser_comparison(c: &mut Criterion) {
     let mut group = c.benchmark_group("parser_comparison");
@@ -192,18 +192,6 @@ fn benchmark_combined_workload(c: &mut Criterion) {
     });
     
     group.finish();
-}
-
-#[cfg(feature = "memory_pool")]
-fn print_memory_stats() {
-    let stats = get_memory_stats();
-    println!("\nMemory Pool Statistics:");
-    println!("  Allocations: {}", stats.allocations);
-    println!("  Deallocations: {}", stats.deallocations);
-    println!("  Pool hits: {}", stats.pool_hits);
-    println!("  Pool misses: {}", stats.pool_misses);
-    println!("  Hit rate: {:.2}%", (stats.pool_hits as f64 / stats.allocations as f64) * 100.0);
-    println!("  Active objects: {}", stats.active_objects);
 }
 
 criterion_group!(
