@@ -39,6 +39,10 @@ RUN cp target/release/diskdb /app/
 # Ensure the binary has execute permissions
 RUN chmod +x /app/diskdb
 
+# Listen on all interfaces so the published port is reachable from the host.
+# The server has no authentication: publish the port only to trusted networks.
+ENV DISKDB_BIND=0.0.0.0
+
 # Expose port 6380 for testing
 EXPOSE 6380
 

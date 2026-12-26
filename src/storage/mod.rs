@@ -16,6 +16,12 @@ pub trait Storage: Send + Sync {
     // Batch operations
     async fn delete_multiple(&self, keys: &[String]) -> Result<usize>;
     async fn exists_multiple(&self, keys: &[String]) -> Result<usize>;
+
+    /// Write a consistent snapshot of the whole database and return where it
+    /// was written. `name` selects the snapshot's name; `None` picks one.
+    async fn backup(&self, _name: Option<&str>) -> Result<String> {
+        Err(DiskDBError::Command("BACKUP is not supported by this storage engine".to_string()))
+    }
     
     // Type-safe get operations
     async fn get_string(&self, key: &str) -> Result<Option<String>> {

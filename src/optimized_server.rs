@@ -1,5 +1,5 @@
 use crate::commands::CommandExecutor;
-use crate::config::Config;
+use crate::config::{Config, ConnectionLimits};
 use crate::error::Result;
 use crate::network::{
     buffer_pool::GLOBAL_BUFFER_POOL,
@@ -41,7 +41,7 @@ impl OptimizedServer {
     }
 
     pub async fn start(&self) -> Result<()> {
-        let addr = format!("0.0.0.0:{}", self.config.server_port);
+        let addr = self.config.listen_addr()?.to_string();
         
         // Use io_uring on Linux if available
         #[cfg(all(target_os = "linux", feature = "io_uring"))]
@@ -69,6 +69,7 @@ impl OptimizedServer {
         let buffer_pool = GLOBAL_BUFFER_POOL.clone();
 
         let connection_limit = Arc::new(Semaphore::new(self.config.max_connections));
+        let limits = self.config.connection_limits();
 
         loop {
             let (stream, addr) = match listener.accept().await {
@@ -99,6 +100,7 @@ impl OptimizedServer {
                     executor, 
                     tls_acceptor,
                     buffer_pool,
+                    limits,
                 ).await {
                     error!("Error handling client {}: {}", addr, e);
                 }
@@ -112,6 +114,7 @@ impl OptimizedServer {
         executor: Arc<CommandExecutor>,
         tls_acceptor: Option<TlsAcceptor>,
         buffer_pool: Arc<crate::network::buffer_pool::BufferPool>,
+        limits: ConnectionLimits,
     ) -> Result<()> {
         // Create optimized connection
         let mut connection = OptimizedConnection::accept(stream, addr).await?;
@@ -135,7 +138,7 @@ impl OptimizedServer {
         }
 
         // Handle with optimizations
-        connection.handle(executor, addr.to_string(), Some(buffer_pool)).await
+        connection.handle(executor, addr.to_string(), Some(buffer_pool), limits).await
     }
     
     /// Get server statistics

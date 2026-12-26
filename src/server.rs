@@ -1,5 +1,5 @@
 use crate::commands::CommandExecutor;
-use crate::config::Config;
+use crate::config::{Config, ConnectionLimits};
 use crate::connection::Connection;
 use crate::error::Result;
 use crate::storage::Storage;
@@ -37,8 +37,8 @@ impl Server {
     }
 
     pub async fn start(&self) -> Result<()> {
-        let addr = format!("0.0.0.0:{}", self.config.server_port);
-        let listener = TcpListener::bind(&addr).await?;
+        let addr = self.config.listen_addr()?;
+        let listener = TcpListener::bind(addr).await?;
         info!("Server listening on {}", addr);
         
         if self.config.use_tls {
@@ -48,6 +48,7 @@ impl Server {
         let executor = Arc::new(CommandExecutor::new(self.storage.clone()));
 
         let connection_limit = Arc::new(Semaphore::new(self.config.max_connections));
+        let limits = self.config.connection_limits();
 
         loop {
             let (stream, addr) = match listener.accept().await {
@@ -72,7 +73,7 @@ impl Server {
             
             tokio::spawn(async move {
                 let _permit = permit;
-                if let Err(e) = Self::handle_client(stream, addr.to_string(), executor, tls_acceptor).await {
+                if let Err(e) = Self::handle_client(stream, addr.to_string(), executor, tls_acceptor, limits).await {
                     error!("Error handling client {}: {}", addr, e);
                 }
             });
@@ -84,6 +85,7 @@ impl Server {
         addr: String,
         executor: Arc<CommandExecutor>,
         tls_acceptor: Option<TlsAcceptor>,
+        limits: ConnectionLimits,
     ) -> Result<()> {
         let connection = if let Some(acceptor) = tls_acceptor {
             match acceptor.accept(stream).await {
@@ -97,6 +99,6 @@ impl Server {
             Connection::Plain(stream)
         };
 
-        connection.handle(executor, addr).await
+        connection.handle(executor, addr, limits).await
     }
 }

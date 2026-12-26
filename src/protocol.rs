@@ -59,6 +59,7 @@ pub enum Request {
     Echo { message: String },
     FlushDb,
     Info,
+    Backup { name: Option<String> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -173,6 +174,8 @@ impl Request {
             Request::Echo { message } => format!("ECHO {}", message),
             Request::FlushDb => "FLUSHDB".to_string(),
             Request::Info => "INFO".to_string(),
+            Request::Backup { name: Some(name) } => format!("BACKUP {}", name),
+            Request::Backup { name: None } => "BACKUP".to_string(),
         }
     }
 }
@@ -561,6 +564,12 @@ impl Request {
             }
             "FLUSHDB" => Ok(Request::FlushDb),
             "INFO" => Ok(Request::Info),
+            "BACKUP" => {
+                if parts.len() > 2 {
+                    return Err(DiskDBError::Protocol("BACKUP takes at most one argument".to_string()));
+                }
+                Ok(Request::Backup { name: parts.get(1).map(|s| s.to_string()) })
+            }
             
             cmd => Err(DiskDBError::InvalidCommand(cmd.to_string())),
         }

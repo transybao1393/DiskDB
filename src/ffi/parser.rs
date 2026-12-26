@@ -66,6 +66,7 @@ pub enum CommandType {
     Info,
     // Added after the original set; keep in sync with CMD_DECRBY in parser.h
     DecrBy,
+    Backup,
 }
 
 #[repr(C)]
@@ -408,6 +409,9 @@ impl SafeParser {
             },
             CommandType::FlushDb => Request::FlushDb,
             CommandType::Info => Request::Info,
+            CommandType::Backup => Request::Backup {
+                name: if parsed.arg_count > 0 { Some(get_arg(0)) } else { None },
+            },
             CommandType::Unknown => {
                 return Err(DiskDBError::Protocol("Unknown command".into()));
             }

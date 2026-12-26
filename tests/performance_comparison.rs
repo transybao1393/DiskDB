@@ -53,17 +53,20 @@ mod performance_comparison {
 
     async fn test_single_operations(addr: &str, iterations: usize) -> Duration {
         let start = Instant::now();
-        
+
+        // One connection for the whole run: opening one per operation leaves
+        // thousands of sockets in TIME_WAIT and can exhaust local ports.
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (reader, mut stream) = stream.into_split();
+        let mut reader = BufReader::new(reader);
+        let mut response = String::new();
+
         for i in 0..iterations {
-            let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-            let (reader, mut stream) = stream.into_split();
-            
             // SET operation
             let cmd = format!("SET key{} value{}\n", i, i);
             stream.write_all(cmd.as_bytes()).await.unwrap();
-            
-            let mut reader = BufReader::new(reader);
-            let mut response = String::new();
+
+            response.clear();
             reader.read_line(&mut response).await.unwrap();
             
             // GET operation
@@ -119,14 +122,17 @@ mod performance_comparison {
         for client_id in 0..clients {
             let addr = addr.to_string();
             let handle = tokio::spawn(async move {
+                // One connection per client, reused for every operation.
+                let stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
+                let (reader, mut writer) = stream.into_split();
+                let mut reader = BufReader::new(reader);
+                let mut response = String::new();
+
                 for i in 0..iterations_per_client {
-                    let mut stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
-                    
                     let cmd = format!("SET client{}key{} value{}\n", client_id, i, i);
-                    stream.write_all(cmd.as_bytes()).await.unwrap();
-                    
-                    let mut reader = BufReader::new(&mut stream);
-                    let mut response = String::new();
+                    writer.write_all(cmd.as_bytes()).await.unwrap();
+
+                    response.clear();
                     reader.read_line(&mut response).await.unwrap();
                 }
             });
@@ -407,16 +413,18 @@ mod performance_comparison {
     async fn measure_latencies(addr: &str, samples: usize) -> (f64, f64) {
         let mut latencies = Vec::new();
         
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (reader, mut writer) = stream.into_split();
+        let mut reader = BufReader::new(reader);
+        let mut response = String::new();
+
         for _ in 0..samples {
             let start = Instant::now();
-            
-            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-            stream.write_all(b"PING\n").await.unwrap();
-            
-            let mut reader = BufReader::new(&mut stream);
-            let mut response = String::new();
+
+            writer.write_all(b"PING\n").await.unwrap();
+            response.clear();
             reader.read_line(&mut response).await.unwrap();
-            
+
             latencies.push(start.elapsed().as_secs_f64() * 1000.0); // Convert to ms
         }
         

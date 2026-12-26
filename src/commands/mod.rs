@@ -451,6 +451,10 @@ impl CommandExecutor {
                 // For now, return error as this is dangerous
                 Ok(Response::Error("FLUSHDB not implemented for safety".to_string()))
             }
+            Request::Backup { name } => {
+                let path = self.storage.backup(name.as_deref()).await?;
+                Ok(Response::String(Some(path)))
+            }
             Request::Info => {
                 // Return basic server info
                 let info = "# Server\nversion:0.1.0\n# Storage\nengine:rocksdb".to_string();

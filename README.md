@@ -75,7 +75,7 @@ cd DiskDB
 cargo run --release
 ```
 
-The server listens on `0.0.0.0:6380` and stores its data in `./diskdb`. Set `RUST_LOG=info` to see log output.
+The server listens on `127.0.0.1:6380`, so it is reachable only from the same machine, and stores its data in `./diskdb`. Set `DISKDB_BIND=0.0.0.0` to accept connections from other hosts. Set `RUST_LOG=info` to see log output.
 
 ### Try it
 
@@ -105,7 +105,7 @@ There is no published image. Build one locally:
 
 ```bash
 make docker-build     # docker build -t diskdb:0.1.0 .
-make docker-run       # docker run -p 6380:6380 --rm diskdb:0.1.0
+make docker-run       # docker run -p 6380:6380 --rm diskdb:0.1.0 (the image sets DISKDB_BIND=0.0.0.0)
 ```
 
 ### Release tarballs
@@ -120,12 +120,17 @@ DiskDB is configured with environment variables. There is no config file and the
 
 | Variable | Default | Meaning |
 |---|---|---|
+| `DISKDB_BIND` | `127.0.0.1` | IP address to listen on. Use `0.0.0.0` (or `::`) for all interfaces |
 | `DISKDB_PORT` | `6380` | TCP port to listen on |
 | `DISKDB_PATH` | `diskdb` | RocksDB data directory |
+| `DISKDB_BACKUP_PATH` | `<DISKDB_PATH>-backups` | Directory that `BACKUP` writes to |
 | `DISKDB_USE_TLS` | `false` | Set to `true` or `1` to require TLS |
 | `DISKDB_CERT_PATH` | unset | Certificate file; required when TLS is on |
 | `DISKDB_KEY_PATH` | unset | Private key file; required when TLS is on |
 | `DISKDB_MAX_CONNECTIONS` | `1000` | Connections beyond this limit are closed on accept |
+| `DISKDB_MAX_LINE_BYTES` | `1048576` | Longest accepted request line. A longer line gets an error reply and the connection is closed |
+| `DISKDB_IDLE_TIMEOUT` | `0` | Seconds a connection may stay silent before it is closed. `0` means no timeout |
+| `DISKDB_CACHE_MB` | `64` | RocksDB block cache size in megabytes |
 
 For TLS, the certificate file is tried first as a PKCS#12 bundle with an empty password, then as a PEM certificate paired with a PKCS#8 PEM key.
 
@@ -145,7 +150,7 @@ DISKDB_PORT=7000 DISKDB_PATH=/var/lib/diskdb RUST_LOG=info ./target/release/disk
 | JSON | `JSON.SET`, `JSON.GET`, `JSON.DEL` |
 | Streams | `XADD`, `XRANGE` (optional `COUNT n`), `XLEN` |
 | Keys | `TYPE`, `DEL`, `EXISTS` |
-| Server | `PING`, `ECHO`, `INFO` |
+| Server | `PING`, `ECHO`, `INFO`, `BACKUP` |
 
 Notes on behaviour that differs from what the command names suggest:
 
@@ -153,6 +158,7 @@ Notes on behaviour that differs from what the command names suggest:
 - **`HSET`** takes exactly one field and one value per call.
 - **`FLUSHDB`** is recognised but always returns an error. To wipe the database, stop the server and delete the data directory.
 - **`INFO`** returns only the version and the storage engine name, as a four-line reply.
+- **`BACKUP [name]`** writes a consistent snapshot of the whole database to `<backup directory>/<name>` while the server keeps running, and replies with that path. Without a name it uses `backup-<timestamp>`. Names may contain only letters, digits, `-`, `_` and `.`, and an existing backup is never overwritten. A backup is a complete database directory: to restore, stop the server and start it with `DISKDB_PATH` pointing at a copy of the backup. Keep the backup directory on the same filesystem as the data so that unchanged files are hard-linked instead of copied.
 - **Expiry.** There is no `EXPIRE`, `TTL` or `SET ... EX`. Keys live until deleted.
 - Using a command on a key of another type returns a `WRONGTYPE` error, as in Redis.
 
@@ -334,7 +340,7 @@ cargo build --release --features c_parser
 
 ### Optimized server
 
-`diskdb::OptimizedServer` adds pooled buffers, batched replies for pipelined requests (up to 100 commands per write), `TCP_NODELAY` and a 30 second idle read timeout. It is available from the library only. The `diskdb` binary always starts the standard server, so to use the optimized one you need your own `main`:
+`diskdb::OptimizedServer` adds pooled buffers, batched replies for pipelined requests (up to 100 commands per write), `TCP_NODELAY` and a 30 second idle read timeout (`DISKDB_IDLE_TIMEOUT` overrides it). It is available from the library only. The `diskdb` binary always starts the standard server, so to use the optimized one you need your own `main`:
 
 ```rust
 use diskdb::{storage::rocksdb_storage::RocksDBStorage, Config, OptimizedServer};
@@ -408,11 +414,11 @@ See [TESTING_GUIDE.md](TESTING_GUIDE.md) for more detail.
 
 - **No multi-command transactions.** Each command is atomic for its own key, but there is no way to group several commands.
 - **Collections are stored as one value.** Each list, set, hash, sorted set or stream is read and rewritten in full on every change, so the cost of an update grows with the size of the collection.
-- **No authentication.** The server binds to all interfaces. Do not expose it to an untrusted network.
-- **No expiry, replication or backup tooling.**
+- **No authentication.** The server listens only on the loopback interface by default. If you set `DISKDB_BIND` to another address, anyone who can reach the port can read, change and back up all data, so do not expose it to an untrusted network.
+- **No expiry or replication.** Backups are manual: `BACKUP` takes a snapshot, but nothing schedules, rotates or prunes them.
 - **Protocol constraints** on whitespace, newlines and array framing, as described under [Protocol](#protocol).
-- **No limit on line length.** A client can send an arbitrarily long line and the server will buffer it.
-- **RocksDB runs with default options.** No tuning of compression, block cache or bloom filters is applied.
+- **Values are capped by the line limit.** A request line, including the value it carries, may be at most 1 MiB unless `DISKDB_MAX_LINE_BYTES` is raised.
+- **RocksDB tuning is minimal.** LZ4 compression, a 10-bit bloom filter and a configurable block cache are set; write buffers, compaction and durability settings are RocksDB defaults.
 
 ## Roadmap
 

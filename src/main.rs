@@ -1,4 +1,4 @@
-use diskdb::storage::rocksdb_storage::RocksDBStorage;
+use diskdb::storage::rocksdb_storage::{RocksDBStorage, StorageOptions};
 use diskdb::{Config, Result, Server};
 use log::info;
 use std::sync::Arc;
@@ -9,7 +9,10 @@ async fn main() -> Result<()> {
     info!("Starting DiskDB...");
 
     let config = Config::from_env();
-    let storage = Arc::new(RocksDBStorage::new(&config.database_path)?);
+    let storage = Arc::new(RocksDBStorage::with_options(
+        &config.database_path,
+        &StorageOptions::from(&config),
+    )?);
     let server = Server::new(config, storage)?;
 
     server.start().await

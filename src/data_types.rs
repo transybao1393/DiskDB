@@ -26,7 +26,7 @@ fn parse_stream_id(id: &str) -> Option<(u128, u64)> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum DataType {
     String(String),
     List(Vec<String>),
@@ -102,7 +102,7 @@ impl<'de> Deserialize<'de> for DataType {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StreamEntry {
     pub id: String,
     pub timestamp: SystemTime,

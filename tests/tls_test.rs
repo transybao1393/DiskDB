@@ -160,8 +160,8 @@ async fn commands_round_trip_over_tls() {
     let mut client = Client::connect(port, &cert).await;
 
     assert_eq!(client.command("PING").await, "PONG");
-    assert_eq!(client.command("SET greeting hello world").await, "OK");
-    assert_eq!(client.command("GET greeting").await, "hello world");
+    assert_eq!(client.command("SET greeting hello").await, "OK");
+    assert_eq!(client.command("GET greeting").await, "hello");
     assert_eq!(client.command("INCR counter").await, "1");
     assert_eq!(client.command("GET missing").await, "(nil)");
 

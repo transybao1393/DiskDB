@@ -70,7 +70,8 @@ typedef enum {
     CMD_FLUSHDB,
     CMD_INFO,
     // Added after the original set; keep in sync with CommandType in src/ffi/parser.rs
-    CMD_DECRBY
+    CMD_DECRBY,
+    CMD_BACKUP
 } CommandType;
 
 // Parsed request structure - zero allocation

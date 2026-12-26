@@ -1,4 +1,6 @@
 use crate::commands::CommandExecutor;
+use crate::config::ConnectionLimits;
+use crate::connection::{close_after_error, parse_line, read_line_limited, LineRead};
 use crate::error::{Result, DiskDBError};
 use crate::network::buffer_pool::{BufferPool, GLOBAL_BUFFER_POOL};
 use crate::protocol::{Request, Response};
@@ -8,7 +10,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_native_tls::TlsStream;
@@ -66,6 +68,7 @@ impl OptimizedConnection {
         executor: Arc<CommandExecutor>,
         addr: String,
         buffer_pool: Option<Arc<BufferPool>>,
+        limits: ConnectionLimits,
     ) -> Result<()> {
         info!("Optimized connection from: {}", addr);
 
@@ -74,11 +77,11 @@ impl OptimizedConnection {
         let result = match self {
             OptimizedConnection::Plain(stream) => {
                 let (reader, writer) = stream.into_split();
-                Self::serve(reader, writer, &executor, &addr, &pool).await
+                Self::serve(reader, writer, &executor, &addr, &pool, limits).await
             }
             OptimizedConnection::Tls(stream) => {
                 let (reader, writer) = tokio::io::split(stream);
-                Self::serve(reader, writer, &executor, &addr, &pool).await
+                Self::serve(reader, writer, &executor, &addr, &pool, limits).await
             }
         };
 
@@ -98,6 +101,7 @@ impl OptimizedConnection {
         executor: &CommandExecutor,
         addr: &str,
         buffer_pool: &BufferPool,
+        limits: ConnectionLimits,
     ) -> Result<()>
     where
         R: AsyncRead + Unpin,
@@ -106,15 +110,27 @@ impl OptimizedConnection {
         let mut reader = BufReader::with_capacity(64 * 1024, reader);
         let mut pipeline: Vec<Result<Request>> = Vec::with_capacity(MAX_PIPELINE_DEPTH);
         let mut response_buffer = buffer_pool.get(4096).await;
-        let mut line = String::new();
+        let mut line = Vec::new();
+        let idle_timeout = limits.idle_timeout.unwrap_or(READ_TIMEOUT);
+        let mut rejected = false;
 
         loop {
-            line.clear();
-            match timeout(READ_TIMEOUT, reader.read_line(&mut line)).await {
-                Ok(Ok(0)) => break, // Connection closed
-                Ok(Ok(_)) => {
-                    if !line.trim().is_empty() {
-                        pipeline.push(Request::parse(&line));
+            let read = read_line_limited(&mut reader, &mut line, limits.max_line_bytes);
+            match timeout(idle_timeout, read).await {
+                Ok(Ok(LineRead::Eof)) => break,
+                Ok(Ok(LineRead::TooLong)) => {
+                    // Answer what was queued, report the error, then close:
+                    // the rest of the over-long line is unread.
+                    pipeline.push(Err(DiskDBError::Protocol(format!(
+                        "line exceeds {} bytes",
+                        limits.max_line_bytes
+                    ))));
+                    rejected = true;
+                    break;
+                }
+                Ok(Ok(LineRead::Line)) => {
+                    if let Some(request) = parse_line(&line) {
+                        pipeline.push(request);
                     }
 
                     let more_buffered = reader.buffer().contains(&b'\n');
@@ -145,6 +161,10 @@ impl OptimizedConnection {
         if !pipeline.is_empty() {
             Self::process_pipeline(&mut pipeline, executor, response_buffer.as_mut(), &mut writer)
                 .await?;
+        }
+
+        if rejected {
+            close_after_error(&mut reader, &mut writer).await;
         }
 
         Ok(())

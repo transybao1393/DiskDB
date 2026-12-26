@@ -19,6 +19,7 @@ target/
 # DiskDB data directories (anchored so the Python package
 # clients/python/diskdb/ is not ignored)
 /diskdb/
+/diskdb-backups/
 /clients/diskdb/
 data/
 *.db

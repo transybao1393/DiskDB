@@ -248,7 +248,8 @@ mod stress_tests {
         }
         
         let end_memory = get_process_memory_usage();
-        let memory_increase = end_memory - start_memory;
+        // Resident memory can shrink between the two samples.
+        let memory_increase = end_memory.saturating_sub(start_memory);
         
         println!("Parser memory usage test:");
         println!("  Start memory: {} MB", start_memory / 1024 / 1024);
@@ -260,39 +261,35 @@ mod stress_tests {
             "Excessive memory usage: {} MB", memory_increase / 1024 / 1024);
     }
     
-    // Helper function to get process memory usage
+    // Resident memory of this process in bytes, or 0 if it cannot be determined.
     fn get_process_memory_usage() -> usize {
         #[cfg(target_os = "linux")]
         {
-            use std::fs;
-            let status = fs::read_to_string("/proc/self/status").unwrap();
-            for line in status.lines() {
-                if line.starts_with("VmRSS:") {
-                    let parts: Vec<&str> = line.split_whitespace().collect();
-                    if parts.len() >= 2 {
-                        return parts[1].parse::<usize>().unwrap() * 1024;
-                    }
-                }
-            }
+            std::fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|status| {
+                    status
+                        .lines()
+                        .find(|line| line.starts_with("VmRSS:"))
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .and_then(|kb| kb.parse::<usize>().ok())
+                })
+                .map_or(0, |kb| kb * 1024)
         }
-        
+
         #[cfg(target_os = "macos")]
         {
             use std::process::Command;
-            let output = Command::new("ps")
+            Command::new("ps")
                 .args(["-o", "rss=", "-p", &std::process::id().to_string()])
                 .output()
-                .unwrap();
-            let rss_kb = String::from_utf8_lossy(&output.stdout)
-                .trim()
-                .parse::<usize>()
-                .unwrap_or(0);
-            rss_kb * 1024
+                .ok()
+                .and_then(|output| String::from_utf8_lossy(&output.stdout).trim().parse::<usize>().ok())
+                .map_or(0, |kb| kb * 1024)
         }
-        
+
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            // Fallback: return 0 if we can't determine memory usage
             0
         }
     }

@@ -64,6 +64,7 @@ static const CommandInfo commands[] = {
     {"ECHO", CMD_ECHO, 1, 1},
     {"FLUSHDB", CMD_FLUSHDB, 0, 0},
     {"INFO", CMD_INFO, 0, 1},
+    {"BACKUP", CMD_BACKUP, 0, 1},
     {NULL, CMD_UNKNOWN, 0, 0}
 };
 
