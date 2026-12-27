@@ -382,8 +382,9 @@ async fn the_slow_log_keeps_slow_commands_in_the_shapes_of_redis() {
         assert_eq!(c.call(&["SLOWLOG", "GET", "1000"]).await.items().len(), 128, "{}", context);
         let reply = c.call(&["SLOWLOG", "GET", "-1"]).await;
         assert_eq!(reply.items().len(), 128, "{}", context);
-        // The newest entries; a SLOWLOG command may have been slow itself.
-        let newest: Vec<_> = reply.items()[..3].iter().map(slow_entry).collect();
+        // The newest entries. Each of the four SLOWLOG commands since the
+        // last SET may have been slow itself, so the SET is within five.
+        let newest: Vec<_> = reply.items()[..5].iter().map(slow_entry).collect();
         assert!(newest.iter().any(|entry| entry.3 == ["SET", "ring139", "v"]), "{}: {:?}", context, newest);
         let stats = &info(&mut c, Some("stats")).await["Stats"];
         assert_eq!(number(stats, "slowlog_len"), 128, "{}", context);
