@@ -151,7 +151,7 @@ jobs:
       - name: Install redis-py
         run: |
           python3 -m venv .venv
-          .venv/bin/pip install --quiet redis==6.0.1
+          .venv/bin/pip install --quiet redis==8.2.1
 
       # About five minutes: 75 s of load, five SIGKILLs under load, a
       # SIGTERM under load, 6000 short connections beside 30 s of load, a
