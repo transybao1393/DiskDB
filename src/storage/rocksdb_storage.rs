@@ -1605,10 +1605,25 @@ mod tests {
                     assert_eq!(storage.get(&format!("queued:{}", i)).await.unwrap(), Some(string("v")));
                 }
                 // With nothing in progress, writes are inline again.
-                storage.set("after", string("2")).await.unwrap();
-                assert_eq!(probe.queued_write_count(), 8);
+                assert_a_write_is_inline(&storage, &probe, "after").await;
             });
         }
+    }
+
+    /// With no sync in progress a write is applied inline, not queued. In
+    /// `everysec` the background thread's own sync, once a second, may be
+    /// in progress at the moment of any one write and queue it, so this
+    /// asks for one inline write among several.
+    async fn assert_a_write_is_inline(storage: &RocksDBStorage, probe: &WalFlusherProbe, key: &str) {
+        for _ in 0..50 {
+            let queued = probe.queued_write_count();
+            storage.set(key, string("v")).await.unwrap();
+            if probe.queued_write_count() == queued {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("every write to {} was queued although no sync was in progress", key);
     }
 
     /// While the WAL is being synced, a `write` system call to it waits for
@@ -1638,11 +1653,9 @@ mod tests {
             assert_eq!(probe.queued_write_count(), 4);
             drop(second);
 
-            storage.set("after", string("4")).await.unwrap();
-            assert_eq!(probe.queued_write_count(), 4, "{:?}: a write after the sync is inline", sync_mode);
+            assert_a_write_is_inline(&storage, &probe, "after").await;
             storage.flush().await.unwrap();
-            storage.set("after-flush", string("5")).await.unwrap();
-            assert_eq!(probe.queued_write_count(), 4);
+            assert_a_write_is_inline(&storage, &probe, "after-flush").await;
         }
     }
 
