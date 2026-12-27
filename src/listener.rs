@@ -14,6 +14,10 @@ use tokio::net::{TcpListener, TcpStream};
 /// The listeners one server accepts connections on. At least one is present.
 pub(crate) struct Listeners {
     tcp: Option<(TcpListener, SocketAddr)>,
+    /// The listener of the metrics endpoint, until the server that serves
+    /// it takes it, and the address it is bound to.
+    metrics: Option<TcpListener>,
+    metrics_addr: Option<SocketAddr>,
     #[cfg(unix)]
     unix: Option<unix::UnixSocketListener>,
 }
@@ -65,11 +69,39 @@ impl Listeners {
             None => None,
         };
 
+        // Last, so that a metrics port that cannot be had costs nothing
+        // but the listeners above, which are dropped with the error.
+        let (metrics, metrics_addr) = match config.metrics_addr()? {
+            Some(addr) => {
+                let listener = TcpListener::bind(addr).await.map_err(|e| {
+                    crate::error::DiskDBError::Config(format!(
+                        "Cannot listen on {} for the metrics endpoint (DISKDB_METRICS_PORT): {}",
+                        addr, e
+                    ))
+                })?;
+                let addr = listener.local_addr()?;
+                (Some(listener), Some(addr))
+            }
+            None => (None, None),
+        };
+
         Ok(Self {
             tcp,
+            metrics,
+            metrics_addr,
             #[cfg(unix)]
             unix,
         })
+    }
+
+    /// The address the metrics endpoint is bound to, if one is configured.
+    pub(crate) fn metrics_addr(&self) -> Option<SocketAddr> {
+        self.metrics_addr
+    }
+
+    /// The listener of the metrics endpoint, for the one who serves it.
+    pub(crate) fn take_metrics(&mut self) -> Option<TcpListener> {
+        self.metrics.take()
     }
 
     /// The address the TCP listener is bound to, if TCP is enabled.

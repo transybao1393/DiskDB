@@ -1,0 +1,152 @@
+name: Release
+
+# Pushing a tag v<version> builds the Linux binaries and publishes a GitHub
+# release with them. See RELEASING.md.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # Build C code without -march=native so the binary runs on any CPU of the
+  # same architecture.
+  DISKDB_PORTABLE: "1"
+
+jobs:
+  # Stop before building anything if the tag does not match Cargo.toml or
+  # the changelog has no section for the version.
+  verify:
+    name: Check tag and changelog
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - id: version
+        run: |
+          version=$(bash scripts/release/check-version.sh "$GITHUB_REF_NAME")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build linux ${{ matrix.arch }}
+    needs: verify
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang libclang-dev pkg-config libssl-dev openssl
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      # No build cache: a release is built from the tagged source alone.
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Check that the binary starts, answers and stops
+        run: |
+          DISKDB_PORT=6630 DISKDB_PATH="$RUNNER_TEMP/release-check-db" ./target/release/diskdb &
+          server=$!
+          healthy=1
+          for _ in $(seq 1 50); do
+            if DISKDB_PORT=6630 bash scripts/docker/healthcheck.sh 2>/dev/null; then healthy=0; break; fi
+            sleep 0.2
+          done
+          kill -TERM "$server"
+          status=0
+          wait "$server" || status=$?
+          echo "answered PING: $([ "$healthy" = 0 ] && echo yes || echo no); exit status after SIGTERM: $status"
+          if [ "$healthy" != 0 ] || [ "$status" != 0 ]; then exit 1; fi
+          ./target/release/diskdb check --path "$RUNNER_TEMP/release-check-db"
+
+      - name: Package
+        run: bash scripts/release/package.sh target/release/diskdb "diskdb-${VERSION}-linux-${{ matrix.arch }}" dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: [verify, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      # Needed to create the release and upload its files. Nothing else in
+      # this workflow has more than read access.
+      contents: write
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-linux-*
+          path: dist
+          merge-multiple: true
+
+      - name: Check the archives and write SHA256SUMS
+        working-directory: dist
+        run: |
+          ls -l
+          for sum in *.tar.gz.sha256; do sha256sum -c "$sum"; done
+          cat *.tar.gz.sha256 > SHA256SUMS
+          cat SHA256SUMS
+          test "$(wc -l < SHA256SUMS | tr -d ' ')" = 2
+
+      - name: Write the release notes
+        run: |
+          bash scripts/release/changelog-section.sh "$VERSION" > "$RUNNER_TEMP/notes.md"
+          cat >> "$RUNNER_TEMP/notes.md" <<'NOTES'
+
+          ### Binaries
+
+          `diskdb-<version>-linux-x86_64.tar.gz` and `diskdb-<version>-linux-aarch64.tar.gz` are built on Ubuntu 24.04 and link glibc and OpenSSL 3 dynamically: they run on distributions at least that recent (Ubuntu 24.04, Debian 13). Check a download with `sha256sum -c SHA256SUMS --ignore-missing`. For other systems, build from source or use the dockerfile.
+          NOTES
+          cat "$RUNNER_TEMP/notes.md"
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=()
+          case "$VERSION" in
+            *-*) flags+=(--prerelease) ;;
+          esac
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "DiskDB $VERSION" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            "${flags[@]}" \
+            dist/*.tar.gz dist/SHA256SUMS

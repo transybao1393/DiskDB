@@ -56,11 +56,51 @@ pub fn parse_score(text: &str) -> std::result::Result<Option<f64>, DiskDBError> 
 /// non-negative integer, as Redis words it.
 pub const POP_COUNT_OUT_OF_RANGE: &str = "ERR value is out of range, must be positive";
 
+/// The condition of a `SET` with `NX` or `XX`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetCondition {
+    /// `NX`: set only if the key does not exist.
+    IfAbsent,
+    /// `XX`: set only if the key exists.
+    IfExists,
+}
+
+/// What a `SLOWLOG` command asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlowlogAction {
+    /// The newest entries: all of them, or at most `count`.
+    Get { count: Option<usize> },
+    Len,
+    Reset,
+}
+
+/// The text of the error for a `SET` option that needs key expiry.
+pub(crate) fn expiry_option_refused(option: &str) -> String {
+    format!(
+        "ERR SET option {} is not supported: key expiry is not implemented, so a key cannot be given a time to live",
+        option.to_ascii_uppercase()
+    )
+}
+
 #[derive(Debug, Clone)]
 pub enum Request {
     // String operations
     Get { key: String },
     Set { key: String, value: String },
+    /// `SET key value` with `NX` or `XX` and/or `GET` (RESP only; a line's
+    /// value is the rest of the line). The reply is `OK`, or nil when the
+    /// condition kept the value from being set; with `get`, the string the
+    /// key held before, or nil.
+    SetWith { key: String, value: String, condition: Option<SetCondition>, get: bool },
+    /// `SETNX key value`: set only if the key does not exist. 1 or 0.
+    SetNx { key: String, value: String },
+    /// `STRLEN key`: the length of the string in bytes, 0 for a missing key.
+    StrLen { key: String },
+    /// `MGET key [key ...]`: the string at each key, nil where the key is
+    /// missing or holds another type.
+    MGet { keys: Vec<String> },
+    /// `MSET key value [key value ...]`: set every key, in one write.
+    MSet { pairs: Vec<(String, String)> },
     Incr { key: String },
     Decr { key: String },
     IncrBy { key: String, delta: i64 },
@@ -92,7 +132,15 @@ pub enum Request {
     
     // Hash operations
     HSet { key: String, field: String, value: String },
+    /// `HSET key field value field value [...]`: set several fields in one
+    /// write. The reply is the number of fields that were new. The parsers
+    /// produce `HSet` for one pair and this for more.
+    HSetMany { key: String, pairs: Vec<(String, String)> },
     HGet { key: String, field: String },
+    /// `HMGET key field [field ...]`: the value of each field, or nil.
+    HMGet { key: String, fields: Vec<String> },
+    /// `HLEN key`: the number of fields.
+    HLen { key: String },
     HDel { key: String, fields: Vec<String> },
     HGetAll { key: String },
     HExists { key: String, field: String },
@@ -117,7 +165,14 @@ pub enum Request {
     
     // Stream operations
     XAdd { key: String, id: String, fields: Vec<(String, String)> },
+    /// `XRANGE`, answered with one flat array: an ID, its fields and
+    /// values, then the next ID. What the line protocol and embedded callers
+    /// get.
     XRange { key: String, start: String, end: String, count: Option<usize> },
+    /// `XRANGE` as a RESP client gets it, in Redis's shape: an array with
+    /// one `[id, [field, value, ...]]` array per entry.
+    /// [`Request::from_resp_args`] produces this variant.
+    XRangeEntries { key: String, start: String, end: String, count: Option<usize> },
     XLen { key: String },
     
     // Utility operations
@@ -127,7 +182,15 @@ pub enum Request {
     Ping,
     Echo { message: String },
     FlushDb,
+    /// `INFO`: every section.
     Info,
+    /// `INFO section`: one section (`all`, `default` and `everything` give
+    /// every section).
+    InfoSection { section: String },
+    /// `DBSIZE`: the exact number of keys. Walks every key.
+    DbSize,
+    /// `SLOWLOG GET [count]`, `SLOWLOG LEN` or `SLOWLOG RESET`.
+    Slowlog { action: SlowlogAction },
     Backup { name: Option<String> },
     /// Authenticate the connection. Handled by the serve loops, never by the
     /// executor. The password is redacted in `Debug` and `to_string`.
@@ -208,6 +271,49 @@ pub(crate) fn parse_range_count(text: &str) -> Result<usize> {
     Ok(usize::try_from(count.max(0)).unwrap_or(usize::MAX))
 }
 
+/// Receives the arguments of a request one at a time, command name first.
+/// See [`Request::visit_args`].
+pub(crate) trait ArgSink {
+    /// False once the sink keeps no more text: the arguments that remain
+    /// are then reported to [`ArgSink::skipped`] by their number only, so
+    /// that a request with a million values is not walked for a sink that
+    /// keeps the first few.
+    fn wants_text(&self) -> bool {
+        true
+    }
+    /// An argument that is text already.
+    fn text(&mut self, arg: &str);
+    /// An argument that is a number.
+    fn display(&mut self, arg: &dyn fmt::Display) {
+        self.text(&arg.to_string());
+    }
+    /// `count` further arguments that were not passed.
+    fn skipped(&mut self, _count: usize) {}
+}
+
+impl ArgSink for Vec<String> {
+    fn text(&mut self, arg: &str) {
+        self.push(arg.to_string());
+    }
+}
+
+/// The names of the commands, in lower case, as `INFO commandstats` and the
+/// metrics endpoint print them. [`Request::command_id`] indexes this table.
+pub(crate) const COMMAND_NAMES: [&str; COMMAND_COUNT] = [
+    "get", "set", "setnx", "strlen", "mget", "mset", "incr", "decr", "incrby", "decrby", "append",
+    "lpush", "rpush", "lpop", "rpop", "lrange", "llen",
+    "sadd", "srem", "smembers", "sismember", "scard", "sscan",
+    "hset", "hget", "hmget", "hlen", "hdel", "hgetall", "hexists", "hscan",
+    "zadd", "zrem", "zrange", "zscore", "zcard", "zscan",
+    "json.set", "json.get", "json.del",
+    "xadd", "xrange", "xlen",
+    "type", "del", "exists", "dbsize", "ping", "echo", "flushdb", "info", "slowlog", "backup", "auth",
+    "quit", "hello", "select", "client", "command",
+];
+
+/// The number of commands in [`COMMAND_NAMES`].
+pub(crate) const COMMAND_COUNT: usize = 59;
+
 impl Request {
     /// The request as an argument vector, command name first, as a RESP
     /// client sends it. Contains the password of an `AUTH` or `HELLO`
@@ -223,110 +329,322 @@ impl Request {
     }
 
     fn args(&self, reveal_password: bool) -> Vec<String> {
-        let secret = |password: &Password| {
-            if reveal_password { password.expose().to_string() } else { "<redacted>".to_string() }
-        };
-        fn with(head: &[&str], tail: &[String]) -> Vec<String> {
-            head.iter().map(|s| s.to_string()).chain(tail.iter().cloned()).collect()
-        }
-        fn scan_args(name: &str, key: &str, cursor: &str, count: &Option<usize>) -> Vec<String> {
-            let mut args = with(&[name, key, cursor], &[]);
-            if let Some(count) = count {
-                args.push("COUNT".to_string());
-                args.push(count.to_string());
-            }
-            args
-        }
+        let mut args = Vec::new();
+        self.visit_args(reveal_password, &mut args);
+        args
+    }
+
+    /// The command's name in lower case: `get`, `json.set`.
+    pub fn command_name(&self) -> &'static str {
+        COMMAND_NAMES[self.command_id()]
+    }
+
+    /// The index of the command in [`COMMAND_NAMES`]. Requests that are
+    /// forms of one command (`SET` with and without options, the two reply
+    /// shapes of `XRANGE`) share one.
+    pub(crate) fn command_id(&self) -> usize {
         match self {
-            Request::Get { key } => with(&["GET", key], &[]),
-            Request::Set { key, value } => with(&["SET", key, value], &[]),
-            Request::Del { keys } => with(&["DEL"], keys),
-            Request::Exists { keys } => with(&["EXISTS"], keys),
-            Request::Type { key } => with(&["TYPE", key], &[]),
-            Request::Incr { key } => with(&["INCR", key], &[]),
-            Request::Decr { key } => with(&["DECR", key], &[]),
-            Request::IncrBy { key, delta } => with(&["INCRBY", key, &delta.to_string()], &[]),
-            Request::DecrBy { key, delta } => with(&["DECRBY", key, &delta.to_string()], &[]),
-            Request::Append { key, value } => with(&["APPEND", key, value], &[]),
-            Request::LPush { key, values } => with(&["LPUSH", key], values),
-            Request::RPush { key, values } => with(&["RPUSH", key], values),
-            Request::LPop { key, count: None } => with(&["LPOP", key], &[]),
-            Request::RPop { key, count: None } => with(&["RPOP", key], &[]),
-            Request::LPop { key, count: Some(count) } => with(&["LPOP", key, &count.to_string()], &[]),
-            Request::RPop { key, count: Some(count) } => with(&["RPOP", key, &count.to_string()], &[]),
-            Request::LRange { key, start, stop } => {
-                with(&["LRANGE", key, &start.to_string(), &stop.to_string()], &[])
+            Request::Get { .. } => 0,
+            Request::Set { .. } | Request::SetWith { .. } => 1,
+            Request::SetNx { .. } => 2,
+            Request::StrLen { .. } => 3,
+            Request::MGet { .. } => 4,
+            Request::MSet { .. } => 5,
+            Request::Incr { .. } => 6,
+            Request::Decr { .. } => 7,
+            Request::IncrBy { .. } => 8,
+            Request::DecrBy { .. } => 9,
+            Request::Append { .. } => 10,
+            Request::LPush { .. } => 11,
+            Request::RPush { .. } => 12,
+            Request::LPop { .. } => 13,
+            Request::RPop { .. } => 14,
+            Request::LRange { .. } => 15,
+            Request::LLen { .. } => 16,
+            Request::SAdd { .. } => 17,
+            Request::SRem { .. } => 18,
+            Request::SMembers { .. } => 19,
+            Request::SIsMember { .. } => 20,
+            Request::SCard { .. } => 21,
+            Request::SScan { .. } => 22,
+            Request::HSet { .. } | Request::HSetMany { .. } => 23,
+            Request::HGet { .. } => 24,
+            Request::HMGet { .. } => 25,
+            Request::HLen { .. } => 26,
+            Request::HDel { .. } => 27,
+            Request::HGetAll { .. } => 28,
+            Request::HExists { .. } => 29,
+            Request::HScan { .. } => 30,
+            Request::ZAdd { .. } => 31,
+            Request::ZRem { .. } => 32,
+            Request::ZRange { .. } => 33,
+            Request::ZScore { .. } => 34,
+            Request::ZCard { .. } => 35,
+            Request::ZScan { .. } => 36,
+            Request::JsonSet { .. } => 37,
+            Request::JsonGet { .. } => 38,
+            Request::JsonDel { .. } => 39,
+            Request::XAdd { .. } => 40,
+            Request::XRange { .. } | Request::XRangeEntries { .. } => 41,
+            Request::XLen { .. } => 42,
+            Request::Type { .. } => 43,
+            Request::Del { .. } => 44,
+            Request::Exists { .. } => 45,
+            Request::DbSize => 46,
+            Request::Ping => 47,
+            Request::Echo { .. } => 48,
+            Request::FlushDb => 49,
+            Request::Info | Request::InfoSection { .. } => 50,
+            Request::Slowlog { .. } => 51,
+            Request::Backup { .. } => 52,
+            Request::Auth { .. } => 53,
+            Request::Quit => 54,
+            Request::Hello { .. } => 55,
+            Request::Select { .. } => 56,
+            Request::Client { .. } => 57,
+            Request::CommandInfo { .. } => 58,
+        }
+    }
+
+    /// Pass the arguments of the request to `sink`, command name first, as
+    /// a client would write them. Nothing is allocated here; what the sink
+    /// does with an argument is its own business. With `reveal_password`
+    /// false the password of an `AUTH` or `HELLO` request is replaced by
+    /// `<redacted>`.
+    pub(crate) fn visit_args(&self, reveal_password: bool, sink: &mut dyn ArgSink) {
+        fn put(sink: &mut dyn ArgSink, args: &[&str]) {
+            for arg in args {
+                sink.text(arg);
             }
-            Request::LLen { key } => with(&["LLEN", key], &[]),
-            Request::SAdd { key, members } => with(&["SADD", key], members),
-            Request::SRem { key, members } => with(&["SREM", key], members),
-            Request::SMembers { key } => with(&["SMEMBERS", key], &[]),
-            Request::SIsMember { key, member } => with(&["SISMEMBER", key, member], &[]),
-            Request::SCard { key } => with(&["SCARD", key], &[]),
-            Request::HSet { key, field, value } => with(&["HSET", key, field, value], &[]),
-            Request::HGet { key, field } => with(&["HGET", key, field], &[]),
-            Request::HDel { key, fields } => with(&["HDEL", key], fields),
-            Request::HGetAll { key } => with(&["HGETALL", key], &[]),
-            Request::HExists { key, field } => with(&["HEXISTS", key, field], &[]),
-            Request::ZAdd { key, members } => {
-                let pairs: Vec<String> = members.iter()
-                    .flat_map(|(score, member)| [score.to_string(), member.clone()])
-                    .collect();
-                with(&["ZADD", key], &pairs)
-            }
-            Request::ZRem { key, members } => with(&["ZREM", key], members),
-            Request::ZScore { key, member } => with(&["ZSCORE", key, member], &[]),
-            Request::ZRange { key, start, stop, with_scores } => {
-                let mut args = with(&["ZRANGE", key, &start.to_string(), &stop.to_string()], &[]);
-                if *with_scores {
-                    args.push("WITHSCORES".to_string());
+        }
+        fn all(sink: &mut dyn ArgSink, args: &[String]) {
+            for (index, arg) in args.iter().enumerate() {
+                if !sink.wants_text() {
+                    return sink.skipped(args.len() - index);
                 }
-                args
+                sink.text(arg);
             }
-            Request::ZCard { key } => with(&["ZCARD", key], &[]),
-            Request::HScan { key, cursor, count } => scan_args("HSCAN", key, cursor, count),
-            Request::SScan { key, cursor, count } => scan_args("SSCAN", key, cursor, count),
-            Request::ZScan { key, cursor, count } => scan_args("ZSCAN", key, cursor, count),
-            Request::JsonSet { key, path, value } => with(&["JSON.SET", key, path, value], &[]),
-            Request::JsonGet { key, path } => with(&["JSON.GET", key, path], &[]),
-            Request::JsonDel { key, path } => with(&["JSON.DEL", key, path], &[]),
-            Request::XAdd { key, id, fields } => {
-                let pairs: Vec<String> = fields.iter()
-                    .flat_map(|(field, value)| [field.clone(), value.clone()])
-                    .collect();
-                with(&["XADD", key, id], &pairs)
+        }
+        fn pairs(sink: &mut dyn ArgSink, pairs: &[(String, String)]) {
+            for (index, (first, second)) in pairs.iter().enumerate() {
+                if !sink.wants_text() {
+                    return sink.skipped((pairs.len() - index) * 2);
+                }
+                sink.text(first);
+                sink.text(second);
             }
-            Request::XRange { key, start, end, count } => {
-                let mut args = with(&["XRANGE", key, start, end], &[]);
+        }
+        fn counted(sink: &mut dyn ArgSink, count: &Option<usize>) {
+            if let Some(count) = count {
+                sink.text("COUNT");
+                sink.display(count);
+            }
+        }
+        let secret = |password: &Password, sink: &mut dyn ArgSink| {
+            sink.text(if reveal_password { password.expose() } else { "<redacted>" });
+        };
+        match self {
+            Request::Get { key } => put(sink, &["GET", key]),
+            Request::Set { key, value } => put(sink, &["SET", key, value]),
+            Request::SetWith { key, value, condition, get } => {
+                put(sink, &["SET", key, value]);
+                match condition {
+                    Some(SetCondition::IfAbsent) => sink.text("NX"),
+                    Some(SetCondition::IfExists) => sink.text("XX"),
+                    None => {}
+                }
+                if *get {
+                    sink.text("GET");
+                }
+            }
+            Request::SetNx { key, value } => put(sink, &["SETNX", key, value]),
+            Request::StrLen { key } => put(sink, &["STRLEN", key]),
+            Request::MGet { keys } => {
+                sink.text("MGET");
+                all(sink, keys);
+            }
+            Request::MSet { pairs: key_values } => {
+                sink.text("MSET");
+                pairs(sink, key_values);
+            }
+            Request::Del { keys } => {
+                sink.text("DEL");
+                all(sink, keys);
+            }
+            Request::Exists { keys } => {
+                sink.text("EXISTS");
+                all(sink, keys);
+            }
+            Request::Type { key } => put(sink, &["TYPE", key]),
+            Request::Incr { key } => put(sink, &["INCR", key]),
+            Request::Decr { key } => put(sink, &["DECR", key]),
+            Request::IncrBy { key, delta } => {
+                put(sink, &["INCRBY", key]);
+                sink.display(delta);
+            }
+            Request::DecrBy { key, delta } => {
+                put(sink, &["DECRBY", key]);
+                sink.display(delta);
+            }
+            Request::Append { key, value } => put(sink, &["APPEND", key, value]),
+            Request::LPush { key, values } => {
+                put(sink, &["LPUSH", key]);
+                all(sink, values);
+            }
+            Request::RPush { key, values } => {
+                put(sink, &["RPUSH", key]);
+                all(sink, values);
+            }
+            Request::LPop { key, count } => {
+                put(sink, &["LPOP", key]);
                 if let Some(count) = count {
-                    args.push("COUNT".to_string());
-                    args.push(count.to_string());
+                    sink.display(count);
                 }
-                args
             }
-            Request::XLen { key } => with(&["XLEN", key], &[]),
-            Request::Ping => with(&["PING"], &[]),
-            Request::Echo { message } => with(&["ECHO", message], &[]),
-            Request::FlushDb => with(&["FLUSHDB"], &[]),
-            Request::Info => with(&["INFO"], &[]),
-            Request::Backup { name: Some(name) } => with(&["BACKUP", name], &[]),
-            Request::Backup { name: None } => with(&["BACKUP"], &[]),
-            Request::Auth { username: Some(username), password } => with(&["AUTH", username, &secret(password)], &[]),
-            Request::Auth { username: None, password } => with(&["AUTH", &secret(password)], &[]),
-            Request::Quit => with(&["QUIT"], &[]),
+            Request::RPop { key, count } => {
+                put(sink, &["RPOP", key]);
+                if let Some(count) = count {
+                    sink.display(count);
+                }
+            }
+            Request::LRange { key, start, stop } => {
+                put(sink, &["LRANGE", key]);
+                sink.display(start);
+                sink.display(stop);
+            }
+            Request::LLen { key } => put(sink, &["LLEN", key]),
+            Request::SAdd { key, members } => {
+                put(sink, &["SADD", key]);
+                all(sink, members);
+            }
+            Request::SRem { key, members } => {
+                put(sink, &["SREM", key]);
+                all(sink, members);
+            }
+            Request::SMembers { key } => put(sink, &["SMEMBERS", key]),
+            Request::SIsMember { key, member } => put(sink, &["SISMEMBER", key, member]),
+            Request::SCard { key } => put(sink, &["SCARD", key]),
+            Request::HSet { key, field, value } => put(sink, &["HSET", key, field, value]),
+            Request::HSetMany { key, pairs: field_values } => {
+                put(sink, &["HSET", key]);
+                pairs(sink, field_values);
+            }
+            Request::HGet { key, field } => put(sink, &["HGET", key, field]),
+            Request::HMGet { key, fields } => {
+                put(sink, &["HMGET", key]);
+                all(sink, fields);
+            }
+            Request::HLen { key } => put(sink, &["HLEN", key]),
+            Request::HDel { key, fields } => {
+                put(sink, &["HDEL", key]);
+                all(sink, fields);
+            }
+            Request::HGetAll { key } => put(sink, &["HGETALL", key]),
+            Request::HExists { key, field } => put(sink, &["HEXISTS", key, field]),
+            Request::ZAdd { key, members } => {
+                put(sink, &["ZADD", key]);
+                for (index, (score, member)) in members.iter().enumerate() {
+                    if !sink.wants_text() {
+                        sink.skipped((members.len() - index) * 2);
+                        break;
+                    }
+                    sink.display(score);
+                    sink.text(member);
+                }
+            }
+            Request::ZRem { key, members } => {
+                put(sink, &["ZREM", key]);
+                all(sink, members);
+            }
+            Request::ZScore { key, member } => put(sink, &["ZSCORE", key, member]),
+            Request::ZRange { key, start, stop, with_scores } => {
+                put(sink, &["ZRANGE", key]);
+                sink.display(start);
+                sink.display(stop);
+                if *with_scores {
+                    sink.text("WITHSCORES");
+                }
+            }
+            Request::ZCard { key } => put(sink, &["ZCARD", key]),
+            Request::HScan { key, cursor, count } => {
+                put(sink, &["HSCAN", key, cursor]);
+                counted(sink, count);
+            }
+            Request::SScan { key, cursor, count } => {
+                put(sink, &["SSCAN", key, cursor]);
+                counted(sink, count);
+            }
+            Request::ZScan { key, cursor, count } => {
+                put(sink, &["ZSCAN", key, cursor]);
+                counted(sink, count);
+            }
+            Request::JsonSet { key, path, value } => put(sink, &["JSON.SET", key, path, value]),
+            Request::JsonGet { key, path } => put(sink, &["JSON.GET", key, path]),
+            Request::JsonDel { key, path } => put(sink, &["JSON.DEL", key, path]),
+            Request::XAdd { key, id, fields } => {
+                put(sink, &["XADD", key, id]);
+                pairs(sink, fields);
+            }
+            Request::XRange { key, start, end, count } | Request::XRangeEntries { key, start, end, count } => {
+                put(sink, &["XRANGE", key, start, end]);
+                counted(sink, count);
+            }
+            Request::XLen { key } => put(sink, &["XLEN", key]),
+            Request::Ping => sink.text("PING"),
+            Request::Echo { message } => put(sink, &["ECHO", message]),
+            Request::FlushDb => sink.text("FLUSHDB"),
+            Request::Info => sink.text("INFO"),
+            Request::InfoSection { section } => put(sink, &["INFO", section]),
+            Request::DbSize => sink.text("DBSIZE"),
+            Request::Slowlog { action } => {
+                sink.text("SLOWLOG");
+                match action {
+                    SlowlogAction::Get { count } => {
+                        sink.text("GET");
+                        if let Some(count) = count {
+                            sink.display(count);
+                        }
+                    }
+                    SlowlogAction::Len => sink.text("LEN"),
+                    SlowlogAction::Reset => sink.text("RESET"),
+                }
+            }
+            Request::Backup { name } => {
+                sink.text("BACKUP");
+                if let Some(name) = name {
+                    sink.text(name);
+                }
+            }
+            Request::Auth { username, password } => {
+                sink.text("AUTH");
+                if let Some(username) = username {
+                    sink.text(username);
+                }
+                secret(password, sink);
+            }
+            Request::Quit => sink.text("QUIT"),
             Request::Hello { version, auth } => {
-                let mut args = with(&["HELLO"], &[]);
+                sink.text("HELLO");
                 if version.is_some() || auth.is_some() {
-                    args.push(version.unwrap_or(2).to_string());
+                    sink.display(&version.unwrap_or(2));
                 }
                 if let Some((username, password)) = auth {
-                    args.extend(["AUTH".to_string(), username.clone(), secret(password)]);
+                    put(sink, &["AUTH", username]);
+                    secret(password, sink);
                 }
-                args
             }
-            Request::Select { db } => with(&["SELECT", &db.to_string()], &[]),
-            Request::Client { subcommand, args } => with(&["CLIENT", subcommand], args),
-            Request::CommandInfo { args } => with(&["COMMAND"], args),
+            Request::Select { db } => {
+                sink.text("SELECT");
+                sink.display(db);
+            }
+            Request::Client { subcommand, args } => {
+                put(sink, &["CLIENT", subcommand]);
+                all(sink, args);
+            }
+            Request::CommandInfo { args } => {
+                sink.text("COMMAND");
+                all(sink, args);
+            }
         }
     }
 }
@@ -354,8 +672,10 @@ impl Request {
     /// Parse a line-protocol request: split it on whitespace and hand the
     /// arguments to [`Request::from_args`].
     ///
-    /// The value of `SET`, `APPEND`, `ECHO` and `JSON.SET` is the rest of
-    /// the line, re-joined with single spaces.
+    /// The value of `SET`, `SETNX`, `APPEND`, `ECHO` and `JSON.SET` is the
+    /// rest of the line, re-joined with single spaces. A line therefore has
+    /// no room for the options of `SET` (`NX`, `XX`, `GET`): they would be
+    /// part of the value. They are available over RESP.
     pub fn parse_rust(input: &str) -> Result<Self> {
         let parts: Vec<&str> = input.split_whitespace().collect();
         let Some(name) = parts.first() else {
@@ -365,7 +685,7 @@ impl Request {
         let name = name.to_uppercase();
         // How many leading tokens stay separate arguments.
         let separate = match name.as_str() {
-            "SET" | "APPEND" => 2,
+            "SET" | "SETNX" | "APPEND" => 2,
             "ECHO" => 1,
             "JSON.SET" => 3,
             // The line protocol has always ignored what follows PING.
@@ -392,8 +712,13 @@ impl Request {
             })?);
         }
         let name: String = parts.first().map(|name| name.chars().take(64).collect()).unwrap_or_default();
-        Self::from_args(parts).map_err(|e| match e {
+        let request = Self::from_args(parts).map_err(|e| match e {
             DiskDBError::InvalidCommand(_) => DiskDBError::Command(format!("ERR unknown command '{}'", name)),
+            other => other,
+        })?;
+        Ok(match request {
+            // A RESP client gets the entries in Redis's nested shape.
+            Request::XRange { key, start, end, count } => Request::XRangeEntries { key, start, end, count },
             other => other,
         })
     }
@@ -435,11 +760,62 @@ impl Request {
                 if parts.len() < 3 {
                     return Err(DiskDBError::Protocol("SET requires at least two arguments".to_string()));
                 }
-                let value = last(&mut parts, 2, "SET")?;
-                Ok(Request::Set { 
-                    key: take(&mut parts, 1), 
-                    value 
-                })
+                if parts.len() == 3 {
+                    return Ok(Request::Set { key: take(&mut parts, 1), value: take(&mut parts, 2) });
+                }
+                // Options. Only a RESP request gets here with any: the
+                // value of a line is the rest of the line.
+                let mut condition = None;
+                let mut get = false;
+                for option in &parts[3..] {
+                    let wanted = match option.to_ascii_uppercase().as_str() {
+                        "NX" => SetCondition::IfAbsent,
+                        "XX" => SetCondition::IfExists,
+                        "GET" => {
+                            get = true;
+                            continue;
+                        }
+                        "EX" | "PX" | "EXAT" | "PXAT" | "KEEPTTL" => {
+                            return Err(DiskDBError::Command(expiry_option_refused(option)));
+                        }
+                        _ => return Err(DiskDBError::Command("ERR syntax error".to_string())),
+                    };
+                    if condition.is_some_and(|chosen| chosen != wanted) {
+                        return Err(DiskDBError::Command("ERR syntax error".to_string()));
+                    }
+                    condition = Some(wanted);
+                }
+                Ok(Request::SetWith { key: take(&mut parts, 1), value: take(&mut parts, 2), condition, get })
+            }
+            "SETNX" => {
+                if parts.len() < 3 {
+                    return Err(DiskDBError::Protocol("SETNX requires exactly two arguments".to_string()));
+                }
+                let value = last(&mut parts, 2, "SETNX")?;
+                Ok(Request::SetNx { key: take(&mut parts, 1), value })
+            }
+            "STRLEN" => {
+                if parts.len() != 2 {
+                    return Err(DiskDBError::Protocol("STRLEN requires exactly one argument".to_string()));
+                }
+                Ok(Request::StrLen { key: take(&mut parts, 1) })
+            }
+            "MGET" => {
+                if parts.len() < 2 {
+                    return Err(DiskDBError::Protocol("MGET requires at least one key".to_string()));
+                }
+                Ok(Request::MGet { keys: parts.drain(1..).collect() })
+            }
+            "MSET" => {
+                if parts.len() < 3 || !(parts.len() - 1).is_multiple_of(2) {
+                    return Err(DiskDBError::Protocol("MSET requires key/value pairs".to_string()));
+                }
+                let mut pairs = Vec::with_capacity((parts.len() - 1) / 2);
+                let mut rest = parts.drain(1..);
+                while let (Some(key), Some(value)) = (rest.next(), rest.next()) {
+                    pairs.push((key, value));
+                }
+                Ok(Request::MSet { pairs })
             }
             "INCR" => {
                 if parts.len() != 2 {
@@ -571,14 +947,35 @@ impl Request {
             
             // Hash operations
             "HSET" => {
-                if parts.len() != 4 {
-                    return Err(DiskDBError::Protocol("HSET requires exactly three arguments".to_string()));
+                if parts.len() < 4 || !(parts.len() - 2).is_multiple_of(2) {
+                    return Err(DiskDBError::Protocol("HSET requires a key and field/value pairs".to_string()));
                 }
-                Ok(Request::HSet {
-                    key: take(&mut parts, 1),
-                    field: take(&mut parts, 2),
-                    value: take(&mut parts, 3),
-                })
+                if parts.len() == 4 {
+                    return Ok(Request::HSet {
+                        key: take(&mut parts, 1),
+                        field: take(&mut parts, 2),
+                        value: take(&mut parts, 3),
+                    });
+                }
+                let key = take(&mut parts, 1);
+                let mut pairs = Vec::with_capacity((parts.len() - 2) / 2);
+                let mut rest = parts.drain(2..);
+                while let (Some(field), Some(value)) = (rest.next(), rest.next()) {
+                    pairs.push((field, value));
+                }
+                Ok(Request::HSetMany { key, pairs })
+            }
+            "HMGET" => {
+                if parts.len() < 3 {
+                    return Err(DiskDBError::Protocol("HMGET requires a key and at least one field".to_string()));
+                }
+                Ok(Request::HMGet { key: take(&mut parts, 1), fields: parts.drain(2..).collect() })
+            }
+            "HLEN" => {
+                if parts.len() != 2 {
+                    return Err(DiskDBError::Protocol("HLEN requires exactly one argument".to_string()));
+                }
+                Ok(Request::HLen { key: take(&mut parts, 1) })
             }
             "HGET" => {
                 if parts.len() != 3 {
@@ -816,7 +1213,38 @@ impl Request {
                 Ok(Request::Echo { message: last(&mut parts, 1, "ECHO")? })
             }
             "FLUSHDB" => Ok(Request::FlushDb),
-            "INFO" => Ok(Request::Info),
+            "INFO" => match parts.len() {
+                1 => Ok(Request::Info),
+                2 => Ok(Request::InfoSection { section: take(&mut parts, 1) }),
+                _ => Err(DiskDBError::Protocol("INFO takes at most one section".to_string())),
+            },
+            "DBSIZE" => {
+                if parts.len() != 1 {
+                    return Err(DiskDBError::Protocol("DBSIZE takes no arguments".to_string()));
+                }
+                Ok(Request::DbSize)
+            }
+            "SLOWLOG" => {
+                let subcommand = parts.get(1).map(|name| name.to_ascii_uppercase());
+                let action = match (subcommand.as_deref(), parts.len()) {
+                    // As in Redis, the ten newest unless a count is given.
+                    (Some("GET"), 2) => SlowlogAction::Get { count: Some(10) },
+                    // As in Redis, a negative count means every entry.
+                    (Some("GET"), 3) => match parse_integer(&parts[2]) {
+                        Some(count) if count < 0 => SlowlogAction::Get { count: None },
+                        Some(count) => SlowlogAction::Get { count: Some(usize::try_from(count).unwrap_or(usize::MAX)) },
+                        None => return Err(DiskDBError::Protocol("Invalid count".to_string())),
+                    },
+                    (Some("LEN"), 2) => SlowlogAction::Len,
+                    (Some("RESET"), 2) => SlowlogAction::Reset,
+                    _ => {
+                        return Err(DiskDBError::Protocol(
+                            "SLOWLOG requires GET [count], LEN or RESET".to_string(),
+                        ))
+                    }
+                };
+                Ok(Request::Slowlog { action })
+            }
             "BACKUP" => {
                 if parts.len() > 2 {
                     return Err(DiskDBError::Protocol("BACKUP takes at most one argument".to_string()));

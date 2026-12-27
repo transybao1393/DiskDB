@@ -37,7 +37,8 @@ static const CommandInfo commands[] = {
     {"SMEMBERS", CMD_SMEMBERS, 1, 1},
     {"SCARD", CMD_SCARD, 1, 1},
     // Hash operations
-    {"HSET", CMD_HSET, 3, 3},
+    // HSET key field value [field value ...]; Rust checks the pairs
+    {"HSET", CMD_HSET, 3, MAX_ARGS},
     {"HGET", CMD_HGET, 2, 2},
     {"HDEL", CMD_HDEL, 2, MAX_ARGS},
     {"HGETALL", CMD_HGETALL, 1, 1},
@@ -67,6 +68,7 @@ static const CommandInfo commands[] = {
     {"BACKUP", CMD_BACKUP, 0, 1},
     // AUTH <password> or AUTH <username> <password>
     {"AUTH", CMD_AUTH, 1, 2},
+    {"SETNX", CMD_SETNX, 2, 2},
     {NULL, CMD_UNKNOWN, 0, 0}
 };
 

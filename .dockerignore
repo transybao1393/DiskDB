@@ -1,5 +1,18 @@
-target
-Dockerfile
-.dockerignore
-.git
-.gitignore
+# The build context holds only what the dockerfile copies. Everything else
+# (target/, .git, builds/, data directories, clients, docs) stays out, so
+# the context is small and a change to those files does not invalidate the
+# build cache.
+*
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!src
+!benches
+!scripts
+!LICENSE
+
+# Never from inside the directories above.
+**/target
+**/__pycache__
+**/*.pyc
+**/.DS_Store

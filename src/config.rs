@@ -231,6 +231,16 @@ pub struct Config {
     pub protected_mode: bool,
     pub max_connections: usize,
     pub thread_pool_size: usize,
+    /// A command that takes at least this many milliseconds is logged as a
+    /// warning and kept in the slow log (`SLOWLOG GET`). 0 turns the slow
+    /// log off. Defaults to [`DEFAULT_SLOWLOG_MS`](crate::metrics::DEFAULT_SLOWLOG_MS).
+    pub slowlog_ms: u64,
+    /// Serve metrics in the Prometheus text format over plain HTTP on this
+    /// port of `bind_address` (`GET /metrics`). `None`, the default, serves
+    /// none. 0 lets the operating system pick a free port, which
+    /// `BoundServer::metrics_addr` reports. The endpoint asks for no
+    /// password and serves numbers and command names only.
+    pub metrics_port: Option<u16>,
 }
 
 impl Config {
@@ -243,7 +253,8 @@ impl Config {
     /// An empty value counts as unset for every variable. Fails if a
     /// numeric variable (`DISKDB_PORT`, `DISKDB_MAX_CONNECTIONS`,
     /// `DISKDB_MAX_LINE_BYTES`, `DISKDB_MAX_REQUEST_BYTES`,
-    /// `DISKDB_IDLE_TIMEOUT`, `DISKDB_SHUTDOWN_TIMEOUT`, `DISKDB_CACHE_MB`)
+    /// `DISKDB_IDLE_TIMEOUT`, `DISKDB_SHUTDOWN_TIMEOUT`, `DISKDB_CACHE_MB`,
+    /// `DISKDB_SLOWLOG_MS`, `DISKDB_METRICS_PORT`)
     /// is not a number in its range, if `DISKDB_USE_TLS` is not a true/false
     /// value, if `DISKDB_SYNC` is set to a value that is not a sync mode, if
     /// `DISKDB_WAL_RECOVERY` is not `point-in-time` or `strict`, if
@@ -409,6 +420,14 @@ impl Config {
                 at_least_one("DISKDB_MAX_CONNECTIONS", connections, "a number of connections of at least 1")?;
         }
 
+        if let Some(ms) = env_number("DISKDB_SLOWLOG_MS", "a whole number of milliseconds, 0 to turn the slow log off")? {
+            config.slowlog_ms = ms;
+        }
+
+        if let Some(port) = env_number("DISKDB_METRICS_PORT", "a port number from 0 to 65535")? {
+            config.metrics_port = Some(port);
+        }
+
         config.password = password_from_env()?;
 
         if let Ok(mode) = std::env::var("DISKDB_PROTECTED_MODE") {
@@ -455,6 +474,12 @@ impl Config {
         }
         if let Some(password) = &self.password {
             password.validate()?;
+        }
+        if self.tcp_enabled && self.server_port != 0 && self.metrics_port == Some(self.server_port) {
+            return Err(DiskDBError::Config(format!(
+                "The metrics port (DISKDB_METRICS_PORT) and the server port (DISKDB_PORT) are both {}: they must differ",
+                self.server_port
+            )));
         }
         if self.protected_mode && self.password.is_none() {
             if let Some(ip) = self.remote_tcp_address() {
@@ -512,6 +537,15 @@ impl Config {
         Ok(SocketAddr::new(ip, self.server_port))
     }
 
+    /// The socket address of the metrics endpoint, if one is configured:
+    /// `metrics_port` on `bind_address`.
+    pub fn metrics_addr(&self) -> Result<Option<SocketAddr>> {
+        let Some(port) = self.metrics_port else {
+            return Ok(None);
+        };
+        Ok(Some(SocketAddr::new(self.listen_addr()?.ip(), port)))
+    }
+
     /// How long a shutdown waits for open connections before aborting them.
     pub fn shutdown_timeout(&self) -> Duration {
         Duration::from_secs(self.shutdown_timeout_secs)
@@ -557,6 +591,8 @@ impl Default for Config {
             protected_mode: true,
             max_connections: 1000,
             thread_pool_size: num_cpus::get(),
+            slowlog_ms: crate::metrics::DEFAULT_SLOWLOG_MS,
+            metrics_port: None,
         }
     }
 }

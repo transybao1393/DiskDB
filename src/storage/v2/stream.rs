@@ -168,7 +168,27 @@ impl V2Engine {
         Ok(changes.into_outcome(Response::String(Some(new_id))))
     }
 
-    pub(super) fn xrange(&self, key: &str, start: &str, end: &str, count: Option<usize>, now: u64) -> Result<Outcome> {
+    /// `XRANGE`. With `nested` false the reply is one flat array: an ID,
+    /// its fields and values, the next ID. With `nested` true it is
+    /// Redis's shape: one `[id, [field, value, ...]]` array per entry.
+    pub(super) fn xrange(
+        &self,
+        key: &str,
+        start: &str,
+        end: &str,
+        count: Option<usize>,
+        nested: bool,
+        now: u64,
+    ) -> Result<Outcome> {
+        /// Add one entry to the reply in the shape asked for.
+        fn push_entry(reply: &mut Vec<Response>, nested: bool, id: Response, mut fields: Vec<Response>) {
+            if nested {
+                reply.push(Response::Array(vec![id, Response::Array(fields)]));
+            } else {
+                reply.push(id);
+                reply.append(&mut fields);
+            }
+        }
         let record = self.read(key)?;
         let state = State::of(key, record.as_deref(), now)?;
         let Some(stored) = state.stored::<StreamBody>(key, ValueType::Stream)? else {
@@ -199,11 +219,12 @@ impl V2Engine {
                         break;
                     }
                     let fields = inline::decode_fields(value).map_err(|e| keys::corrupt(key, e))?;
-                    reply.push(Response::String(Some(id.to_string())));
+                    let mut texts = Vec::with_capacity(fields.len() * 2);
                     for (field, value) in fields {
-                        reply.push(bulk(key, field)?);
-                        reply.push(bulk(key, value)?);
+                        texts.push(bulk(key, field)?);
+                        texts.push(bulk(key, value)?);
                     }
+                    push_entry(&mut reply, nested, Response::String(Some(id.to_string())), texts);
                     wanted -= 1;
                     scan.next();
                 }
@@ -229,11 +250,12 @@ impl V2Engine {
             })
             .take(count.unwrap_or(usize::MAX));
         for (_, entry) in selected {
-            reply.push(bulk(key, entry.id)?);
+            let mut texts = Vec::with_capacity(entry.fields.len() * 2);
             for (field, value) in &entry.fields {
-                reply.push(bulk(key, field)?);
-                reply.push(bulk(key, value)?);
+                texts.push(bulk(key, field)?);
+                texts.push(bulk(key, value)?);
             }
+            push_entry(&mut reply, nested, bulk(key, entry.id)?, texts);
         }
         Ok(Outcome::reply(Response::Array(reply)))
     }

@@ -11,8 +11,8 @@
 
 <p align="center">
   <a href="https://github.com/transybao1393/DiskDB/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/transybao1393/DiskDB/actions/workflows/ci.yml/badge.svg?branch=main"></a>
-  <img alt="Version 0.1.0" src="https://img.shields.io/badge/version-0.1.0-1e1b4b">
-  <img alt="Status: experimental" src="https://img.shields.io/badge/status-experimental-b45309">
+  <img alt="Version 3.0.0" src="https://img.shields.io/badge/version-3.0.0-1e1b4b">
+  <img alt="Status: pre-production" src="https://img.shields.io/badge/status-pre--production-b45309">
   <img alt="Rust 2021 edition" src="https://img.shields.io/badge/rust-2021_edition-1e1b4b?logo=rust&logoColor=white">
   <img alt="Storage: RocksDB" src="https://img.shields.io/badge/storage-RocksDB-1e1b4b">
   <img alt="Default port 6380" src="https://img.shields.io/badge/port-6380-1e1b4b">
@@ -23,7 +23,7 @@
 
 DiskDB stores every write on disk and speaks a simple line-based text protocol over TCP. The mark is a disk cut into layers: the levels of the LSM tree that RocksDB keeps underneath, with the newest writes on top.
 
-> **Status: experimental (v0.1.0).** DiskDB is a learning and prototyping project. It is not a drop-in Redis replacement and has not been hardened for production. Read [Limitations](#limitations) before relying on it.
+> **Status: pre-production (v3.0.0, not yet released).** DiskDB is a single-node server with password authentication, TLS, durability modes, online backups, graceful shutdown and metrics, and CI runs its tests, a soak test and a Docker smoke test on Linux x86_64 and aarch64. It has no production use behind it yet, and it has no replication: one machine holds the only copy of the data apart from the backups you take. It is not a drop-in Redis replacement. Read [Limitations](#limitations) before relying on it.
 
 ## Contents
 
@@ -31,6 +31,7 @@ DiskDB stores every write on disk and speaks a simple line-based text protocol o
 - [Quick start](#quick-start)
 - [Configuration](#configuration)
 - [Commands](#commands)
+- [Observability](#observability)
 - [Protocol](#protocol)
 - [Clients](#clients)
 - [Embedded use](#embedded-use)
@@ -46,11 +47,11 @@ DiskDB stores every write on disk and speaks a simple line-based text protocol o
 ## What it is
 
 - **Persistent by default.** Every write goes straight to RocksDB, so data survives a restart without any snapshot or append-only-file setup.
-- **Redis-style commands.** About 40 commands across strings, lists, sets, hashes, sorted sets, JSON documents and streams.
+- **Redis-style commands.** Nearly 60 commands across strings, lists, sets, hashes, sorted sets, JSON documents and streams.
 - **Two wire protocols on one port.** A plain-text protocol, one command per line, that you can type into `nc` or `telnet`; and the Redis protocol (RESP2), which carries values with spaces and line breaks and frames every reply. See [Protocol](#protocol).
-- **Small codebase.** Roughly 5,000 lines of Rust, plus an optional C parser and memory pool behind feature flags.
+- **One codebase you can read.** Roughly 25,000 lines of Rust including the tests that sit beside the code, plus an optional C parser and memory pool behind feature flags.
 
-DiskDB accepts the Redis wire protocol, version 2 (RESP2), but it is not a drop-in replacement for Redis: it implements about 40 commands, some of them with fewer options or a different reply shape than Redis, and values must be valid UTF-8. `redis-cli` and `redis-py` connect and run the commands listed under [Commands](#commands); see [Redis clients](#redis-clients) for what was tested and what does not work.
+DiskDB accepts the Redis wire protocol, version 2 (RESP2), but it is not a drop-in replacement for Redis: it implements nearly 60 commands, some of them with fewer options or a different reply shape than Redis, and values must be valid UTF-8. `redis-cli` and `redis-py` connect and run the commands listed under [Commands](#commands); see [Redis clients](#redis-clients) for what was tested and what does not work.
 
 ## Quick start
 
@@ -114,18 +115,33 @@ GET missing
 There is no published image. Build one locally:
 
 ```bash
-make docker-build                  # docker build -t diskdb:0.1.0 .
+docker build -f dockerfile -t diskdb .
 export DISKDB_PASSWORD='choose-a-password'
-make docker-run                    # docker run -p 6380:6380 -e DISKDB_PASSWORD --rm diskdb:0.1.0
+docker run -d --name diskdb -p 127.0.0.1:6380:6380 -e DISKDB_PASSWORD -v diskdb-data:/data diskdb
 ```
 
-The image sets `DISKDB_BIND=0.0.0.0` so that the published port is reachable, which makes a password mandatory: without `DISKDB_PASSWORD` (or `DISKDB_PASSWORD_FILE` pointing at a mounted secret) the container exits at once with a protected-mode error. The image contains no default password. `-e DISKDB_PASSWORD` with no value passes the variable from your shell, so the password does not appear in the command line. Clients then start with `AUTH <password>`; see [Authentication](#authentication).
+`make docker-build` and `make docker-run` run the same two commands.
 
-### Release tarballs
+The image listens on all interfaces inside the container (`DISKDB_BIND=0.0.0.0`) so that the published port is reachable, which makes a password mandatory: without `DISKDB_PASSWORD` (or `DISKDB_PASSWORD_FILE` pointing at a mounted secret) the container exits at once with status 2 and a protected-mode error. The image contains no default password. `-e DISKDB_PASSWORD` with no value passes the variable from your shell, so the password does not appear in the command line. Clients then start with `AUTH <password>`; see [Authentication](#authentication). Without TLS the password crosses the network in clear text: publish the port to the host's loopback address as above, or to trusted networks only.
 
-`make release-macos-arm`, `make release-macos-intel`, `make release-linux-x64` and `make release-linux-arm` build a binary for one target and package it under `builds/`. A macOS Apple Silicon tarball is checked in at `builds/diskdb-0.1.0-macos-aarch64.tar.gz`.
+- **Data** lives in the volume `/data`: the database in `/data/db`, backups written by `BACKUP` in `/data/backups`. The server runs as the unprivileged user `diskdb` (uid 10001); a host directory mounted at `/data` must be writable by that uid (`chown 10001:10001 <dir>`).
+- **Stopping.** `docker stop` sends `SIGTERM`; the server finishes running commands, syncs and exits with status 0, within `DISKDB_SHUTDOWN_TIMEOUT` (5 s) plus the flush. See [Shutdown](#shutdown).
+- **Health.** The image has a health check that sends `PING` to the server's port; it needs no password.
+- **Metrics.** The image declares (`EXPOSE`) only port 6380, and the [metrics endpoint](#metrics-endpoint) is off unless `DISKDB_METRICS_PORT` is set. To use it, set the variable and publish that port too: add `-e DISKDB_METRICS_PORT=9121 -p 127.0.0.1:9121:9121` to `docker run`. The endpoint asks for no password, so publish it to the loopback address or to the network your Prometheus is on, not to the world.
+- **Offline tools.** Arguments go to the binary. Stop the server container first:
 
-Linux binaries for x86_64 and aarch64 are built by the [CI workflow](.github/workflows/ci.yml) on every push to `main` and attached to the workflow run as artifacts. Set `DISKDB_PORTABLE=1` when building a binary to run on another machine; without it the C code is compiled with `-march=native`.
+  ```bash
+  docker run --rm -v diskdb-data:/data diskdb check
+  docker run --rm -v diskdb-data:/data diskdb migrate --to 1
+  ```
+
+The image is built and smoke-tested on x86_64 and aarch64 by the [CI workflow](.github/workflows/ci.yml) (`scripts/docker/smoke-test.sh`). To build on Debian 12 instead of 13, add `--build-arg DEBIAN_RELEASE=bookworm`.
+
+### Releases
+
+Starting with version 3.0.0, which is not released yet, Linux binaries for x86_64 and aarch64 are attached to each [GitHub release](https://github.com/transybao1393/DiskDB/releases) as `diskdb-<version>-linux-<arch>.tar.gz`, with a `SHA256SUMS` file (`sha256sum -c SHA256SUMS --ignore-missing`). They are built on Ubuntu 24.04 and link glibc and OpenSSL 3 dynamically, so they need a distribution at least that recent (Ubuntu 24.04, Debian 13); elsewhere, build from source or use the Docker image. Until 3.0.0 is out, build from source. What changed in each release, and what to do before upgrading, is in [CHANGELOG.md](CHANGELOG.md); how releases are made is in [RELEASING.md](RELEASING.md).
+
+`make release-macos-arm`, `make release-macos-intel`, `make release-linux-x64` and `make release-linux-arm` build a binary for one target locally and package it under `builds/`. Set `DISKDB_PORTABLE=1` when building a binary to run on another machine; without it the C code is compiled with `-march=native`.
 
 ## Configuration
 
@@ -156,6 +172,8 @@ DiskDB is configured with environment variables. There is no config file and the
 | `DISKDB_STORAGE_FORMAT` | `2` | Storage format a database that does not exist yet is created in: `2` or `1`. It has no effect on an existing database, which keeps its format. See [Storage format version](#storage-format-version). Any other value stops the server at startup |
 | `DISKDB_FORMAT2_TUNING` | `on` | Set to `off` to open a format-2 database without its index and read settings. See [Storage format version](#storage-format-version). Any value that is not on/off stops the server at startup |
 | `DISKDB_SHUTDOWN_TIMEOUT` | `5` | Whole seconds a shutdown waits for open connections to finish before aborting them. See [Shutdown](#shutdown) |
+| `DISKDB_SLOWLOG_MS` | `10` | A command that takes at least this many milliseconds is kept in the slow log and written to the log as a warning. `0` turns the slow log off. See [Observability](#observability). Anything that is not a whole number of at least 0 stops the server at startup |
+| `DISKDB_METRICS_PORT` | unset | TCP port of the Prometheus metrics endpoint, on the address `DISKDB_BIND` names. Unset means no endpoint. `0` lets the operating system pick a port, which the server reports in a `listening metrics` line. It must differ from `DISKDB_PORT`, and a port that cannot be listened on stops the server at startup, as does anything that is not a number from 0 to 65535. The endpoint asks for no password; see [Observability](#observability) |
 
 For TLS, the certificate file is tried first as a PKCS#12 bundle with an empty password, then as a PEM certificate paired with a PKCS#8 PEM key.
 
@@ -320,30 +338,34 @@ Exit status: `0` success (also when the database already is in the format asked 
 
 From a program, the same functions are `diskdb::storage::migrate::migrate(path, &MigrateOptions::to(2))` and `check_database(path)`. `MigrateOptions` also carries the inline thresholds a format-2 copy is written with (`inline_max_entries`, `inline_max_bytes`), which the command line leaves at their defaults. The lock that guards a database against a running server belongs to the process, so a program must drop its own `Database` or `RocksDBStorage` for that path before it calls `migrate`; a database open in the same process is not detected.
 
+## Commands
 
 | Type | Commands |
 |---|---|
-| Strings | `SET`, `GET`, `INCR`, `DECR`, `INCRBY`, `DECRBY`, `APPEND` |
+| Strings | `SET` (optional `NX`, `XX`, `GET` over RESP), `SETNX`, `GET`, `MSET`, `MGET`, `STRLEN`, `INCR`, `DECR`, `INCRBY`, `DECRBY`, `APPEND` |
 | Lists | `LPUSH`, `RPUSH`, `LPOP`, `RPOP` (optional count), `LRANGE`, `LLEN` |
 | Sets | `SADD`, `SREM`, `SISMEMBER`, `SMEMBERS`, `SCARD`, `SSCAN` (optional `COUNT n`) |
-| Hashes | `HSET`, `HGET`, `HDEL`, `HGETALL`, `HEXISTS`, `HSCAN` (optional `COUNT n`) |
+| Hashes | `HSET` (one or more fields), `HGET`, `HMGET`, `HDEL`, `HGETALL`, `HLEN`, `HEXISTS`, `HSCAN` (optional `COUNT n`) |
 | Sorted sets | `ZADD`, `ZREM`, `ZRANGE` (optional `WITHSCORES`), `ZSCORE`, `ZCARD`, `ZSCAN` (optional `COUNT n`) |
 | JSON | `JSON.SET`, `JSON.GET`, `JSON.DEL` |
 | Streams | `XADD`, `XRANGE` (optional `COUNT n`), `XLEN` |
-| Keys | `TYPE`, `DEL`, `EXISTS` |
-| Server | `PING`, `ECHO`, `INFO`, `BACKUP`, `AUTH` |
+| Keys | `TYPE`, `DEL`, `EXISTS`, `DBSIZE` |
+| Server | `PING`, `ECHO`, `INFO` (optional section), `SLOWLOG`, `BACKUP`, `AUTH` |
 | Connection set-up | `HELLO`, `QUIT`, `SELECT`, `CLIENT`, `COMMAND` |
 
 Notes on behaviour that differs from what the command names suggest:
 
 - **JSON paths.** Only the root path (`$` or `.`) works. `JSON.GET doc $.name` returns an error; fetch the whole document and pick the field in your application.
-- **`HSET`** takes exactly one field and one value per call.
+- **`HSET key field value [field value ...]`** sets any number of fields in one write and replies with how many of them are new. A field given twice counts once and keeps its last value. **`HMGET key field [field ...]`** replies with one value or nil per field asked for, in that order, and with all nils for a missing key. **`HLEN`** is the number of fields. In storage format 2, `HSET` and `HMGET` on a hash stored per element read only the fields they name, and `HLEN` reads the count from the header.
+- **`SET key value [NX | XX] [GET]`**, over RESP. `NX` sets the key only if it does not exist and `XX` only if it does; when the condition does not hold nothing is written and the reply is nil. `GET` makes the reply the old value (nil if there was none) whether or not the key was set, and is `WRONGTYPE`, with nothing written, when the key holds another type. The options that give a key a time to live (`EX`, `PX`, `EXAT`, `PXAT`, `KEEPTTL`) are refused with `ERR SET option EX is not supported: key expiry is not implemented, so a key cannot be given a time to live`, and nothing is set; anything else after the value is `ERR syntax error`. In the line protocol `SET` has no options: everything after the key is the value, so the line `SET k v NX` stores `v NX` (a build with the `c_parser` feature takes a one-token value only and refuses that line). **`SETNX key value`** replies `1` if it set the key and `0` if the key existed, in both protocols.
+- **`MSET key value [key value ...]`** sets every key in one write: after a crash either all of them are there or none. It replaces values of any type, as `SET` does, and a key named twice gets its last value. If any key is refused (a reserved name), none is set. **`MGET key [key ...]`** replies with one value or nil per key; a key that holds another type is nil, not an error. In the line protocol the values of `MSET` are single tokens. **`STRLEN`** is the length of a string in bytes, `0` for a missing key.
+- **`DBSIZE`** is the exact number of keys. It walks every key (without reading the elements of large collections in format 2), so its cost grows with the number of keys: 0.26 seconds for 2.2 million small strings in a release build on an Apple Silicon laptop. For a number that costs nothing, read `rocksdb_estimated_keys` in the `storage` section of `INFO`, which is RocksDB's estimate and counts records, not keys.
 - **Integers** are read by the Redis rule, both as arguments (`INCRBY`, `DECRBY`, the indexes of `LRANGE` and `ZRANGE`, every `COUNT`, the count of `LPOP` and `RPOP`, `SELECT`, the version of `HELLO`) and as the stored value that `INCR`, `DECR`, `INCRBY` and `DECRBY` count from: an optional `-`, then digits with no leading zero, within the signed 64-bit range. `+5`, `05`, `-0`, ` 5` and `5.0` are not integers.
-- **`LPOP key [count]`** and **`RPOP key [count]`**. Without a count the reply is one item, or nil. With a count it is an array of up to `count` items in the order they were popped (`RPOP` gives the last item first), an empty array for a count of 0, and nil when the key does not exist. A count that is not a non-negative integer is `ERR value is out of range, must be positive`. In storage format 2 a pop from a list stored per element reads and deletes only the items it returns.
+- **`LPOP key [count]`** and **`RPOP key [count]`**. Without a count the reply is one item, or nil. With a count it is an array of up to `count` items in the order they were popped (`RPOP` gives the last item first), an empty array for a count of 0, and nil when the key does not exist (over RESP the nil array `*-1`, as in Redis). A count that is not a non-negative integer is `ERR value is out of range, must be positive`. In storage format 2 a pop from a list stored per element reads and deletes only the items it returns.
 - **`ZADD` scores** are decimal numbers, or `inf`, `+inf`, `-inf`, `infinity` in any letter case. A number too large for a double (`1e400`), one too small to tell from zero (`1e-400`) and `nan` are refused with `ERR value is not a valid float`; other text is `Protocol error: Invalid score`. A score of `-0` is stored as `0`. A sorted set written by an earlier version may still hold `-0`, which reads back as `-0` and sorts before `0` until the member is written again.
 - **Stream entries keep their fields as written.** `XADD` stores the field-value pairs in the order given, and a field given twice is stored twice; `XRANGE` returns them that way, in both storage formats.
 - **`FLUSHDB`** is recognised but always returns an error. To wipe the database, stop the server and delete the data directory.
-- **`INFO`** returns only the version and the storage engine name, as a four-line reply.
+- **`INFO [section]`** reports on the server in the format of Redis, and **`SLOWLOG GET [count]`**, **`SLOWLOG LEN`** and **`SLOWLOG RESET`** read and clear the log of slow commands. See [Observability](#observability).
 - **`BACKUP [name]`** writes a consistent snapshot of the whole database to `<backup directory>/<name>` while the server keeps running, and replies with that path. Without a name it uses `backup-<timestamp in milliseconds>`, with `-2`, `-3`, ... appended when a backup of the same millisecond exists. Names may contain only letters, digits, `-`, `_` and `.`, may not start with `.` or end in `.tmp`, and an existing backup is never overwritten: `BACKUP` with the name of one replies `Backup '<name>' already exists`. Backups are taken one at a time. Requests that arrive together wait for each other, so of several for the same name exactly one succeeds, and several without a name each get their own. A backup that fails leaves no directory behind. A backup is a complete database directory: to restore, stop the server and start it with `DISKDB_PATH` pointing at a copy of the backup. Keep the backup directory on the same filesystem as the data so that unchanged files are hard-linked instead of copied.
 - **`AUTH <password>`** or **`AUTH default <password>`** authenticates the connection when the server has a password. See [Authentication](#authentication).
 - **Connection set-up commands** exist so that Redis clients can connect. `HELLO` (no version, or version 2) replies with the server name `diskdb`, the version and `proto 2`; any other version gets a `NOPROTO` error. `QUIT` replies `OK` and closes the connection. `SELECT 0` succeeds and any other database is an error. `CLIENT SETNAME` and `CLIENT SETINFO` reply `OK` and store nothing, `CLIENT GETNAME` replies nil and `CLIENT ID` replies `0`. `COMMAND` and `COMMAND DOCS` reply with an empty array, and `COMMAND COUNT` with `0`.
@@ -354,7 +376,7 @@ Notes on behaviour that differs from what the command names suggest:
   - `<ms>-<seq>`, or `<ms>` alone, which means `<ms>-0`. It must be greater than the stream's last ID.
 
   The reply is the ID in the form `<ms>-<seq>`. Leading zeros and a leading `+` on either number are accepted and dropped, as in Redis (`007-01` is stored as `7-1`). Errors: `ERR The ID specified in XADD is equal or smaller than the target stream top item`; `ERR The ID specified in XADD must be greater than 0-0`; `ERR Invalid stream ID specified as stream command argument` for anything else (including spaces and the `(` prefix of Redis's exclusive ranges); and `ERR The stream has exhausted the last possible ID, unable to add more items` once a stream holds `18446744073709551615-18446744073709551615`. The ID is checked before the key, so a bad ID is reported even if the key holds another type.
-- **`XRANGE key start end [COUNT n]`** returns the entries from `start` to `end`, both inclusive, in ascending ID order. A `COUNT` of 0 or below returns no entries. A bound is `-` (the lowest ID), `+` (the greatest), `<ms>-<seq>`, or `<ms>` alone, which as a start means `<ms>-0` and as an end the whole millisecond. Any other bound is the invalid-ID error, whether or not the key exists. The reply is one flat array (an ID, its fields and values, then the next ID), not the nested arrays Redis sends.
+- **`XRANGE key start end [COUNT n]`** returns the entries from `start` to `end`, both inclusive, in ascending ID order. A `COUNT` of 0 or below returns no entries. A bound is `-` (the lowest ID), `+` (the greatest), `<ms>-<seq>`, or `<ms>` alone, which as a start means `<ms>-0` and as an end the whole millisecond. Any other bound is the invalid-ID error, whether or not the key exists. Over RESP the reply is the one Redis sends: an array with one `[id, [field, value, ...]]` array per entry. A line-protocol request prints the same items one per line: an ID, its fields and values, then the next ID.
 - **Streams written by earlier versions** may hold IDs that are not `<ms>-<seq>`, or that are out of order, because `XADD` used to store any text as an ID. They stay as they are on disk and remain readable. `XLEN` counts every entry. `XRANGE key - +` returns every entry: first the entries whose ID does not parse, in the order they were added, then the others in ascending numeric order, each with the ID text it was stored with. With any other bounds only entries whose ID parses are returned. For `XADD`, the last ID of such a stream is the greatest ID that parses among its entries, or `0-0` if none does.
 - **`HSCAN key cursor [COUNT n]`**, **`SSCAN key cursor [COUNT n]`** and **`ZSCAN key cursor [COUNT n]`** read a hash, set or sorted set a part at a time. Start with the cursor `0`; each reply carries the cursor for the next call, and the cursor `0` in a reply means the walk is finished.
   - **Reply.** A two-element array, as in Redis: the next cursor as a string, then an array of the elements. `HSCAN` returns fields and values alternating, `SSCAN` members, `ZSCAN` members and scores alternating, the score printed as `ZSCORE` prints it. A key that does not exist gives the cursor `0` and an empty array; a key of another type is a `WRONGTYPE` error. In the line protocol the cursor is the first line and each item follows on a line of its own; when there are no items the second line is `(empty array)`.
@@ -366,10 +388,80 @@ Notes on behaviour that differs from what the command names suggest:
   - **Cost.** In storage format 2, a call on a collection stored per element reads only the `COUNT` elements it returns and one more, whatever the size of the collection. In storage format 1, and for a small format-2 collection stored in one record, every call reads the whole collection to find its `COUNT` elements, so a full walk of a large format-1 collection costs far more than one `HGETALL`, `SMEMBERS` or `ZRANGE` (measured: 5 to 15 seconds against 5 to 27 milliseconds for 100,000 elements with `COUNT 100`, where format 2 takes 13 to 19 milliseconds for the same walk); there the commands bound the size of a reply, not the work, and a large `COUNT` is the better choice.
 - **`DEL`** counts each key once: `DEL a a` replies `1` when `a` existed. **`EXISTS`** counts every mention, as in Redis: `EXISTS a a` replies `2`.
 - **`ZADD`** refuses a NaN score with `ERR value is not a valid float` and adds nothing. `inf` and `-inf` are accepted. A sorted set in a format-1 database that already holds a NaN score, stored by an earlier version through the embedded API, stays readable; the score prints as `NaN`. A format-2 database cannot hold one.
-- **Expiry.** There is no `EXPIRE`, `TTL` or `SET ... EX`. Keys live until deleted. `SET` takes a key and a value and no options.
+- **Expiry.** There is no `EXPIRE`, `TTL` or `SET ... EX`. Keys live until deleted. `SET` refuses the options that would set a time to live rather than ignore them.
 - Using a command on a key of another type returns a `WRONGTYPE` error, as in Redis.
 
-Not implemented: `MGET`/`MSET`, `KEYS`/`SCAN`, `RENAME`, set algebra (`SINTER`, `SUNION`, `SDIFF`), `ZRANK`/`ZREVRANGE`, pub/sub, transactions, Lua scripting, ACL users, multiple databases, replication and clustering.
+Not implemented: `KEYS`/`SCAN`, `RENAME`, set algebra (`SINTER`, `SUNION`, `SDIFF`), `ZRANK`/`ZREVRANGE`, pub/sub, transactions, Lua scripting, ACL users, multiple databases, replication and clustering.
+
+## Observability
+
+Three things show what the server is doing: the `INFO` command, the slow log, and an optional metrics endpoint for Prometheus. All three read the same counters, which both servers and an embedded `Database` keep for every command. Counting costs two clock reads, a short summary of the arguments for the slow log and a few atomic additions per command, with no lock; see [Performance](#performance) for the measured cost.
+
+### INFO
+
+`INFO` replies with one bulk string of `# Section` titles and `name:value` lines that end in `\r\n`, as Redis does, so `redis-cli info` and `redis-py`'s `info()` read it. `INFO <section>` (in any letter case) replies with that section only; `all`, `default` and `everything` mean every section, `keyspace` is the storage section, and a name that is no section gets an empty reply.
+
+| Section | What it holds |
+|---|---|
+| `server` | `server:diskdb`, `version`, `os`, `process_id`, `uptime_in_seconds`, `uptime_in_days`, `engine`, `storage_format`, `sync_mode`, `tcp_port`, `bind_address`, `unix_socket`, `tls`, `metrics_port` (0 when there is none) |
+| `clients` | `connected_clients`, `maxclients` (`DISKDB_MAX_CONNECTIONS`), `rejected_connections` (closed on accept at the limit) |
+| `memory` | `used_memory_rss` and `used_memory_rss_human`: the resident memory of the process, on Linux and macOS (0 elsewhere). It includes the RocksDB block cache and memtables |
+| `persistence` | `sync_mode`; with `everysec`, `wal_last_sync_time` (Unix seconds), `wal_seconds_since_last_sync`, `wal_unsynced_writes` (1 when a write is waiting for the next sync), `wal_syncs`, `wal_sync_failures`; `last_backup_status` (`none`, `ok` or `failed`), `last_backup_time`, `backup_in_progress`, `backups_completed`, `backups_failed` |
+| `stats` | `total_connections_received`, `total_commands_processed`, `total_error_replies`, `rejected_connections`, `instantaneous_ops_per_sec`, `latency_p50_usec`, `latency_p99_usec`, `latency_p999_usec`, `slowlog_threshold_ms`, `slowlog_len`, `slow_commands` |
+| `commandstats` | One `cmdstat_<command>:calls=...,usec=...,usec_per_call=...,rejected_calls=0,failed_calls=...` line for every command called at least once |
+| `storage` | `engine`, then what RocksDB reports about itself: `rocksdb_estimated_keys`, `rocksdb_live_data_bytes`, `rocksdb_sst_files_bytes`, `rocksdb_live_sst_files_bytes`, `rocksdb_memtable_bytes`, `rocksdb_block_cache_bytes`, `rocksdb_pending_compaction_bytes`, `rocksdb_running_compactions`, `rocksdb_running_flushes`, `rocksdb_level0_files`, `rocksdb_write_stopped`, `rocksdb_delayed_write_rate`, `rocksdb_background_errors` |
+
+How to read some of them:
+
+- **Times are measured in the executor**, from the moment a parsed command is handed over until its reply is ready. That includes waiting for another command on the same key and for the disk, and excludes reading the request from the socket and writing the reply. Under many concurrent writers `usec_per_call` therefore shows queueing, not only work.
+- **The latency percentiles** cover every command since the server started and come from a histogram whose buckets double in width, so a percentile is the upper edge of its bucket: read `latency_p99_usec:512` as "99% took at most about half a millisecond".
+- **`instantaneous_ops_per_sec`** is the average rate since the previous time it was read (by `INFO` or a scrape), over at least 0.9 seconds.
+- **`failed_calls`** counts commands that replied with an error (`WRONGTYPE`, a value that is not an integer). A request that never became a command (an unknown command, a wrong number of arguments, a refused request before `AUTH`) is counted only in `total_error_replies`. Requests the line protocol answers with `ERROR:` are counted the same way.
+- **`AUTH`, `HELLO` and `QUIT`** are counted in `commandstats` but not timed, so they are not in the latency percentiles. The forms of one command share a line: `SET` with options is `cmdstat_set`, `HSET` with several fields `cmdstat_hset`. `PING message` over RESP is counted as `echo`.
+- **`rocksdb_estimated_keys`** counts records, and an estimate at that: in storage format 2 every entry of a large collection is a record. `DBSIZE` is the exact number of keys.
+- **`rocksdb_write_stopped:1`** or a `rocksdb_delayed_write_rate` above 0 means RocksDB is holding writes back because compaction cannot keep up; a rising `rocksdb_pending_compaction_bytes` comes first. `rocksdb_background_errors` above 0 means a flush or compaction failed: check the disk and the log.
+- With a password set, `INFO` and `SLOWLOG` need `AUTH` like any other command.
+
+Counters start at zero when the process starts and are not stored.
+
+### Slow log
+
+A command that takes at least `DISKDB_SLOWLOG_MS` milliseconds (default 10; `0` turns the slow log off) is kept in memory in a ring of the 128 most recent slow commands, and written to the log at warning level:
+
+```
+WARN diskdb::metrics] Slow command: SADD huge member-0 member-1 ... (299994 more arguments) took 50.898 ms (DISKDB_SLOWLOG_MS=10)
+```
+
+- **`SLOWLOG GET [count]`** replies with the newest entries first, 10 unless a count is given; a negative count means all of them. Each entry is the six-element array of Redis: a number that rises by one with every slow command, the Unix time in seconds when the command started, its duration in microseconds, the command and its arguments, and two empty strings where Redis puts the client's address and name, which DiskDB does not record.
+- **`SLOWLOG LEN`** is the number of entries held and **`SLOWLOG RESET`** removes them.
+- **Arguments are shortened**: at most 8 are kept, each cut to 64 bytes with a note of how much was left out, so one entry is a few hundred bytes however large the command was. Keys and the start of values are in there; anyone who may read the slow log or the server log sees them.
+- **Passwords are never recorded.** The arguments of `AUTH` and of `HELLO ... AUTH` are replaced before they reach the slow log or the log line.
+- The duration is the one described under `INFO`. A slow entry usually means a large collection in storage format 1 (every change rewrites the whole value), a large `DBSIZE`, `SMEMBERS` or `HGETALL`, or a disk that stalled on a sync.
+
+### Metrics endpoint
+
+With `DISKDB_METRICS_PORT` set, the server answers `GET /metrics` on that port, on the address `DISKDB_BIND` names, in the Prometheus text format. Unset, which is the default, there is no endpoint.
+
+```bash
+DISKDB_METRICS_PORT=9121 ./target/release/diskdb
+curl http://127.0.0.1:9121/metrics
+```
+
+```yaml
+scrape_configs:
+  - job_name: diskdb
+    static_configs:
+      - targets: ["127.0.0.1:9121"]
+```
+
+The samples are the numbers of `INFO` under names that start with `diskdb_`: `diskdb_command_calls_total{cmd="set"}`, `diskdb_command_seconds_total`, `diskdb_command_errors_total`, the histogram `diskdb_command_duration_seconds`, `diskdb_connected_clients`, `diskdb_connections_received_total`, `diskdb_connections_rejected_total`, `diskdb_commands_processed_total`, `diskdb_error_replies_total`, `diskdb_slow_commands_total`, `diskdb_process_resident_memory_bytes`, `diskdb_wal_last_sync_timestamp_seconds`, `diskdb_wal_unsynced_writes`, `diskdb_last_backup_timestamp_seconds`, `diskdb_last_backup_success`, one gauge per RocksDB number (`diskdb_rocksdb_pending_compaction_bytes`, ...), and `diskdb_info` with the version, storage format and sync mode as labels.
+
+- **The endpoint asks for no password and does not use TLS**, even when the server does, because Prometheus has to be able to scrape it. It serves numbers and command names only: no key, value, field or member, no slow-log entry, no password and no path. What it does show to anyone who can reach the port is how busy the server is, which commands are used, how much data there is and the version. With `DISKDB_BIND=0.0.0.0` the endpoint is on every interface too: keep the port behind a firewall, or leave the endpoint off.
+- It speaks only as much HTTP as a scrape needs: `GET` and `HEAD` of `/metrics`, one request per connection, at most 16 connections at a time, a request of at most 8 KiB that must arrive within 5 seconds. Any other path is 404 and any other method 405.
+- The Unix socket has no metrics endpoint; with `DISKDB_TCP=off` the endpoint is still served over TCP when the port is set.
+- A program that embeds DiskDB reads the same numbers from `db.executor().metrics()`; `Metrics::prometheus` and `Metrics::info` give the texts.
+
+Useful alerts: `diskdb_rocksdb_write_stopped == 1`, `diskdb_rocksdb_background_errors > 0`, `time() - diskdb_wal_last_sync_timestamp_seconds > 5` while `diskdb_wal_unsynced_writes == 1`, `diskdb_last_backup_success == 0`, `diskdb_connected_clients` close to `diskdb_max_clients`, and a rising `rate(diskdb_slow_commands_total[5m])`.
 
 ## Protocol
 
@@ -524,7 +616,7 @@ For a server with a [password](#authentication), pass it as `DiskDB(password="..
 
 `db.xadd()` takes the fields as a dictionary or as a list of `(field, value)` tuples; the list form can name a field twice. Each entry `db.xrange()` returns is `{"id": ..., "fields": {...}, "pairs": [...]}`: `pairs` is the list of `(field, value)` tuples exactly as stored, and `fields` is the same as a dictionary, which keeps only the last value of a repeated field. (`pairs` is new; code that compared a whole entry with a two-key dictionary needs the third key.)
 
-`db.xrange()` splits the flat list the server sends into entries by position: after an entry's ID, items are read in pairs as a field name and its value, and an item in a field-name position starts the next entry when it is an ID (`<ms>-<seq>`) greater than the current entry's ID. Values are never inspected, so they may contain anything. Two cases are misread: a field whose name is itself an ID greater than its entry's ID, and streams written by earlier versions with IDs that are not `<ms>-<seq>`.
+`db.xrange()` reads the reply as the server sends it, one `[id, [field, value, ...]]` array per entry, so nothing is guessed from what a field name or value looks like. Against a server from before that reply changed (see [Behaviour changes](#behaviour-changes)), which sends one flat list, the client still splits it by position: after an entry's ID, items are read in pairs as a field name and its value, and an item in a field-name position starts the next entry when it is an ID (`<ms>-<seq>`) greater than the current entry's ID. With such a server two cases are misread: a field whose name is itself an ID greater than its entry's ID, and streams with IDs that are not `<ms>-<seq>`. A client older than this one cannot read `xrange()` replies from this server: update the two together.
 
 More examples are in [`clients/python/examples.py`](clients/python/examples.py).
 
@@ -555,13 +647,12 @@ The crate exposes `diskdb::OptimizedClient`, an async client with a connection p
 Clients written for Redis can connect, because the server speaks RESP2 and answers the commands they send while setting up a connection (`HELLO`, `AUTH`, `SELECT 0`, `CLIENT SETNAME`, `CLIENT SETINFO`, `COMMAND DOCS`). What was tested, on macOS against a release build:
 
 - **`redis-cli` 8.0.2**, one command per invocation, commands piped to its standard input, and over the Unix socket (`-s`): `PING`, strings with spaces and line breaks, lists, sets, hashes, sorted sets, streams, `TYPE`, error replies, and a password given with `-a` or `--user default --pass`. `redis-cli -3` prints that `HELLO 3` failed and carries on in RESP2. `redis-cli -n 1` prints that `SELECT` failed.
-- **`redis-py` 8.2.1** with `decode_responses=True`, over TCP and the Unix socket, with no password, with `password=` and with `username="default", password=`: the same command families, a non-transactional pipeline of 403 commands, `info()`, and the mapping of `WRONGTYPE`, wrong-password and missing-password errors to its exception types. By default this version asks for RESP3, is refused, warns once and falls back to RESP2; pass `protocol=2` to avoid the warning. With `protocol=3` set explicitly it fails with the `NOPROTO` error.
+- **`redis-py` 8.2.1** with `decode_responses=True`, over TCP and the Unix socket, with no password, with `password=` and with `username="default", password=`: the same command families, a non-transactional pipeline of 403 commands, `info()` and `info(section)`, `slowlog_get()`, `slowlog_len()` and `slowlog_reset()`, `xrange()`, `hset(mapping=...)` alone and in a pipeline, `hmget()`, `hlen()`, `mget()`, `mset()`, `setnx()`, `strlen()`, `dbsize()`, `set()` with `nx=`, `xx=` and `get=`, `lpop()` with a count on a missing key, and the mapping of `WRONGTYPE`, wrong-password and missing-password errors to its exception types. By default this version asks for RESP3, is refused, warns once and falls back to RESP2; pass `protocol=2` to avoid the warning. With `protocol=3` set explicitly it fails with the `NOPROTO` error.
 
 No other client was tested. What does not work with them:
 
-- **Commands DiskDB does not have**, which reply `-ERR unknown command`: among them `EXPIRE` and `TTL`, `MGET`/`MSET`, `KEYS`/`SCAN`, pub/sub, and `MULTI`/`EXEC`. In `redis-py`, `pipeline()` uses `MULTI`/`EXEC` unless it is called with `transaction=False`.
-- **Options DiskDB does not have**: `SET` with `EX`, `NX` and the like, and `HSET` with more than one field and value (`redis-py`'s `hset(mapping=...)` with several entries) are errors.
-- **`XRANGE`** replies with a flat array instead of nested ones, so `redis-py`'s `xrange()` fails while parsing the reply (`IndexError`), and so does `execute_command("XRANGE", ...)`, which applies the same parser. Switch the parser off for the client with `r.set_response_callback("XRANGE", lambda reply, **options: reply)`; both calls then return the flat list. `xadd()` with `*`, an explicit ID or `<ms>-*`, and `xlen()`, work as in Redis.
+- **Commands DiskDB does not have**, which reply `-ERR unknown command`: among them `EXPIRE`, `TTL` and `SETEX`, `KEYS`/`SCAN`, pub/sub, and `MULTI`/`EXEC`. In `redis-py`, `pipeline()` uses `MULTI`/`EXEC` unless it is called with `transaction=False`.
+- **Options DiskDB does not have**: `SET` with `EX`, `PX`, `EXAT`, `PXAT` or `KEEPTTL` (`redis-py`'s `set(..., ex=10)`) is an error that says key expiry is not implemented, and the key is not set. `XADD` options such as `MAXLEN`, and `MATCH` on the scan commands, are errors too.
 - **Binary values.** A value that is not valid UTF-8 is refused. `redis-cli --pipe` applies the commands it is given, but then waits for the reply to an `ECHO` of random bytes that DiskDB refuses, so it reports an error and exits only after its 30-second timeout.
 - **JSON commands** go through `execute_command("JSON.SET", key, "$", text)`; RedisJSON client helpers were not tested, and only the root path works.
 
@@ -652,7 +743,7 @@ cargo test --release --test embedded_bench -- --ignored --nocapture
 | Wire protocol | RESP2 and RESP3 | RESP2 and a line-based text protocol |
 | Values | Binary-safe | UTF-8 text |
 | Clients | Large ecosystem | Python, Go and Rust clients in this repository; Redis clients for the commands DiskDB has (see [Redis clients](#redis-clients)) |
-| Commands | Hundreds | About 40 |
+| Commands | Hundreds | About 50 |
 | Expiry, pub/sub, transactions, scripting | Yes | No |
 | Replication and clustering | Yes | No, single node |
 | Default port | 6379 | 6380, so both can run side by side |
@@ -661,13 +752,14 @@ Replies that differ for commands both have (compared with Redis 8.0.2):
 
 - **Scores are printed without an exponent.** `ZSCORE`, `ZRANGE ... WITHSCORES` and `ZSCAN` print a score as plain decimal digits however large or small it is: `1e21` comes back as `1000000000000000000000` and `1.7976931348623157e308` as 309 digits, where Redis prints `1e+21` and `1.7976931348623157e+308`. Hexadecimal scores (`0x10`), which Redis accepts, are refused.
 - **Error texts and argument-count errors are DiskDB's own.** A wrong number of arguments, a value that is not an integer, a bad index or count are errors in both, but with different words (`Protocol error: ...`, `Value is not an integer`); only `WRONGTYPE`, `NOAUTH`, `WRONGPASS`, `NOPROTO`, the stream ID errors and the two errors quoted under [Commands](#commands) for `ZADD` and `LPOP`/`RPOP` have the Redis text. Match on the kind of error, not on its text.
-- **`LPOP key count` on a missing key** replies with a nil bulk string where Redis replies with a nil array. Clients show both as nil.
-- **`INFO`** separates its lines with `\n`, not `\r\n`, has four lines, and ignores a section argument.
+- **`INFO`** has the format of Redis but its own sections and names (see [Observability](#observability)): a dashboard built for Redis finds `connected_clients`, `total_commands_processed`, `instantaneous_ops_per_sec`, `used_memory_rss` and the `cmdstat_` lines, and not `used_memory`, `keyspace_hits` or a `db0` line. `SLOWLOG GET` entries have empty strings for the client's address and name.
+- **`DBSIZE`** counts the keys by walking them; in Redis it is a stored number.
+- **`SET` options exist over RESP only**, and those that set a time to live are refused. `MSET` and `MGET` are as in Redis, except that there is no `MSETNX`.
 - **`JSON.GET`** needs the path argument (`JSON.GET doc $`), and the reply is the document as DiskDB stores it: reformatted without insignificant whitespace, with the keys of each object in sorted order, and not wrapped in an array.
 - **Scan cursors are strict.** `HSCAN`, `SSCAN` and `ZSCAN` take `0` or a cursor in its plain decimal form; `00` and `+0`, which Redis reads as 0, are `Protocol error: Invalid cursor`. `COUNT` must be 1 to 10000.
-- **`redis-benchmark`** must be given its tests with `-t`, without `ping`: its default run includes an inline `PING`, which DiskDB answers in the line protocol (`PONG` without the `+`), and the tool waits on that reply. For example `redis-benchmark -p 6380 -t set,get,incr,lpush,rpush,lpop,rpop,sadd,hset -q`.
+- **`redis-benchmark`** must be given its tests with `-t`, with `ping_mbulk` in place of `ping`: `-t ping` and the default run include an inline `PING`, which DiskDB answers in the line protocol (`PONG` without the `+`), so the tool stops with `Protocol error, got "P" as reply type byte`. `redis-benchmark -p 6380 -t ping_mbulk,set,get,incr,lpush,rpush,lpop,rpop,sadd,hset,zadd,lrange_100,mset -q` runs every one of those tests (checked with redis-benchmark 8.0.2). `spop`, `lrange_300` and above work or not as the [command list](#commands) says: there is no `SPOP`, `ZPOPMIN` or `XREADGROUP`.
 
-Still different, and not planned for this release: `SET` options (`EX`, `NX`, ...), `HSET` with several fields, the nested `XRANGE` reply, `XADD` options such as `MAXLEN`, and transactions.
+Still different, and not planned for this release: key expiry and the `SET` options that need it (`EX`, `PX`, ...), `XADD` options such as `MAXLEN`, and transactions.
 
 Moving an application from Redis to DiskDB means checking every command, and every option of it, against the [command list](#commands) and the notes under [Redis clients](#redis-clients). There is no import tool.
 
@@ -698,6 +790,16 @@ These numbers cover parsing only. Parsing is a small part of a request, so they 
 | 100 commands per write | about 340,000 commands/s | about 350,000 commands/s |
 
 The binary runs `Server`; `OptimizedServer` was not measured. Across three invocations the RESP median was between 0.99 and 1.01 times the line protocol's for single round trips and 1.03 to 1.04 times for batches, which is inside the spread between runs of one invocation.
+
+**Cost of the counters** behind `INFO`, the slow log and the metrics endpoint (release binary, loopback TCP, Apple Silicon laptop, `redis-benchmark` 8.0.2 with `-t set,get -r 100000`, the binary before the counters and the one after run in turn):
+
+| Workload | `SET` | `GET` |
+|---|---|---|
+| 1 connection (`-c 1`), 22 pairs of runs | 1.8% slower (standard error 0.5) | 2.8% slower (standard error 0.9) |
+| 50 connections (`-c 50`), 3 pairs of runs | 0.9% faster | 0.2% slower |
+| 50 connections, 16 commands per write (`-P 16`), 3 pairs of runs | 1.2% slower | 0.8% faster |
+
+One run differs from the next by 2 to 4%, so only the first row is a difference that was measured rather than noise. Called in a loop inside one process, with no socket, a command costs about 45 nanoseconds more than before (`PING` 193 to 235 ns, `GET` about 345 to 395 ns). Setting `DISKDB_SLOWLOG_MS=0` skips the argument summary, about half of that; no difference from it could be measured over TCP.
 
 To measure on your own hardware:
 
@@ -807,6 +909,8 @@ cargo test --features memory_pool -- --test-threads=1
 
 The TLS tests in `tests/tls_test.rs` generate a throwaway certificate and need the `openssl` command-line tool on `PATH`.
 
+`scripts/soak/run.sh` (needs Python with redis-py; `SOAK_PYTHON` names the interpreter) runs the soak test against `target/release/diskdb` locally in about four minutes: load from 12 clients with every read verified, `SIGKILL` and `SIGTERM` under load, connection churn, a backup and `diskdb check`. CI runs it on both Linux architectures.
+
 CI builds and runs all of the above on Linux x86_64 and aarch64. The `io_uring` feature is not built in CI and is untested.
 
 See [TESTING_GUIDE.md](TESTING_GUIDE.md) for more detail.
@@ -818,6 +922,7 @@ See [TESTING_GUIDE.md](TESTING_GUIDE.md) for more detail.
 - **An older release cannot open a database created by this one.** New databases are format 2, which releases before it refuse or cannot read. Migrate to format 1 first to go back (see [Migrating between storage formats](#migrating-between-storage-formats)).
 - **Authentication is one shared password.** There are no users, roles or per-command permissions, failed attempts are limited per connection only, and without TLS the password crosses the network in clear text (see [Authentication](#authentication)). With no password set, which is the default, any local user can connect to the loopback port and read, change and back up all data; set a password, or use a [Unix socket](#unix-socket) with `DISKDB_TCP=off` to restrict access to one user or group.
 - **No expiry or replication.** Backups are manual: `BACKUP` takes a snapshot, but nothing schedules, rotates or prunes them.
+- **Counters are not stored.** What `INFO`, the slow log and the metrics endpoint report starts at zero with the process, and the slow log holds the 128 most recent entries. Keep history in Prometheus or in the server log. See [Observability](#observability).
 - **Values must be valid UTF-8.** Keys, values, fields and members are stored as text; arbitrary bytes are refused. Over RESP they may contain any characters, including spaces and line breaks, and one request may be up to 64 MiB (`DISKDB_MAX_REQUEST_BYTES`).
 - **RESP2 only.** RESP3 is not supported: `HELLO 3` is answered with an error. Redis clients work only as far as the [command list](#commands) goes; see [Redis clients](#redis-clients).
 - **The line protocol keeps its constraints.** It loses repeated whitespace, cannot carry line breaks, does not frame array replies and caps a request at 1 MiB (`DISKDB_MAX_LINE_BYTES`), as described under [Protocol](#protocol). The Go client uses it.
@@ -825,12 +930,19 @@ See [TESTING_GUIDE.md](TESTING_GUIDE.md) for more detail.
 
 ### Behaviour changes
 
-Changes that alter the reply to a request that earlier versions accepted, or what a new database is. Stored data is not rewritten by any of them.
+Changes in version 3.0.0 that alter the reply to a request that earlier versions accepted, or what a new database is. Earlier versions are `v2.0` (June 2025) and the builds of `main` since then. Stored data is not rewritten by any of them. [CHANGELOG.md](CHANGELOG.md) lists the same changes under **Changed**, and what to do about them before an upgrade under **Upgrade notes**.
 
+- **`XRANGE` over RESP replies with one array per entry**, `[id, [field, value, ...]]`, as Redis does. It used to reply with one flat array of IDs, fields and values. A client that split the flat reply itself must be changed. The Python client in this repository reads both from this version on; an older copy of it cannot read the new reply (its `xrange()` fails), so update the client together with the server. `redis-py`'s `xrange()`, which failed on the flat reply, now works without the `set_response_callback` workaround. A line-protocol `XRANGE` prints what it always did. In the Rust API the RESP parser turns `XRANGE` into the new `Request::XRangeEntries`; `Request::XRange`, which a line and an embedding program use, replies with the flat array as before.
+- **`INFO` reports on the server.** It used to reply with four lines separated by `\n` (a title, the version, the engine) and ignore its argument. It now replies with the sections described under [Observability](#observability), lines ending in `\r\n`, and `INFO <section>` with that section alone. The `version` and `engine` lines are still there, and `server:diskdb` and `storage_format` are new; a program that compared the whole reply must be changed.
+- **`LPOP key count` and `RPOP key count` on a missing key** reply over RESP with the nil array (`*-1`), as Redis does, where they replied with the nil string (`$-1`). Clients show both as nil. Without a count, and in the line protocol, nothing changed.
+- **`SET` with more than a key and a value, over RESP,** used to be refused with `Protocol error: SET options are not supported`. `NX`, `XX` and `GET` now work; `EX`, `PX`, `EXAT`, `PXAT` and `KEEPTTL` are refused with `ERR SET option <name> is not supported: key expiry is not implemented, so a key cannot be given a time to live`; anything else is `ERR syntax error`. The line protocol is unchanged: all that follows the key is the value.
+- **`HSET` takes several fields.** `HSET h a 1 b 2` used to be an argument-count error; it now sets both and replies `2`. A line `HSET h a 1 b` (not whole pairs) is still an error. One field and one value behave as before.
+- **A command that takes 10 ms or more is logged at warning level**, with its first arguments, and kept in the slow log. Set `DISKDB_SLOWLOG_MS=0` to have neither. Keys and the first 64 bytes of values can so reach the server log, where before no command was ever logged; passwords cannot.
+- **In the Rust API**, `Request` has new variants (`SetWith`, `SetNx`, `StrLen`, `MGet`, `MSet`, `HSetMany`, `HMGet`, `HLen`, `XRangeEntries`, `InfoSection`, `DbSize`, `Slowlog`), so a `match` on it without a wildcard arm no longer compiles; the `Storage` trait has three new methods with default bodies (`stats`, `key_count`, `set_strings`); `Config` has two new fields (`slowlog_ms`, `metrics_port`), so a `Config` built without `..Config::default()` no longer compiles. The stored layout of both formats is unchanged.
 - **New databases are created in storage format 2.** Earlier versions created format 1 unless `DISKDB_STORAGE_FORMAT=2` was set. Existing databases are not affected: they open in the format they were created in and are not converted. In a new database, `SMEMBERS` and `HGETALL` reply in ascending byte order instead of no particular order, large lists, sorted sets and streams take more disk space, and the database cannot be opened by an older release. `DISKDB_STORAGE_FORMAT=1` (or `new_database_format: 1` in `StorageOptions`) creates a format-1 database as before, and `diskdb migrate` converts in either direction. `StorageOptions::default()`, `Database::open` and `RocksDBStorage::new` follow the same default. See [Storage format version](#storage-format-version).
 - **Stream IDs follow the Redis rule.** `XADD` used to store any text as an ID, in any order. It now accepts only `*`, `<ms>-*`, `<ms>` and `<ms>-<seq>`, requires an explicit ID to be greater than the stream's last ID, refuses `0-0`, and replies with the ID in canonical form. `XRANGE` returns entries in numeric ID order (it used to return them in the order they were added), reads `<ms>` as an end bound as the whole millisecond (it used to mean `<ms>-0`), accepts `+` as a start and `-` as an end, and reports an invalid bound for a missing key too (it used to reply with an empty array). Error texts changed to those of Redis. `XADD key *` after the last sequence number of a millisecond moves to the next millisecond; it used to overflow. Streams that already hold other IDs stay readable; see the stream notes under [Commands](#commands).
 - **`DEL` counts each key once.** `DEL a a` replies `1` when `a` existed; it used to reply `2`. `EXISTS` is unchanged.
-- **Stream entries keep the order of their fields, and repeated fields.** `XADD s * b 1 a 2 b 3` used to store two fields: the later value of `b` replaced the earlier one, and `XRANGE` returned the fields in no fixed order in a format-1 database (it could differ between two reads of the same entry) and in ascending order in a format-2 database. It now stores and returns `b 1 a 2 b 3`, in both formats and through a migration. Entries written before the change keep the fields they have; a format-1 entry is returned in the order its bytes hold, which no longer varies. In the Rust API `StreamEntry::fields` and `Request::XAdd::fields` are a `Vec<(String, String)>` where they were a `HashMap` and a `Vec` respectively; the stored layout of both formats is unchanged. One thing does not go backwards: the previous release reads a format-2 stream entry only if its fields are in ascending order without repeats, so it reports as corrupt a format-2 stream holding an entry that this release wrote with its fields in another order or with a field twice (format-1 databases are not affected). The content digest of `diskdb check` and `diskdb migrate` now depends on field order, so a digest of a database with multi-field stream entries computed by an earlier version does not compare with one computed by this version.
+- **Stream entries keep the order of their fields, and repeated fields.** `XADD s * b 1 a 2 b 3` used to store two fields: the later value of `b` replaced the earlier one, and `XRANGE` returned the fields in no fixed order in a format-1 database (it could differ between two reads of the same entry) and in ascending order in a format-2 database. It now stores and returns `b 1 a 2 b 3`, in both formats and through a migration. Entries written before the change keep the fields they have; a format-1 entry is returned in the order its bytes hold, which no longer varies. In the Rust API `StreamEntry::fields` and `Request::XAdd::fields` are a `Vec<(String, String)>` where they were a `HashMap` and a `Vec` respectively; the stored layout of both formats is unchanged. One thing does not go backwards: the build of commit `50d8bff` reads a format-2 stream entry only if its fields are in ascending order without repeats, so it reports as corrupt a format-2 stream holding an entry that this release wrote with its fields in another order or with a field twice (format-1 databases are not affected). The content digest of `diskdb check` and `diskdb migrate` now depends on field order, so a digest of a database with multi-field stream entries computed by an earlier version does not compare with one computed by this version.
 - **Integers follow the Redis rule.** A leading `+`, leading zeros, `-0` and surrounding spaces are no longer accepted, either in an integer argument (`INCRBY n +5` and `LRANGE l 00 -1` are now errors) or in a stored value (`INCR` on a key that holds `+5` or `05` now replies `Value is not an integer` and leaves the value alone; it used to count from 5). The stored text is not changed by this; `SET` it to a plain integer to count from it again.
 - **`ZADD` refuses a score that overflows or underflows.** `ZADD z 1e400 m` used to store `inf`, and `1e-400` used to store `0`; both are now `ERR value is not a valid float`. `inf`, `+inf`, `-inf` and `infinity` are accepted as before.
 - **`ZADD` stores `-0` as `0`.** `ZADD z -0 m` followed by `ZSCORE z m` used to reply `-0`, and the member sorted before members with the score `0`; it now replies `0` and ties with them. This applies on every path, including `Database::zadd`. A `-0` already stored is not rewritten.
@@ -851,9 +963,10 @@ Changes that alter the reply to a request that earlier versions accepted, or wha
 
 No dates are attached to these. Roughly in priority order:
 
-- Binary-safe values, and Redis-shaped replies and options where they differ today (`XRANGE`, multi-field `HSET`, `SET` options)
-- Key expiry (`EXPIRE`, `TTL`)
-- Key iteration (`SCAN`), `MGET`/`MSET` and JSON path queries
+- Binary-safe values
+- Key expiry (`EXPIRE`, `TTL`, and the `SET` options `EX`, `PX` and `KEEPTTL`)
+- Key iteration (`SCAN`) and JSON path queries
+- Replication, so that a second machine holds a copy
 - Starting the optimized server from the binary
 - Transactions and pub/sub
 

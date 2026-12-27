@@ -295,12 +295,18 @@ pub(crate) enum ReplyShape {
     /// A string reply is a simple string (`+PONG`), as Redis sends for
     /// `PING` and `TYPE`.
     SimpleString,
+    /// A missing value is the null array `*-1` and not the null bulk
+    /// string, as Redis sends for `LPOP key count` and `RPOP key count` on
+    /// a key that does not exist: the reply to those is an array when
+    /// there is one.
+    NilArray,
 }
 
 impl ReplyShape {
     pub(crate) fn of(request: &crate::error::Result<Request>) -> Self {
         match request {
             Ok(Request::Ping) | Ok(Request::Type { .. }) => ReplyShape::SimpleString,
+            Ok(Request::LPop { count: Some(_), .. }) | Ok(Request::RPop { count: Some(_), .. }) => ReplyShape::NilArray,
             _ => ReplyShape::Plain,
         }
     }
@@ -327,6 +333,7 @@ pub(crate) fn encode_response<B: BufMut>(response: &Response, shape: ReplyShape,
                 encode_bulk(value.as_bytes(), out);
             }
         }
+        Response::String(None) | Response::Null if shape == ReplyShape::NilArray => out.put_slice(b"*-1\r\n"),
         Response::String(None) | Response::Null => out.put_slice(b"$-1\r\n"),
         Response::Integer(value) => {
             out.put_u8(b':');
@@ -717,6 +724,20 @@ mod tests {
         assert_eq!(ReplyShape::of(&Ok(Request::Type { key: "k".into() })), ReplyShape::SimpleString);
         assert_eq!(ReplyShape::of(&Ok(Request::Get { key: "k".into() })), ReplyShape::Plain);
         assert_eq!(ReplyShape::of(&Ok(Request::Echo { message: "m".into() })), ReplyShape::Plain);
+    }
+
+    #[test]
+    fn a_pop_with_a_count_answers_a_missing_key_with_a_nil_array() {
+        let with_count = Request::LPop { key: "k".into(), count: Some(2) };
+        assert_eq!(ReplyShape::of(&Ok(with_count)), ReplyShape::NilArray);
+        assert_eq!(ReplyShape::of(&Ok(Request::RPop { key: "k".into(), count: Some(0) })), ReplyShape::NilArray);
+        assert_eq!(ReplyShape::of(&Ok(Request::LPop { key: "k".into(), count: None })), ReplyShape::Plain);
+        assert_eq!(encoded(Response::Null, ReplyShape::NilArray), "*-1\r\n");
+        assert_eq!(encoded(Response::String(None), ReplyShape::NilArray), "*-1\r\n");
+        // Only the missing value changes: items and errors are as ever.
+        assert_eq!(encoded(Response::Array(vec![string("a")]), ReplyShape::NilArray), "*1\r\n$1\r\na\r\n");
+        assert_eq!(encoded(Response::Array(vec![]), ReplyShape::NilArray), "*0\r\n");
+        assert_eq!(encoded(Response::Error("WRONGTYPE x".into()), ReplyShape::NilArray), "-WRONGTYPE x\r\n");
     }
 
     #[test]

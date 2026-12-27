@@ -615,6 +615,20 @@ impl V2Engine {
         match request {
             Request::Get { key } => self.get(&key, now),
             Request::Set { key, value } => self.set(&key, &value, now),
+            Request::SetWith { key, value, condition, get } => {
+                self.set_with(&key, &value, condition, get, (Response::Ok, Response::Null), now)
+            }
+            Request::SetNx { key, value } => self.set_with(
+                &key,
+                &value,
+                Some(crate::protocol::SetCondition::IfAbsent),
+                false,
+                (Response::Integer(1), Response::Integer(0)),
+                now,
+            ),
+            Request::StrLen { key } => self.strlen(&key, now),
+            Request::MGet { keys } => self.mget(&keys, now),
+            Request::MSet { pairs } => self.mset(&pairs, now),
             Request::Incr { key } => self.incr_by(&key, 1, now),
             Request::Decr { key } => self.incr_by(&key, -1, now),
             Request::IncrBy { key, delta } => self.incr_by(&key, delta, now),
@@ -639,7 +653,10 @@ impl V2Engine {
             Request::SIsMember { key, member } => self.sismember(&key, &member, now),
             Request::SCard { key } => self.scard(&key, now),
 
-            Request::HSet { key, field, value } => self.hset(&key, &field, &value, now),
+            Request::HSet { key, field, value } => self.hset(&key, &[(field, value)], now),
+            Request::HSetMany { key, pairs } => self.hset(&key, &pairs, now),
+            Request::HMGet { key, fields } => self.hmget(&key, &fields, now),
+            Request::HLen { key } => self.hlen(&key, now),
             Request::HGet { key, field } => self.hget(&key, &field, now),
             Request::HDel { key, fields } => self.hdel(&key, &fields, now),
             Request::HGetAll { key } => self.hgetall(&key, now),
@@ -660,7 +677,8 @@ impl V2Engine {
             Request::JsonDel { key, path } => self.json_del(&key, &path, now),
 
             Request::XAdd { key, id, fields } => self.xadd(&key, &id, fields, now),
-            Request::XRange { key, start, end, count } => self.xrange(&key, &start, &end, count, now),
+            Request::XRange { key, start, end, count } => self.xrange(&key, &start, &end, count, false, now),
+            Request::XRangeEntries { key, start, end, count } => self.xrange(&key, &start, &end, count, true, now),
             Request::XLen { key } => self.xlen(&key, now),
 
             Request::Type { key } => self.type_of(&key, now),
@@ -670,12 +688,16 @@ impl V2Engine {
             Request::Backup { .. } => {
                 Err(DiskDBError::Database("BACKUP is run by the storage, not by its command engine".to_string()))
             }
+            // Answered from what the executor counts and what the storage
+            // reports, before a request reaches an engine.
+            Request::Info | Request::InfoSection { .. } | Request::DbSize | Request::Slowlog { .. } => Err(
+                DiskDBError::Database("INFO, DBSIZE and SLOWLOG are answered by the executor, not by an engine".to_string()),
+            ),
             // Listed one by one so that a new request cannot fall through
             // to here unnoticed.
             request @ (Request::Ping
             | Request::Echo { .. }
             | Request::FlushDb
-            | Request::Info
             | Request::Auth { .. }
             | Request::Quit
             | Request::Hello { .. }

@@ -54,11 +54,39 @@ jobs:
         run: cargo build --release --locked
 
       - name: Test (default features)
-        run: cargo test --locked --no-fail-fast
+        shell: bash
+        run: |
+          set +e
+          cargo test --locked --no-fail-fast 2>&1 | tee test.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            # Name the failing tests in annotations, which are readable on
+            # the run's page without opening the log.
+            grep -E '^test .* \.\.\. FAILED|panicked at|^error: test failed' test.log | sort -u | head -40 | while IFS= read -r line; do
+              echo "::error title=Test failure::$line"
+            done
+            grep -A6 -E 'panicked at' test.log | head -80 | tr '\n' ' ' | cut -c1-3500 | sed 's/^/::error title=Panic details::/'
+            echo
+          fi
+          exit "$status"
 
       # These tests share global allocator counters, so they run one at a time.
       - name: Test (C parser and memory pool)
-        run: cargo test --locked --no-fail-fast --features memory_pool -- --test-threads=1
+        shell: bash
+        run: |
+          set +e
+          cargo test --locked --no-fail-fast --features memory_pool -- --test-threads=1 2>&1 | tee test.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            # Name the failing tests in annotations, which are readable on
+            # the run's page without opening the log.
+            grep -E '^test .* \.\.\. FAILED|panicked at|^error: test failed' test.log | sort -u | head -40 | while IFS= read -r line; do
+              echo "::error title=Test failure::$line"
+            done
+            grep -A6 -E 'panicked at' test.log | head -80 | tr '\n' ' ' | cut -c1-3500 | sed 's/^/::error title=Panic details::/'
+            echo
+          fi
+          exit "$status"
 
       - name: Python client tests
         run: |
@@ -89,3 +117,96 @@ jobs:
           name: diskdb-linux-${{ matrix.arch }}
           path: ${{ env.ARCHIVE }}
           if-no-files-found: error
+
+  # Load, kill, stop and back up the release binary built above, verifying
+  # the data after every step. See scripts/soak/run.sh.
+  soak:
+    name: Soak ${{ matrix.arch }}
+    needs: linux
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: diskdb-linux-${{ matrix.arch }}
+          path: artifact
+
+      - name: Unpack the binary
+        run: |
+          mkdir bin
+          tar -xzf artifact/*.tar.gz -C bin --strip-components=1
+          ls -l bin
+          test -x bin/diskdb
+
+      - name: Install redis-py
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --quiet redis==6.0.1
+
+      # About five minutes: 75 s of load, five SIGKILLs under load, a
+      # SIGTERM under load, 6000 short connections beside 30 s of load, a
+      # backup and 75 s more load.
+      - name: Soak test
+        env:
+          SOAK_BIN: bin/diskdb
+          SOAK_PYTHON: .venv/bin/python
+          SOAK_PORT: "6630"
+          SOAK_DIR: ${{ runner.temp }}/soak
+          SOAK_STEADY_SECS: "75"
+          SOAK_KILLS: "5"
+          SOAK_CHURN_CONNS: "6000"
+          SOAK_CHURN_SECS: "30"
+          SOAK_FINAL_SECS: "75"
+        run: bash scripts/soak/run.sh
+
+      - name: Keep the server log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak-log-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/soak/server.log
+            ${{ runner.temp }}/soak/check.out
+            ${{ runner.temp }}/soak/check.err
+          if-no-files-found: ignore
+
+  # Build the Docker image and use it the way an operator would.
+  # See scripts/docker/smoke-test.sh.
+  docker:
+    name: Docker ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install redis-cli
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends redis-tools
+
+      - name: Build the image
+        run: |
+          docker version
+          docker build -f dockerfile -t diskdb:ci .
+          docker image ls diskdb:ci
+
+      - name: Smoke test
+        run: bash scripts/docker/smoke-test.sh diskdb:ci

@@ -67,7 +67,6 @@ pub(super) fn keyless_reply(request: Request) -> Response {
         Request::Ping => text("PONG"),
         Request::Echo { message } => Response::String(Some(message)),
         Request::FlushDb => Response::Error("FLUSHDB not implemented for safety".to_string()),
-        Request::Info => text("# Server\nversion:0.1.0\n# Storage\nengine:rocksdb"),
         // Authentication is per connection and is decided by the serve
         // loops. A request that gets here came from embedded use.
         Request::Auth { .. } => Response::Error(crate::auth::NOT_A_CONNECTION.to_string()),

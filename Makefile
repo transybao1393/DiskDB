@@ -1,7 +1,7 @@
 # DiskDB Makefile for multi-platform builds
 
 # Version
-VERSION := 0.1.0
+VERSION := 3.0.0
 
 # Detect OS and architecture
 UNAME_S := $(shell uname -s)
@@ -123,15 +123,18 @@ package-python:
 	@cd clients/python && python setup.py sdist bdist_wheel
 
 # Docker build
+# The file is named `dockerfile`, in lower case, so it is named explicitly.
 docker-build:
-	docker build -t diskdb:$(VERSION) .
+	docker build -f dockerfile -t diskdb -t diskdb:$(VERSION) .
 
-# Docker run
+# Docker run, as in the README: in the background, published on the host's
+# loopback address, with the data in the named volume diskdb-data.
 # The image listens on all interfaces, so the server refuses to start without
 # a password. It is passed through from the environment, not written here.
+# Stop it with `docker stop diskdb && docker rm diskdb`; the volume stays.
 docker-run:
 	@test -n "$$DISKDB_PASSWORD" || { echo "Set DISKDB_PASSWORD first, for example: DISKDB_PASSWORD='choose-a-password' make docker-run"; exit 1; }
-	docker run -p 6380:6380 -e DISKDB_PASSWORD --rm diskdb:$(VERSION)
+	docker run -d --name diskdb -p 127.0.0.1:6380:6380 -e DISKDB_PASSWORD -v diskdb-data:/data diskdb
 
 # Show help
 help:
@@ -148,4 +151,5 @@ help:
 	@echo "  make package-python     - Build Python package"
 	@echo "  make clean              - Clean build artifacts"
 	@echo "  make docker-build       - Build Docker image"
+	@echo "  make docker-run         - Run the image (needs DISKDB_PASSWORD)"
 	@echo ""

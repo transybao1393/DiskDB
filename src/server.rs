@@ -128,6 +128,12 @@ impl BoundServer {
         self.listeners.unix_path()
     }
 
+    /// The address of the metrics endpoint (`Config::metrics_port`), with
+    /// the real port when port 0 was configured. `None` when there is none.
+    pub fn metrics_addr(&self) -> Option<SocketAddr> {
+        self.listeners.metrics_addr()
+    }
+
     /// Serve until an error stops the server.
     pub async fn serve(self) -> Result<()> {
         self.serve_with_shutdown(std::future::pending()).await
@@ -136,7 +142,11 @@ impl BoundServer {
     /// Serve until `shutdown` completes, then shut down gracefully as
     /// described for [`Server::start_with_shutdown`].
     pub async fn serve_with_shutdown(self, shutdown: impl Future<Output = ()> + Send) -> Result<()> {
-        let Self { config, storage, executor, tls_acceptor, listeners } = self;
+        let Self { config, storage, executor, tls_acceptor, mut listeners } = self;
+        // What `INFO` says about this server, the slow-log threshold, and
+        // the metrics endpoint if one is configured.
+        let observation = crate::metrics_http::Observation::start(&config, &executor, &mut listeners);
+        let metrics = executor.metrics().clone();
         // One limit for all listeners.
         let connection_limit = Arc::new(Semaphore::new(config.max_connections));
         let limits = config.connection_limits();
@@ -167,10 +177,12 @@ impl BoundServer {
                 }
             };
             let addr = accepted.peer();
+            metrics.connection_received();
 
             let permit = match connection_limit.clone().try_acquire_owned() {
                 Ok(permit) => permit,
                 Err(_) => {
+                    metrics.connection_rejected();
                     warn!("Connection limit of {} reached, rejecting {}", config.max_connections, addr);
                     continue;
                 }
@@ -181,8 +193,10 @@ impl BoundServer {
             let signal = signal.clone();
             let password = password.clone();
             
+            let connected = metrics.connection_opened();
             connections.spawn(async move {
                 let _permit = permit;
+                let _connected = connected;
                 if let Err(e) = Self::handle_client(accepted, addr.clone(), executor, tls_acceptor, limits, password, signal).await {
                     error!("Error handling client {}: {}", addr, e);
                 }
@@ -193,6 +207,8 @@ impl BoundServer {
         // and the Unix socket file is gone.
         let addr = listeners.describe();
         drop(listeners);
+        // The metrics endpoint holds the executor too.
+        observation.stop().await;
         info!("Server on {} stopped accepting connections", addr);
         // Release this server's reference; the connection tasks, and anyone
         // sharing the executor, hold the others.

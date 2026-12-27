@@ -243,6 +243,9 @@ fn announce_listeners(bound: &BoundServer) {
     if let Some(path) = bound.unix_socket_path() {
         lines.push_str(&format!("listening unix {}\n", path.display()));
     }
+    if let Some(addr) = bound.metrics_addr() {
+        lines.push_str(&format!("listening metrics {}\n", addr));
+    }
     let mut stdout = std::io::stdout().lock();
     let _ = stdout.write_all(lines.as_bytes()).and_then(|()| stdout.flush());
 }

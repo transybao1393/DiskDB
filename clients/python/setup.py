@@ -12,7 +12,7 @@ with open(os.path.join(here, 'README.md'), encoding='utf-8') as f:
 
 setup(
     name='diskdb',
-    version='0.1.0',
+    version='3.0.0',
     author='DiskDB Team',
     author_email='transybao93@gmail.com',
     description='Python client for DiskDB - A fast, persistent key-value database',

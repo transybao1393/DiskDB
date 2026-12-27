@@ -552,6 +552,26 @@ class TestDiskDBStreams:
         with pytest.raises(DiskDBError):
             parse(["1-0", "a", "b", "c"])
 
+    def test_nested_stream_reply_parser(self):
+        # What the server sends now: one [id, [field, value, ...]]
+        # array per entry. Nothing in it is guessed from what an item
+        # looks like.
+        parse = DiskDB._parse_stream_entries
+        assert parse([["1-0", ["a", "b"]]]) == [entry("1-0", [("a", "b")])]
+        assert parse([["1-0", ["9-9", "x", "b", "1", "b", "2"]], ["2-0", []]]) == [
+            {"id": "1-0", "fields": {"9-9": "x", "b": "2"}, "pairs": [("9-9", "x"), ("b", "1"), ("b", "2")]},
+            entry("2-0", []),
+        ]
+        for broken in ([["1-0", ["a"]]], [["1-0"]], [["1-0", "a", "b"]], [["1-0", ["a", "b"]], "2-0"]):
+            with pytest.raises(DiskDBError):
+                parse(broken)
+
+    def test_field_named_like_a_later_id(self):
+        # Could not be told from the next entry in the flat reply.
+        assert self.db.xadd("mystream", {"9-9": "x"}, id="1-1") == "1-1"
+        assert self.db.xadd("mystream", {"k": "v"}, id="2-0") == "2-0"
+        assert self.db.xrange("mystream") == [entry("1-1", [("9-9", "x")]), entry("2-0", [("k", "v")])]
+
 
 class TestDiskDBUtility:
     """Test utility operations."""

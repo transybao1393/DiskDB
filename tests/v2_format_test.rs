@@ -2144,7 +2144,13 @@ async fn the_embedded_api_works_on_a_format_2_database() {
     assert_eq!(db.execute_str(r#"JSON.SET doc $ {"n":1}"#).await.unwrap(), Response::Ok);
     assert_eq!(db.execute_str("JSON.GET doc $").await.unwrap(), text(r#"{"n":1}"#));
     assert_eq!(db.execute(Request::Ping).await.unwrap(), text("PONG"));
-    assert_eq!(db.execute(Request::Info).await.unwrap(), text("# Server\nversion:0.1.0\n# Storage\nengine:rocksdb"));
+    match db.execute(Request::Info).await.unwrap() {
+        Response::String(Some(info)) => {
+            assert!(info.starts_with("# Server\r\n"), "{}", info);
+            assert!(info.contains("\r\nstorage_format:2\r\n"), "{}", info);
+        }
+        other => panic!("INFO replied {:?}", other),
+    }
     assert_eq!(
         db.execute(Request::Exists { keys: vec![key("greeting"), key("greeting"), key("nope")] }).await.unwrap(),
         Response::Integer(2)

@@ -204,18 +204,34 @@ impl ConnectionAuth {
 
     /// Check one request and, if it is allowed, execute it. Returns the
     /// reply and whether the connection must be closed after sending it.
+    ///
+    /// The executor counts what it executes. What is answered here instead
+    /// is counted here: an `AUTH`, `HELLO` or `QUIT` as a call of that
+    /// command, any other error reply (a request that could not be
+    /// decoded, `NOAUTH`) as an error reply of no command.
     pub(crate) async fn run(&mut self, request: Result<Request>, executor: &CommandExecutor) -> (Response, bool) {
-        match self.check(request) {
+        let answered_here = match &request {
+            Ok(request @ (Request::Auth { .. } | Request::Hello { .. } | Request::Quit)) => Some(request.command_id()),
+            _ => None,
+        };
+        let (response, close) = match self.check(request) {
             Decision::Execute(request) => {
                 let response = match executor.execute(request).await {
                     Ok(response) => response,
                     Err(e) => Response::Error(e.to_string()),
                 };
-                (response, false)
+                return (response, false);
             }
             Decision::Reply(response) => (response, false),
             Decision::ReplyAndClose(response) => (response, true),
+        };
+        let failed = matches!(response, Response::Error(_));
+        match answered_here {
+            Some(command) => executor.metrics().record_answered(command, failed),
+            None if failed => executor.metrics().record_error_reply(),
+            None => {}
         }
+        (response, close)
     }
 }
 

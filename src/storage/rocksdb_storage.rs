@@ -11,7 +11,8 @@ use crate::storage::v2::keys;
 use crate::storage::v2::{
     EngineCounters, EngineTuning, V2Engine, V2Options, DEFAULT_INLINE_MAX_BYTES, DEFAULT_INLINE_MAX_ENTRIES,
 };
-use crate::storage::Storage;
+use crate::clock::{Clock, SystemClock};
+use crate::storage::{BackupStats, Storage, StorageGauge, StorageStats, WalSyncStats};
 use async_trait::async_trait;
 use crate::config::{Config, SyncMode, WalRecoveryMode};
 use rocksdb::checkpoint::Checkpoint;
@@ -384,6 +385,27 @@ struct SyncState {
     inline_write: AtomicBool,
     /// Number of writes that were handed to the writer thread.
     queued_writes: AtomicU64,
+    /// When the WAL was last synced, by the flusher or by `flush`, in
+    /// milliseconds since 1970; 0 before the first sync.
+    last_sync_ms: AtomicU64,
+    /// Number of WAL syncs of the flusher that failed.
+    sync_failures: AtomicU64,
+}
+
+/// Backups since the database was opened, for [`Storage::stats`].
+#[derive(Default)]
+struct BackupState {
+    /// Seconds since 1970 at the end of the last successful backup.
+    last_success: AtomicU64,
+    /// 0: none was taken, 1: the last one succeeded, 2: it failed.
+    last_outcome: AtomicUsize,
+    completed: AtomicU64,
+    failed: AtomicU64,
+    in_progress: AtomicUsize,
+}
+
+fn unix_millis() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
 impl SyncState {
@@ -480,10 +502,12 @@ impl WalFlusher {
                             } {
                                 Ok(()) => {
                                     state.syncs.fetch_add(1, Ordering::SeqCst);
+                                    state.last_sync_ms.store(unix_millis(), Ordering::Relaxed);
                                 }
                                 Err(e) => {
                                     // Leave it marked so the next tick retries.
                                     state.dirty.store(true, Ordering::SeqCst);
+                                    state.sync_failures.fetch_add(1, Ordering::Relaxed);
                                     log::error!("WAL sync failed: {}", e);
                                 }
                             },
@@ -663,6 +687,7 @@ pub struct RocksDBStorage {
     backup_dir: PathBuf,
     /// Held while a backup is being written. See [`Storage::backup`].
     backups: Arc<Mutex<()>>,
+    backup_state: Arc<BackupState>,
     sync_mode: SyncMode,
     sync_state: Arc<SyncState>,
     format: FormatMarker,
@@ -793,6 +818,7 @@ impl RocksDBStorage {
             db,
             backup_dir,
             backups: Arc::new(Mutex::new(())),
+            backup_state: Arc::new(BackupState::default()),
             sync_mode: options.sync_mode,
             sync_state,
             format,
@@ -1059,6 +1085,90 @@ fn check_user_key(key: &str) -> Result<()> {
     }
 }
 
+/// The RocksDB properties [`Storage::stats`] reports: the name of the gauge,
+/// the property, and what it is. All are numbers RocksDB keeps anyway;
+/// reading one costs a short lock inside RocksDB and no disk access.
+const STORAGE_GAUGES: [(&str, &str, &str); 13] = [
+    (
+        "rocksdb_estimated_keys",
+        "rocksdb.estimate-num-keys",
+        "RocksDB's estimate of its number of records. Not the number of keys: in storage format 2 every element of a large collection is a record of its own, and records that were overwritten or removed count until a compaction drops them. DBSIZE gives the exact number of keys.",
+    ),
+    ("rocksdb_sst_files_bytes", "rocksdb.total-sst-files-size", "Size of all table files on disk."),
+    ("rocksdb_live_sst_files_bytes", "rocksdb.live-sst-files-size", "Size of the table files of the current version."),
+    ("rocksdb_live_data_bytes", "rocksdb.estimate-live-data-size", "RocksDB's estimate of the size of the live data."),
+    ("rocksdb_memtable_bytes", "rocksdb.cur-size-all-mem-tables", "Size of the memtables, active and waiting to be flushed."),
+    ("rocksdb_block_cache_bytes", "rocksdb.block-cache-usage", "Memory used by the block cache."),
+    (
+        "rocksdb_pending_compaction_bytes",
+        "rocksdb.estimate-pending-compaction-bytes",
+        "Bytes that compactions have yet to rewrite. RocksDB slows writes down, then stops them, when this grows too large.",
+    ),
+    ("rocksdb_level0_files", "rocksdb.num-files-at-level0", "Table files in level 0. Many of them slow reads down and, past a limit, writes."),
+    ("rocksdb_running_compactions", "rocksdb.num-running-compactions", "Compactions running now."),
+    ("rocksdb_running_flushes", "rocksdb.num-running-flushes", "Memtable flushes running now."),
+    (
+        "rocksdb_write_stopped",
+        "rocksdb.is-write-stopped",
+        "1 while RocksDB has stopped all writes to let flushes or compactions catch up, else 0.",
+    ),
+    (
+        "rocksdb_delayed_write_rate",
+        "rocksdb.actual-delayed-write-rate",
+        "The write rate in bytes per second RocksDB is holding writes down to; 0 when it is not slowing them.",
+    ),
+    (
+        "rocksdb_background_errors",
+        "rocksdb.background-errors",
+        "Flushes and compactions that failed since the database was opened. Above 0, check the disk and the log.",
+    ),
+];
+
+/// The number of user keys in the database, for `DBSIZE`: every record
+/// whose key is not in the reserved namespace and, in format 2, whose
+/// header has not expired at `now_ms`. Reads every such record once,
+/// through one iterator, which is a consistent view of the database.
+fn count_user_keys(db: &DB, format2: bool, now_ms: u64) -> Result<u64> {
+    // Keys of every prefix are wanted: the database may be open with a
+    // prefix extractor.
+    let mut options = ReadOptions::default();
+    options.set_total_order_seek(true);
+    // Counting must not push what the commands use out of the block cache.
+    options.fill_cache(false);
+    let mut iterator = db.raw_iterator_opt(options);
+    let mut count = 0u64;
+    // The empty key sorts before the reserved namespace, every other user
+    // key after it.
+    iterator.seek_to_first();
+    let mut skipped_reserved = false;
+    while let Some(key) = iterator.key() {
+        if format::is_reserved_key(key) {
+            if skipped_reserved {
+                return Err(DiskDBError::Database("The key order of the database is broken".to_string()));
+            }
+            // Step over the whole reserved namespace at once.
+            skipped_reserved = true;
+            iterator.seek([format::RESERVED_KEY_PREFIX + 1]);
+            continue;
+        }
+        let live = match (format2, iterator.value()) {
+            (false, _) => true,
+            (true, Some(record)) => {
+                let header = crate::storage::v2::header::Header::decode(record)
+                    .map_err(|e| keys::corrupt(&String::from_utf8_lossy(key), e))?;
+                !header.is_expired(now_ms)
+            }
+            (true, None) => return Err(DiskDBError::Database("A record has no value".to_string())),
+        };
+        if live {
+            count += 1;
+        }
+        iterator.next();
+    }
+    iterator.status()?;
+    Ok(count)
+}
+
 /// `<database>-backups`, next to the database directory.
 fn default_backup_dir(db_path: &Path) -> PathBuf {
     // Rebuilding from components drops any trailing separator.
@@ -1199,6 +1309,7 @@ impl Storage for RocksDBStorage {
         let requested = name.map(str::to_string);
         let backup_dir = self.backup_dir.clone();
         let backups = self.backups.clone();
+        let state = self.backup_state.clone();
         let db = self.db.clone();
 
         // A checkpoint flushes and links or copies files, so keep it off the
@@ -1226,12 +1337,21 @@ impl Storage for RocksDBStorage {
             // RocksDB's staging directory for this checkpoint.
             let mut staging = target.clone().into_os_string();
             staging.push(".tmp");
-            if let Err(e) = Checkpoint::new(&db).and_then(|checkpoint| checkpoint.create_checkpoint(&target)) {
+            // From here on it is a backup, and how it ends is counted.
+            state.in_progress.fetch_add(1, Ordering::Relaxed);
+            let made = Checkpoint::new(&db).and_then(|checkpoint| checkpoint.create_checkpoint(&target));
+            state.in_progress.fetch_sub(1, Ordering::Relaxed);
+            if let Err(e) = made {
                 // Leave nothing half-written behind. The target itself only
                 // appears, complete, by a rename at the very end.
                 let _ = std::fs::remove_dir_all(PathBuf::from(staging));
+                state.failed.fetch_add(1, Ordering::Relaxed);
+                state.last_outcome.store(2, Ordering::Relaxed);
                 return Err(e.into());
             }
+            state.completed.fetch_add(1, Ordering::Relaxed);
+            state.last_success.store(unix_millis() / 1000, Ordering::Relaxed);
+            state.last_outcome.store(1, Ordering::Relaxed);
             Ok(target)
         })
         .await
@@ -1253,13 +1373,76 @@ impl Storage for RocksDBStorage {
                 db.flush_wal(true)
             }
             .and_then(|()| db.flush());
-            if synced.is_err() {
-                state.dirty.store(true, Ordering::SeqCst);
+            match synced {
+                Ok(()) => state.last_sync_ms.store(unix_millis(), Ordering::Relaxed),
+                Err(_) => state.dirty.store(true, Ordering::SeqCst),
             }
             Ok(synced?)
         })
         .await
         .map_err(|e| DiskDBError::Database(format!("Flush task failed: {}", e)))?
+    }
+
+    fn stats(&self) -> StorageStats {
+        let wal_sync = (self.sync_mode == SyncMode::EverySec).then(|| WalSyncStats {
+            last_sync_unix_ms: self.sync_state.last_sync_ms.load(Ordering::Relaxed),
+            unsynced_writes: self.sync_state.dirty.load(Ordering::Relaxed),
+            syncs: self.sync_state.syncs.load(Ordering::Relaxed),
+            failures: self.sync_state.sync_failures.load(Ordering::Relaxed),
+        });
+        let backup = BackupStats {
+            last_success_unix: self.backup_state.last_success.load(Ordering::Relaxed),
+            last_ok: match self.backup_state.last_outcome.load(Ordering::Relaxed) {
+                0 => None,
+                outcome => Some(outcome == 1),
+            },
+            completed: self.backup_state.completed.load(Ordering::Relaxed),
+            failed: self.backup_state.failed.load(Ordering::Relaxed),
+            in_progress: self.backup_state.in_progress.load(Ordering::Relaxed) > 0,
+        };
+        let gauges = STORAGE_GAUGES
+            .iter()
+            .filter_map(|(name, property, help)| {
+                self.rocksdb_property(property).map(|value| StorageGauge { name, help, value })
+            })
+            .collect();
+        StorageStats {
+            engine: "rocksdb",
+            storage_format: Some(if self.v2.is_some() { self.format.format_version } else { 1 }),
+            sync_mode: Some(self.sync_mode.as_str()),
+            wal_sync,
+            backup: Some(backup),
+            gauges,
+        }
+    }
+
+    async fn key_count(&self, now_ms: u64) -> Result<u64> {
+        let db = self.db.clone();
+        let format2 = self.v2.is_some();
+        // A walk over every key: off the async worker threads.
+        tokio::task::spawn_blocking(move || count_user_keys(&db, format2, now_ms))
+            .await
+            .map_err(|e| DiskDBError::Database(format!("Key count task failed: {}", e)))?
+    }
+
+    async fn set_strings(&self, pairs: Vec<(String, String)>) -> Result<()> {
+        if let Some(v2) = &self.v2 {
+            return v2.set_strings(&pairs, SystemClock.now_ms()).await;
+        }
+        // Check every key before acting on any, so that a request naming a
+        // reserved key has no effect at all.
+        for (key, _) in &pairs {
+            check_user_key(key)?;
+        }
+        // One batch: all of the keys are set or none is. A key named more
+        // than once gets its last value, since a later put wins.
+        let mut batch = WriteBatch::default();
+        for (key, value) in pairs {
+            let serialized = bincode::serialize(&DataType::String(value))
+                .map_err(|e| DiskDBError::Database(format!("Serialization error: {}", e)))?;
+            batch.put(key.as_bytes(), serialized);
+        }
+        self.write(batch).await
     }
 
     fn command_engine(&self) -> Option<&dyn CommandEngine> {

@@ -1,4 +1,4 @@
-//! Hash commands: `HSET`, `HGET`, `HDEL`, `HGETALL`, `HEXISTS`.
+//! Hash commands: `HSET`, `HGET`, `HMGET`, `HLEN`, `HDEL`, `HGETALL`, `HEXISTS`.
 //!
 //! Fields are stored in ascending byte order, which is also the order
 //! `HGETALL` returns them in.
@@ -76,41 +76,114 @@ impl V2Engine {
         }
     }
 
-    pub(super) fn hset(&self, key: &str, field: &str, value: &str, now: u64) -> Result<Outcome> {
+    /// `HSET` with one field or with many: every field is set in the one
+    /// batch, and the reply is the number of fields that were new. A field
+    /// given more than once gets the last value given for it and counts
+    /// once.
+    pub(super) fn hset(&self, key: &str, given: &[(String, String)], now: u64) -> Result<Outcome> {
+        // Ascending by field, each field once with its last value. The sort
+        // is stable, so the last of equal fields is the last one given.
+        let mut new: Vec<(&[u8], &[u8])> =
+            given.iter().map(|(field, value)| (field.as_bytes(), value.as_bytes())).collect();
+        if new.len() > 1 {
+            new.sort_by(|a, b| a.0.cmp(b.0));
+            let mut distinct: Vec<(&[u8], &[u8])> = Vec::with_capacity(new.len());
+            for pair in new {
+                match distinct.last_mut() {
+                    Some(last) if last.0 == pair.0 => *last = pair,
+                    _ => distinct.push(pair),
+                }
+            }
+            new = distinct;
+        }
+
         let record = self.read(key)?;
         let state = State::of(key, record.as_deref(), now)?;
         let (stored, stale) = state.stored_for_write::<CountedBody>(key, ValueType::Hash)?;
-        let (mut pairs, expiry_ms) = match stored {
+        let (old, expiry_ms) = match stored {
             Some(Stored::PerElement { body, expiry_ms }) => {
-                // One point read to learn whether the field is new; the
+                // One point read per field to learn whether it is new; the
                 // field's record is written either way, the header only
                 // when the count changes.
-                let is_new = self.element(body.cid, PART_MAIN, field.as_bytes())?.is_none();
                 let mut changes = Changes::new();
-                changes.put_element(body.cid, PART_MAIN, field.as_bytes(), value.as_bytes());
-                if is_new {
-                    changes.put_header(key, &hash_header(expiry_ms, body.cid, body.count.saturating_add(1)));
+                let mut added = 0u64;
+                for (field, value) in &new {
+                    if self.element(body.cid, PART_MAIN, field)?.is_none() {
+                        added += 1;
+                    }
+                    changes.put_element(body.cid, PART_MAIN, field, value);
                 }
-                return Ok(changes.into_outcome(Response::Integer(i64::from(is_new))));
+                if added > 0 {
+                    changes.put_header(key, &hash_header(expiry_ms, body.cid, body.count.saturating_add(added)));
+                }
+                return Ok(changes.into_outcome(Response::Integer(added as i64)));
             }
             Some(Stored::Inline(existing)) => {
                 (inline::decode_hash(existing.body).map_err(|e| keys::corrupt(key, e))?, existing.expiry_ms)
             }
             None => (Vec::new(), None),
         };
-        let is_new = match pairs.binary_search_by(|(stored, _)| (*stored).cmp(field.as_bytes())) {
-            Ok(at) => {
-                pairs[at].1 = value.as_bytes();
-                false
+        // Merge the two ascending lists; a new value replaces an old one.
+        let mut pairs: Vec<(&[u8], &[u8])> = Vec::with_capacity(old.len() + new.len());
+        let mut added = 0i64;
+        let mut old = old.into_iter().peekable();
+        for pair in new {
+            while let Some(kept) = old.next_if(|stored| stored.0 < pair.0) {
+                pairs.push(kept);
             }
-            Err(at) => {
-                pairs.insert(at, (field.as_bytes(), value.as_bytes()));
-                true
+            if old.next_if(|stored| stored.0 == pair.0).is_none() {
+                added += 1;
             }
-        };
+            pairs.push(pair);
+        }
+        pairs.extend(old);
         let mut changes = Changes::replacing(key, stale);
         self.store_hash(&mut changes, key, expiry_ms, &pairs)?;
-        Ok(changes.into_outcome(Response::Integer(i64::from(is_new))))
+        Ok(changes.into_outcome(Response::Integer(added)))
+    }
+
+    /// `HMGET`: the value of each field, nil for one the hash does not
+    /// have; all nil for a missing key.
+    pub(super) fn hmget(&self, key: &str, fields: &[String], now: u64) -> Result<Outcome> {
+        let record = self.read(key)?;
+        let state = State::of(key, record.as_deref(), now)?;
+        let mut reply = Vec::with_capacity(fields.len());
+        match state.stored::<CountedBody>(key, ValueType::Hash)? {
+            None => reply.resize(fields.len(), Response::Null),
+            Some(Stored::Inline(existing)) => {
+                let pairs = inline::decode_hash(existing.body).map_err(|e| keys::corrupt(key, e))?;
+                for field in fields {
+                    reply.push(match pairs.binary_search_by(|(stored, _)| (*stored).cmp(field.as_bytes())) {
+                        Ok(at) => bulk(key, pairs[at].1)?,
+                        Err(_) => Response::Null,
+                    });
+                }
+            }
+            Some(Stored::PerElement { body, .. }) => {
+                for field in fields {
+                    reply.push(match self.element(body.cid, PART_MAIN, field.as_bytes())? {
+                        Some(value) => bulk(key, &value)?,
+                        None => Response::Null,
+                    });
+                }
+            }
+        }
+        Ok(Outcome::reply(Response::Array(reply)))
+    }
+
+    /// `HLEN`: the number of fields; 0 for a missing key. A per-element
+    /// hash keeps its count in the header, so nothing is scanned.
+    pub(super) fn hlen(&self, key: &str, now: u64) -> Result<Outcome> {
+        let record = self.read(key)?;
+        let state = State::of(key, record.as_deref(), now)?;
+        let count = match state.stored::<CountedBody>(key, ValueType::Hash)? {
+            None => 0,
+            Some(Stored::Inline(existing)) => {
+                inline::decode_hash(existing.body).map_err(|e| keys::corrupt(key, e))?.len() as u64
+            }
+            Some(Stored::PerElement { body, .. }) => body.count,
+        };
+        Ok(Outcome::reply(Response::Integer(count as i64)))
     }
 
     pub(super) fn hget(&self, key: &str, field: &str, now: u64) -> Result<Outcome> {

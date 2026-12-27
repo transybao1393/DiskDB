@@ -50,7 +50,7 @@ use diskdb::clock::{Clock, ManualClock};
 use diskdb::commands::CommandExecutor;
 use diskdb::config::SyncMode;
 use diskdb::data_types::{parse_stream_range, DataType, XAddId};
-use diskdb::protocol::{Request, Response};
+use diskdb::protocol::{Request, Response, SetCondition, SlowlogAction};
 use diskdb::scan::{self, cursor_after, Position};
 use diskdb::storage::engine::{CommandEngine, EngineContext};
 use diskdb::storage::format::{FormatMarker, FORMAT_MARKER_KEY};
@@ -344,6 +344,12 @@ const STREAM_FIELDS: &[&str] = &["z", "f0", "a", "f1", "m", "f2", "b", "f3", "f"
 #[derive(Clone, Copy, Debug)]
 enum Op {
     Get, Set, Incr, Decr, IncrBy, DecrBy, Append,
+    // The extra operations: see [`EXTRA_WEIGHTS`].
+    SetWith, SetNx, StrLen, MGet, MSet,
+    HSetMany, HMGet, HLen, DbSize, Slowlog, InfoSection, XRangeEntries,
+    /// One `HSET` with 130 to 330 fields, which takes a hash across the
+    /// thresholds of the per-element encoding in a single command.
+    HashBurst,
     LPush, RPush, LPop, RPop, LRange, LLen,
     SAdd, SRem, SMembers, SIsMember, SCard,
     HSet, HGet, HDel, HGetAll, HExists,
@@ -381,6 +387,38 @@ const WEIGHTS: &[(u32, Op)] = &[
     (3, Op::Burst), (2, Op::Drain), (24, Op::Churn),
 ];
 
+/// One command in this many is an extra operation.
+const EXTRA_EVERY: u64 = 9;
+
+/// The operations added after the others, and how often each is chosen
+/// among them. They are chosen, and their arguments made, with a random
+/// number generator of their own ([`Generator::extra`]), so that the stream
+/// of the operations in [`WEIGHTS`] is for every seed what it was before
+/// these existed, with the extra commands in between.
+const EXTRA_WEIGHTS: &[(u32, Op)] = &[
+    (4, Op::SetWith), (2, Op::SetNx), (2, Op::StrLen), (3, Op::MGet), (3, Op::MSet),
+    (6, Op::HSetMany), (4, Op::HMGet), (3, Op::HLen), (2, Op::DbSize), (1, Op::Slowlog), (2, Op::InfoSection),
+    (5, Op::XRangeEntries), (1, Op::HashBurst),
+];
+
+/// Choose one operation by its weight.
+fn pick_weighted(rng: &mut Rng, weights: &[(u32, Op)]) -> Op {
+    let total: u32 = weights.iter().map(|(weight, _)| weight).sum();
+    let mut ticket = rng.below(total as u64) as u32;
+    weights
+        .iter()
+        .find(|(weight, _)| {
+            if ticket < *weight {
+                true
+            } else {
+                ticket -= weight;
+                false
+            }
+        })
+        .map(|(_, op)| *op)
+        .expect("the ticket is below the total weight")
+}
+
 /// One generated command and the time the clock shows when it runs.
 #[derive(Clone, Debug)]
 struct Step {
@@ -401,6 +439,11 @@ enum Queued {
 
 struct Generator {
     rng: Rng,
+    /// The generator of the extra operations ([`EXTRA_WEIGHTS`]). While
+    /// one of them is being made and emitted it is swapped with `rng`.
+    extra: Rng,
+    /// The commands in the queue are those of an extra operation.
+    in_extra: bool,
     options: GeneratorOptions,
     now_ms: u64,
     /// Commands already decided: a burst or a drain is many commands.
@@ -415,6 +458,8 @@ impl Generator {
         let now_ms = 1_700_000_000_000 + rng.below(1_000_000);
         Generator {
             rng,
+            extra: Rng(seed ^ 0x5EED_0F7E_E872_A0B5),
+            in_extra: false,
             options,
             now_ms,
             queue: VecDeque::new(),
@@ -423,23 +468,32 @@ impl Generator {
     }
 
     fn next_step(&mut self) -> Step {
+        if self.queue.is_empty() {
+            self.in_extra = self.extra.chance(1, EXTRA_EVERY);
+            if self.in_extra {
+                std::mem::swap(&mut self.rng, &mut self.extra);
+                let op = pick_weighted(&mut self.rng, EXTRA_WEIGHTS);
+                self.produce(op);
+                std::mem::swap(&mut self.rng, &mut self.extra);
+                self.in_extra = !self.queue.is_empty();
+            }
+        }
+        if self.in_extra {
+            // The clock's step for this command is the extra generator's too.
+            std::mem::swap(&mut self.rng, &mut self.extra);
+            let step = self.emit();
+            std::mem::swap(&mut self.rng, &mut self.extra);
+            return step;
+        }
         while self.queue.is_empty() {
-            let total: u32 = WEIGHTS.iter().map(|(weight, _)| weight).sum();
-            let mut ticket = self.rng.below(total as u64) as u32;
-            let op = WEIGHTS
-                .iter()
-                .find(|(weight, _)| {
-                    if ticket < *weight {
-                        true
-                    } else {
-                        ticket -= weight;
-                        false
-                    }
-                })
-                .map(|(_, op)| *op)
-                .expect("the ticket is below the total weight");
+            let op = pick_weighted(&mut self.rng, WEIGHTS);
             self.produce(op);
         }
+        self.emit()
+    }
+
+    /// Move the clock and take the next command from the queue.
+    fn emit(&mut self) -> Step {
         // The clock mostly stands still or creeps forward, sometimes jumps,
         // and sometimes goes backwards.
         match self.rng.below(100) {
@@ -475,6 +529,17 @@ impl Generator {
             self.rng.pick(&preferred_keys(kind)).to_string()
         } else {
             self.rng.pick(&KEYS).to_string()
+        }
+    }
+
+    /// Like [`Generator::key`], but rarely a key of another type: for the
+    /// commands that replace whatever a key holds, which would otherwise
+    /// leave few collections to grow large.
+    fn own_key(&mut self, kind: Kind) -> String {
+        if self.rng.chance(1, 8) {
+            self.key(kind)
+        } else {
+            self.rng.pick(&preferred_keys(kind)).to_string()
         }
     }
 
@@ -771,6 +836,30 @@ impl Generator {
             Op::IncrBy => Request::IncrBy { key: self.key(Kind::Str), delta: self.delta() },
             Op::DecrBy => Request::DecrBy { key: self.key(Kind::Str), delta: self.delta() },
             Op::Append => Request::Append { key: self.key(Kind::Str), value: self.string_value() },
+            Op::SetWith => Request::SetWith {
+                key: self.own_key(Kind::Str),
+                value: self.string_value(),
+                condition: *self.rng.pick(&[None, Some(SetCondition::IfAbsent), Some(SetCondition::IfExists)]),
+                get: self.rng.chance(1, 2),
+            },
+            Op::SetNx => Request::SetNx { key: self.own_key(Kind::Str), value: self.string_value() },
+            Op::StrLen => Request::StrLen { key: self.key(Kind::Str) },
+            Op::MGet => Request::MGet { keys: self.keys() },
+            // Mostly string keys, now and then a key twice. One time in
+            // five keys of any type: `MSET` replaces whatever is there, a
+            // per-element collection too.
+            Op::MSet => {
+                let keys = if self.rng.chance(1, 5) {
+                    self.keys()
+                } else {
+                    let mut keys: Vec<String> = (0..self.rng.between(1, 3)).map(|_| self.own_key(Kind::Str)).collect();
+                    if self.rng.chance(1, 4) {
+                        keys.push(keys[0].clone());
+                    }
+                    keys
+                };
+                Request::MSet { pairs: keys.into_iter().map(|key| (key, self.string_value())).collect() }
+            }
 
             Op::LPush => Request::LPush { key: self.key(Kind::List), values: self.tokens(5) },
             Op::RPush => Request::RPush { key: self.key(Kind::List), values: self.tokens(5) },
@@ -786,7 +875,30 @@ impl Generator {
             Op::SCard => Request::SCard { key: self.key(Kind::Set) },
 
             Op::HSet => Request::HSet { key: self.key(Kind::Hash), field: self.token(), value: self.token() },
+            // Now and then a field twice: it gets its last value and
+            // counts once.
+            Op::HSetMany => {
+                let fields = self.tokens(6);
+                Request::HSetMany {
+                    key: self.key(Kind::Hash),
+                    pairs: fields.into_iter().map(|field| (field, self.token())).collect(),
+                }
+            }
             Op::HGet => Request::HGet { key: self.key(Kind::Hash), field: self.token() },
+            Op::HMGet => Request::HMGet { key: self.key(Kind::Hash), fields: self.tokens(5) },
+            Op::HLen => Request::HLen { key: self.key(Kind::Hash) },
+            Op::HashBurst => {
+                let key = self.rng.pick(&preferred_keys(Kind::Hash)).to_string();
+                // Mostly from nothing, so that the key certainly is a hash.
+                if self.rng.chance(7, 10) {
+                    self.enqueue(Request::Del { keys: vec![key.clone()] });
+                }
+                let base = self.rng.below(BURST_TOKENS);
+                let pairs = (0..130 + self.rng.below(201))
+                    .map(|i| (format!("e{}", (base + i) % BURST_TOKENS), self.token()))
+                    .collect();
+                Request::HSetMany { key, pairs }
+            }
             Op::HDel => Request::HDel { key: self.key(Kind::Hash), fields: self.tokens(5) },
             Op::HGetAll => Request::HGetAll { key: self.key(Kind::Hash) },
             Op::HExists => Request::HExists { key: self.key(Kind::Hash), field: self.token() },
@@ -829,19 +941,26 @@ impl Generator {
                 5..=7 => return self.id_exhaustion(),
                 _ => Request::XAdd { key: self.key(Kind::Stream), id: self.stream_id(), fields: self.stream_fields() },
             },
-            Op::XRange => Request::XRange {
-                key: self.key(Kind::Stream),
-                start: self.stream_bound(true),
-                end: self.stream_bound(false),
-                count: match self.rng.below(10) {
+            Op::XRange | Op::XRangeEntries => {
+                let key = self.key(Kind::Stream);
+                let start = self.stream_bound(true);
+                let end = self.stream_bound(false);
+                let count = match self.rng.below(10) {
                     0..=4 => None,
                     5 => Some(0),
                     6 => Some(1),
                     7 => Some(2),
                     8 => Some(1000),
                     _ => Some(usize::MAX),
-                },
-            },
+                };
+                // The flat shape of the line protocol, or the nested one a
+                // RESP client gets.
+                if matches!(op, Op::XRangeEntries) {
+                    Request::XRangeEntries { key, start, end, count }
+                } else {
+                    Request::XRange { key, start, end, count }
+                }
+            }
             Op::XLen => Request::XLen { key: self.key(Kind::Stream) },
 
             Op::Type => {
@@ -854,6 +973,18 @@ impl Generator {
             Op::Echo => Request::Echo { message: self.token() },
             Op::FlushDb => Request::FlushDb,
             Op::Info => Request::Info,
+            Op::InfoSection => Request::InfoSection {
+                section: self.rng.pick(&["server", "Stats", "commandstats", "storage", "ALL", "nosuch", ""]).to_string(),
+            },
+            Op::DbSize => Request::DbSize,
+            Op::Slowlog => Request::Slowlog {
+                action: *self.rng.pick(&[
+                    SlowlogAction::Get { count: None },
+                    SlowlogAction::Get { count: Some(2) },
+                    SlowlogAction::Len,
+                    SlowlogAction::Reset,
+                ]),
+            },
             // Only names that are refused: a successful backup replies with a
             // path, which differs per database. One is made at the end of a run.
             Op::Backup => Request::Backup {
@@ -1165,7 +1296,11 @@ impl Generator {
 fn command_name(request: &Request) -> &'static str {
     match request {
         Request::Get { .. } => "GET",
-        Request::Set { .. } => "SET",
+        Request::Set { .. } | Request::SetWith { .. } => "SET",
+        Request::SetNx { .. } => "SETNX",
+        Request::StrLen { .. } => "STRLEN",
+        Request::MGet { .. } => "MGET",
+        Request::MSet { .. } => "MSET",
         Request::Incr { .. } => "INCR",
         Request::Decr { .. } => "DECR",
         Request::IncrBy { .. } => "INCRBY",
@@ -1182,7 +1317,9 @@ fn command_name(request: &Request) -> &'static str {
         Request::SMembers { .. } => "SMEMBERS",
         Request::SIsMember { .. } => "SISMEMBER",
         Request::SCard { .. } => "SCARD",
-        Request::HSet { .. } => "HSET",
+        Request::HSet { .. } | Request::HSetMany { .. } => "HSET",
+        Request::HMGet { .. } => "HMGET",
+        Request::HLen { .. } => "HLEN",
         Request::HGet { .. } => "HGET",
         Request::HDel { .. } => "HDEL",
         Request::HGetAll { .. } => "HGETALL",
@@ -1199,7 +1336,7 @@ fn command_name(request: &Request) -> &'static str {
         Request::JsonGet { .. } => "JSON.GET",
         Request::JsonDel { .. } => "JSON.DEL",
         Request::XAdd { .. } => "XADD",
-        Request::XRange { .. } => "XRANGE",
+        Request::XRange { .. } | Request::XRangeEntries { .. } => "XRANGE",
         Request::XLen { .. } => "XLEN",
         Request::Type { .. } => "TYPE",
         Request::Del { .. } => "DEL",
@@ -1207,7 +1344,9 @@ fn command_name(request: &Request) -> &'static str {
         Request::Ping => "PING",
         Request::Echo { .. } => "ECHO",
         Request::FlushDb => "FLUSHDB",
-        Request::Info => "INFO",
+        Request::Info | Request::InfoSection { .. } => "INFO",
+        Request::DbSize => "DBSIZE",
+        Request::Slowlog { .. } => "SLOWLOG",
         Request::Backup { .. } => "BACKUP",
         Request::Auth { .. } => "AUTH",
         Request::Quit => "QUIT",
@@ -1219,11 +1358,12 @@ fn command_name(request: &Request) -> &'static str {
 }
 
 /// Every command the executor implements.
-const ALL_COMMANDS: [&str; 51] = [
+const ALL_COMMANDS: [&str; 59] = [
+    "SETNX", "STRLEN", "MGET", "MSET", "HMGET", "HLEN", "DBSIZE", "SLOWLOG", "INFO",
     "GET", "SET", "INCR", "DECR", "INCRBY", "DECRBY", "APPEND", "LPUSH", "RPUSH", "LPOP", "RPOP", "LRANGE", "LLEN",
     "SADD", "SREM", "SMEMBERS", "SISMEMBER", "SCARD", "HSET", "HGET", "HDEL", "HGETALL", "HEXISTS", "ZADD", "ZREM",
     "ZRANGE", "ZSCORE", "ZCARD", "HSCAN", "SSCAN", "ZSCAN", "JSON.SET", "JSON.GET", "JSON.DEL", "XADD", "XRANGE", "XLEN", "TYPE", "DEL",
-    "EXISTS", "PING", "ECHO", "FLUSHDB", "INFO", "BACKUP", "AUTH", "QUIT", "HELLO", "SELECT", "CLIENT", "COMMAND",
+    "EXISTS", "PING", "ECHO", "FLUSHDB", "BACKUP", "AUTH", "QUIT", "HELLO", "SELECT", "CLIENT", "COMMAND",
 ];
 
 // ---------------------------------------------------------------------------
@@ -1376,6 +1516,22 @@ fn page_fault(kind: ScanKind, count: usize, after: Option<&[u8]>, next: &str, el
 fn canonical(request: &Request, reply: Response, comparison: &Comparison) -> Response {
     let reply = without_nil_strings(reply);
     match request {
+        // What the executor counts about itself: the uptime, the calls and
+        // the microseconds of each command and the memory of the process
+        // are not the same in two executors. What must agree is which
+        // sections an `INFO` has and which lines each section has, apart
+        // from the lines of the commands, whose times differ, and those of
+        // the storage, which the formats do not share.
+        Request::Info | Request::InfoSection { .. } => match reply {
+            Response::String(Some(text)) => string_array(info_outline(&text)),
+            other => other,
+        },
+        // A command is slow or not by the clock of the machine.
+        Request::Slowlog { action } => match (action, reply) {
+            (SlowlogAction::Get { .. }, Response::Array(_)) => Response::Array(Vec::new()),
+            (SlowlogAction::Len, Response::Integer(_)) => Response::Integer(0),
+            (_, other) => other,
+        },
         Request::SMembers { .. } if comparison.set_member_order != ReplyOrder::Exact => sorted_members(reply),
         Request::HGetAll { .. } if comparison.hash_field_order != ReplyOrder::Exact => sorted_pairs(reply),
         _ => reply,
@@ -1418,6 +1574,24 @@ fn repeated_on_right(request: &Request, reply: &Response, comparison: &Compariso
     let items = string_items(reply.clone()).ok()?;
     let names: Vec<&String> = items.iter().step_by(step).collect();
     names.windows(2).find(|pair| pair[0] == pair[1]).map(|pair| format!("{:?} is returned twice", pair[0]))
+}
+
+/// The section titles of an `INFO` text and the names of the lines of each
+/// section, without the lines of the `Commandstats` and `Storage` sections.
+fn info_outline(text: &str) -> Vec<String> {
+    let mut outline = Vec::new();
+    let mut names_differ = false;
+    for line in text.lines() {
+        if let Some(title) = line.strip_prefix("# ") {
+            names_differ = matches!(title, "Commandstats" | "Storage");
+            outline.push(line.to_string());
+        } else if !names_differ {
+            if let Some((name, _)) = line.split_once(':') {
+                outline.push(name.to_string());
+            }
+        }
+    }
+    outline
 }
 
 fn without_nil_strings(reply: Response) -> Response {
@@ -2004,6 +2178,8 @@ impl Stats {
             (Request::ZCard { .. }, Response::Integer(n)) => ("zset", *n as usize),
             (Request::XLen { .. }, Response::Integer(n)) => ("stream", *n as usize),
             (Request::HGetAll { .. }, Response::Array(items)) => ("hash", items.len() / 2),
+            (Request::HLen { .. }, Response::Integer(n)) => ("hash", *n as usize),
+            (Request::StrLen { .. }, Response::Integer(n)) => ("string bytes", *n as usize),
             (Request::Get { .. }, Response::String(Some(text))) => ("string bytes", text.len()),
             _ => return,
         };
@@ -2549,6 +2725,15 @@ impl Storage for SeamStorage {
     async fn flush(&self) -> Result<()> {
         self.inner.flush().await
     }
+    fn stats(&self) -> diskdb::storage::StorageStats {
+        self.inner.stats()
+    }
+    async fn key_count(&self, now_ms: u64) -> Result<u64> {
+        self.inner.key_count(now_ms).await
+    }
+    async fn set_strings(&self, pairs: Vec<(String, String)>) -> Result<()> {
+        self.inner.set_strings(pairs).await
+    }
     fn command_engine(&self) -> Option<&dyn CommandEngine> {
         Some(self.engine.as_ref())
     }
@@ -2656,6 +2841,14 @@ impl Storage for ForgetfulStorage {
     async fn flush(&self) -> Result<()> {
         self.inner.flush().await
     }
+    fn stats(&self) -> diskdb::storage::StorageStats {
+        self.inner.stats()
+    }
+    async fn key_count(&self, now_ms: u64) -> Result<u64> {
+        self.inner.key_count(now_ms).await
+    }
+    // `set_strings` is the trait's own: one `set` per key, through the
+    // `set` above.
 }
 
 fn forgetful_format1(drop_from: usize, dropped: Arc<AtomicUsize>) -> EngineSpec {
@@ -3285,7 +3478,11 @@ fn reaches_the_engine(request: &Request) -> bool {
     match request {
         Request::ZAdd { members, .. } => !members.iter().any(|(score, _)| score.is_nan()),
         Request::XAdd { id, .. } => XAddId::parse(id).is_ok(),
-        Request::XRange { start, end, .. } => parse_stream_range(start, end).is_ok(),
+        Request::XRange { start, end, .. } | Request::XRangeEntries { start, end, .. } => {
+            parse_stream_range(start, end).is_ok()
+        }
+        // Answered from the executor's counters and the storage's report.
+        Request::Info | Request::InfoSection { .. } | Request::DbSize | Request::Slowlog { .. } => false,
         Request::HScan { cursor, count, .. } | Request::SScan { cursor, count, .. } | Request::ZScan { cursor, count, .. } => {
             scan::arguments(cursor, *count).is_ok()
         }
@@ -3330,7 +3527,10 @@ fn a_wrong_reply_during_an_audit_is_caught() {
 
 #[test]
 fn a_dropped_write_is_caught() {
-    for drop_from in [40, 400, 800] {
+    // A dropped write that the next command to the key overwrites leaves
+    // no trace; the numbers are ones where the write that is dropped has
+    // some effect later.
+    for drop_from in [40, 450, 800] {
         let dropped = Arc::new(AtomicUsize::new(0));
         let forgetful = forgetful_format1(drop_from, dropped.clone());
         let outcome = block_on(run_differential(RunConfig::new(9, 2000), &format1(), &forgetful));

@@ -68,6 +68,7 @@ pub enum CommandType {
     DecrBy,
     Backup,
     Auth,
+    SetNx,
 }
 
 #[repr(C)]
@@ -278,10 +279,24 @@ impl SafeParser {
             CommandType::SCard => Request::SCard { 
                 key: get_arg(0) 
             },
-            CommandType::HSet => Request::HSet { 
+            CommandType::HSet if parsed.arg_count == 3 => Request::HSet {
                 key: get_arg(0),
                 field: get_arg(1),
                 value: get_arg(2),
+            },
+            CommandType::HSet => {
+                // The C parser passed three or more arguments; they must be
+                // a key and whole field/value pairs.
+                let count = parsed.arg_count as usize;
+                if count % 2 == 0 {
+                    return Err(DiskDBError::Protocol("HSET requires a key and field/value pairs".into()));
+                }
+                let pairs = (1..count).step_by(2).map(|i| (get_arg(i), get_arg(i + 1))).collect();
+                Request::HSetMany { key: get_arg(0), pairs }
+            },
+            CommandType::SetNx => Request::SetNx {
+                key: get_arg(0),
+                value: get_arg(1),
             },
             CommandType::HGet => Request::HGet { 
                 key: get_arg(0),
@@ -414,6 +429,7 @@ impl SafeParser {
                 message: get_arg(0) 
             },
             CommandType::FlushDb => Request::FlushDb,
+            CommandType::Info if parsed.arg_count > 0 => Request::InfoSection { section: get_arg(0) },
             CommandType::Info => Request::Info,
             CommandType::Backup => Request::Backup {
                 name: if parsed.arg_count > 0 { Some(get_arg(0)) } else { None },
@@ -450,7 +466,8 @@ thread_local! {
 
 /// Commands the C parser's command table does not have. Their lines go to
 /// the Rust parser.
-const RUST_ONLY_COMMANDS: [&str; 3] = ["HSCAN", "SSCAN", "ZSCAN"];
+const RUST_ONLY_COMMANDS: [&str; 10] =
+    ["HSCAN", "SSCAN", "ZSCAN", "STRLEN", "MGET", "MSET", "HMGET", "HLEN", "DBSIZE", "SLOWLOG"];
 
 /// Parse request using thread-local C parser
 pub fn parse_request_fast(input: &str) -> Result<Request> {

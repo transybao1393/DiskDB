@@ -767,12 +767,16 @@ class DiskDB:
         return int(ms), int(seq)
 
     @classmethod
-    def _parse_stream_entries(cls, items: List[str]) -> List[Dict[str, Any]]:
+    def _parse_stream_entries(cls, items: List[Any]) -> List[Dict[str, Any]]:
         """
-        Split a flat XRANGE reply into entries.
+        Turn an XRANGE reply into entries.
 
-        The server sends one flat array: an ID, then its field-value pairs,
-        then the next ID. The first item is an ID. After it, items are read
+        The server sends one array per entry, as Redis does: the ID, then
+        an array of its fields and values. Such a reply is read as it is.
+
+        An older server sends one flat array instead: an ID, then
+        its field-value pairs, then the next ID. That is split by
+        position. The first item is an ID. After it, items are read
         two at a time as a field name and its value, so a value is never
         looked at and may be anything. An item in a field-name position
         starts the next entry when it is an ID ("<ms>-<seq>") greater than
@@ -782,6 +786,17 @@ class DiskDB:
         One case cannot be told apart: a field whose name is itself an ID
         greater than its entry's ID is read as the start of a new entry.
         """
+        if items and isinstance(items[0], list):
+            entries = []
+            for item in items:
+                if not (isinstance(item, list) and len(item) == 2 and isinstance(item[0], str)
+                        and isinstance(item[1], list) and len(item[1]) % 2 == 0):
+                    raise ConnectionError("Protocol error: an XRANGE entry is not an ID and its field-value pairs")
+                flat = item[1]
+                pairs = [(flat[n], flat[n + 1]) for n in range(0, len(flat), 2)]
+                entries.append({"id": item[0], "fields": dict(pairs), "pairs": pairs})
+            return entries
+
         entries = []
         i = 0
         while i < len(items):

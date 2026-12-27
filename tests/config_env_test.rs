@@ -141,6 +141,91 @@ fn an_invalid_tls_switch_is_refused() {
 }
 
 #[test]
+fn an_invalid_slow_log_threshold_is_refused() {
+    for value in ["fast", "-1", "10ms", "1.5", "99999999999999999999999999"] {
+        assert_refused("DISKDB_SLOWLOG_MS", value);
+    }
+}
+
+#[test]
+fn an_invalid_metrics_port_is_refused() {
+    for value in ["99999", "65536", "abc", "-1", "9100x", "on"] {
+        assert_refused("DISKDB_METRICS_PORT", value);
+    }
+}
+
+/// The metrics endpoint may not be asked for on the server's own port.
+#[test]
+fn a_metrics_port_equal_to_the_port_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let mut child = server(&dir, &[("DISKDB_PORT", "6399"), ("DISKDB_METRICS_PORT", "6399")]).spawn().unwrap();
+    let status = wait_for_exit(&mut child);
+    let mut stderr = String::new();
+    child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
+    assert_eq!(status.code(), Some(2), "stderr: {}", stderr);
+    assert!(stderr.contains("DISKDB_METRICS_PORT") && stderr.contains("6399"), "{:?}", stderr);
+    assert!(!dir.path().join("db").exists(), "a database was created");
+}
+
+/// Send `request` to `addr` and return all the server sends before it
+/// closes the connection.
+fn exchange(addr: std::net::SocketAddr, request: &str, read_until_close: bool) -> String {
+    use std::io::Write;
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(DEADLINE)).unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut reply = Vec::new();
+    if read_until_close {
+        stream.read_to_end(&mut reply).unwrap();
+    } else {
+        let mut chunk = [0u8; 4096];
+        while !reply.ends_with(b"\n") {
+            let read = stream.read(&mut chunk).unwrap();
+            assert!(read > 0, "the server closed the connection");
+            reply.extend_from_slice(&chunk[..read]);
+        }
+    }
+    String::from_utf8(reply).unwrap()
+}
+
+/// The binary with both settings: it reports the metrics endpoint with the
+/// other listeners, serves it, and applies the slow-log threshold.
+#[test]
+fn the_metrics_port_and_the_slow_log_threshold_are_applied() {
+    let dir = TempDir::new().unwrap();
+    let mut child = server(&dir, &[("DISKDB_METRICS_PORT", "0"), ("DISKDB_SLOWLOG_MS", " 250 ")]).spawn().unwrap();
+    let listening = common::wait_for_listeners(&mut child, 2, DEADLINE);
+    let tcp = listening.tcp.expect("no TCP listener was reported");
+    let metrics = listening.metrics.expect("no metrics endpoint was reported");
+    assert!(metrics.ip().is_loopback() && metrics.port() != 0 && metrics.port() != tcp.port(), "{}", metrics);
+
+    assert_eq!(exchange(tcp, "SET key value\n", false), "OK\n");
+    let info = exchange(tcp, "*2\r\n$4\r\nINFO\r\n$5\r\nstats\r\n", false);
+    assert!(info.contains("slowlog_threshold_ms:250\r\n"), "{:?}", info);
+    let scraped = exchange(metrics, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n", true);
+    assert!(scraped.starts_with("HTTP/1.1 200 OK\r\n"), "{:?}", scraped);
+    assert!(scraped.contains("diskdb_command_calls_total{cmd=\"set\"} 1\n"), "{}", scraped);
+    assert!(scraped.contains("diskdb_slowlog_threshold_seconds 0.250000\n"), "{}", scraped);
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Without `DISKDB_METRICS_PORT` there is no endpoint: one listener only.
+#[test]
+fn there_is_no_metrics_endpoint_unless_asked_for() {
+    let dir = TempDir::new().unwrap();
+    let mut child = server(&dir, &[("DISKDB_METRICS_PORT", ""), ("DISKDB_SLOWLOG_MS", "0")]).spawn().unwrap();
+    let listening = common::wait_for_listeners(&mut child, 1, DEADLINE);
+    let tcp = listening.tcp.unwrap();
+    assert!(listening.metrics.is_none());
+    let info = exchange(tcp, "*1\r\n$4\r\nINFO\r\n", false);
+    assert!(info.contains("metrics_port:0\r\n") && info.contains("slowlog_threshold_ms:0\r\n"), "{:?}", info);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
 fn empty_values_count_as_unset() {
     assert_accepted(&[
         ("DISKDB_MAX_CONNECTIONS", ""),

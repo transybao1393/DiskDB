@@ -1,7 +1,8 @@
 use crate::clock::{Clock, SystemClock};
 use crate::data_types::{parse_stream_range, DataType, XAddId, NOT_A_FLOAT, WRONGTYPE};
 use crate::error::{DiskDBError, Result};
-use crate::protocol::{Request, Response};
+use crate::metrics::Metrics;
+use crate::protocol::{Request, Response, SetCondition};
 use crate::scan;
 use crate::storage::engine::EngineContext;
 use crate::storage::Storage;
@@ -9,6 +10,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::Mutex;
 
 /// Number of lock stripes guarding read-modify-write commands.
@@ -30,6 +32,8 @@ pub struct CommandExecutor {
     clock: Arc<dyn Clock>,
     /// Number of commands being executed. See [`crate::watch`].
     executing: Arc<AtomicUsize>,
+    /// What `INFO`, `SLOWLOG` and the metrics endpoint report.
+    metrics: Arc<Metrics>,
 }
 
 /// Counts a command as executing until dropped, so that a cancelled command
@@ -64,7 +68,14 @@ impl CommandExecutor {
             locks: (0..LOCK_STRIPES).map(|_| Mutex::new(())).collect(),
             clock,
             executing: Arc::new(AtomicUsize::new(0)),
+            metrics: Arc::new(Metrics::new()),
         }
+    }
+
+    /// The counters of this executor: every command it has executed, the
+    /// slow log, and the connections of the servers that use it.
+    pub fn metrics(&self) -> &Arc<Metrics> {
+        &self.metrics
     }
 
     /// The number of commands this executor is executing, for the server's
@@ -88,6 +99,9 @@ impl CommandExecutor {
     fn write_keys(request: &Request) -> Vec<&str> {
         match request {
             Request::Set { key, .. }
+            | Request::SetWith { key, .. }
+            | Request::SetNx { key, .. }
+            | Request::HSetMany { key, .. }
             | Request::Incr { key }
             | Request::Decr { key }
             | Request::IncrBy { key, .. }
@@ -107,6 +121,7 @@ impl CommandExecutor {
             | Request::JsonDel { key, .. }
             | Request::XAdd { key, .. } => vec![key.as_str()],
             Request::Del { keys } => keys.iter().map(String::as_str).collect(),
+            Request::MSet { pairs } => pairs.iter().map(|(key, _)| key.as_str()).collect(),
             _ => Vec::new(),
         }
     }
@@ -141,7 +156,7 @@ impl CommandExecutor {
             Request::XAdd { id, .. } => {
                 XAddId::parse(id).map_err(Response::Error)?;
             }
-            Request::XRange { start, end, .. } => {
+            Request::XRange { start, end, .. } | Request::XRangeEntries { start, end, .. } => {
                 parse_stream_range(start, end).map_err(Response::Error)?;
             }
             Request::HScan { cursor, count, .. }
@@ -160,8 +175,44 @@ impl CommandExecutor {
         Ok(request)
     }
 
+    /// Run one request and return its reply.
+    ///
+    /// Every request is timed and counted in [`CommandExecutor::metrics`]:
+    /// two readings of the clock and three atomic additions, and for a
+    /// command at least as slow as the slow-log threshold an entry in the
+    /// slow log. The time includes the wait for the key locks and for the
+    /// write.
     pub async fn execute(&self, request: Request) -> Result<Response> {
+        let command = request.command_id();
+        // What a slow-log entry shows of the request, taken now because
+        // running the request consumes it.
+        let summary = self.metrics.summary_of(&request);
+        let started = Instant::now();
+        let result = self.execute_counted(request).await;
+        let failed = matches!(&result, Err(_) | Ok(Response::Error(_)));
+        self.metrics.record(command, started.elapsed(), failed, summary.as_ref());
+        result
+    }
+
+    /// The text of `INFO [section]`.
+    fn info(&self, section: Option<&str>) -> Response {
+        Response::String(Some(self.metrics.info(section, &self.storage.stats())))
+    }
+
+    async fn execute_counted(&self, request: Request) -> Result<Response> {
         let _executing = Executing::new(&self.executing);
+        // What is answered from the counters and from what the storage
+        // reports about itself, whatever the storage format.
+        let request = match request {
+            Request::Info => return Ok(self.info(None)),
+            Request::InfoSection { section } => return Ok(self.info(Some(&section))),
+            Request::Slowlog { action } => return Ok(self.metrics.slowlog_reply(action)),
+            Request::DbSize => {
+                let keys = self.storage.key_count(self.clock.now_ms()).await?;
+                return Ok(Response::Integer(i64::try_from(keys).unwrap_or(i64::MAX)));
+            }
+            other => other,
+        };
         let request = match Self::checked(request) {
             Ok(request) => request,
             Err(reply) => return Ok(reply),
@@ -202,6 +253,33 @@ impl CommandExecutor {
             }
             Request::Set { key, value } => {
                 self.storage.set(&key, DataType::String(value)).await?;
+                Ok(Response::Ok)
+            }
+            Request::SetWith { key, value, condition, get } => {
+                self.set_with_format1(&key, value, condition, get, (Response::Ok, Response::Null)).await
+            }
+            Request::SetNx { key, value } => {
+                let replies = (Response::Integer(1), Response::Integer(0));
+                self.set_with_format1(&key, value, Some(SetCondition::IfAbsent), false, replies).await
+            }
+            Request::StrLen { key } => match self.storage.get(&key).await? {
+                Some(DataType::String(value)) => Ok(Response::Integer(value.len() as i64)),
+                Some(_) => Ok(Response::Error(WRONGTYPE.to_string())),
+                None => Ok(Response::Integer(0)),
+            },
+            Request::MGet { keys } => {
+                // As in format 2: a reserved key refuses the whole request.
+                let mut values = Vec::with_capacity(keys.len());
+                for key in &keys {
+                    values.push(match self.storage.get(key).await? {
+                        Some(DataType::String(value)) => Response::String(Some(value)),
+                        _ => Response::Null,
+                    });
+                }
+                Ok(Response::Array(values))
+            }
+            Request::MSet { pairs } => {
+                self.storage.set_strings(pairs).await?;
                 Ok(Response::Ok)
             }
             Request::Incr { key } => {
@@ -324,6 +402,33 @@ impl CommandExecutor {
                 self.storage.set(&key, data).await?;
                 Ok(Response::Integer(if is_new { 1 } else { 0 }))
             }
+            Request::HSetMany { key, pairs } => {
+                // One value, so one write: all of the fields or none.
+                let mut data = self.storage.get_or_create_hash(&key).await?;
+                let mut added = 0;
+                for (field, value) in pairs {
+                    if data.hset(field, value).map_err(DiskDBError::Command)? {
+                        added += 1;
+                    }
+                }
+                self.storage.set(&key, data).await?;
+                Ok(Response::Integer(added))
+            }
+            Request::HMGet { key, fields } => match self.storage.get(&key).await? {
+                Some(DataType::Hash(hash)) => Ok(Response::Array(
+                    fields
+                        .iter()
+                        .map(|field| hash.get(field).map_or(Response::Null, |value| Response::String(Some(value.clone()))))
+                        .collect(),
+                )),
+                Some(_) => Ok(Response::Error(WRONGTYPE.to_string())),
+                None => Ok(Response::Array(vec![Response::Null; fields.len()])),
+            },
+            Request::HLen { key } => match self.storage.get(&key).await? {
+                Some(DataType::Hash(hash)) => Ok(Response::Integer(hash.len() as i64)),
+                Some(_) => Ok(Response::Error(WRONGTYPE.to_string())),
+                None => Ok(Response::Integer(0)),
+            },
             Request::HGet { key, field } => {
                 match self.storage.get(&key).await? {
                     Some(data) => match data.hget(&field) {
@@ -486,24 +591,9 @@ impl CommandExecutor {
                     Err(e) => Ok(Response::Error(e)),
                 }
             }
-            Request::XRange { key, start, end, count } => {
-                match self.storage.get(&key).await? {
-                    Some(data) => match data.xrange(&start, &end, count) {
-                        Ok(entries) => {
-                            let mut result = Vec::new();
-                            for entry in entries {
-                                result.push(Response::String(Some(entry.id.clone())));
-                                for (field, value) in entry.fields {
-                                    result.push(Response::String(Some(field)));
-                                    result.push(Response::String(Some(value)));
-                                }
-                            }
-                            Ok(Response::Array(result))
-                        }
-                        Err(e) => Ok(Response::Error(e)),
-                    },
-                    None => Ok(Response::Array(vec![])),
-                }
+            Request::XRange { key, start, end, count } => self.xrange_format1(&key, &start, &end, count, false).await,
+            Request::XRangeEntries { key, start, end, count } => {
+                self.xrange_format1(&key, &start, &end, count, true).await
             }
             Request::XLen { key } => {
                 match self.storage.get(&key).await? {
@@ -576,12 +666,79 @@ impl CommandExecutor {
                 // No command table: clients treat it as "nothing known".
                 _ => Ok(Response::Array(vec![])),
             },
-            Request::Info => {
-                // Return basic server info
-                let info = "# Server\nversion:0.1.0\n# Storage\nengine:rocksdb".to_string();
-                Ok(Response::String(Some(info)))
+            // Answered in `execute_counted`, before a request gets here.
+            Request::Info | Request::InfoSection { .. } | Request::DbSize | Request::Slowlog { .. } => Err(
+                DiskDBError::Database("INFO, DBSIZE and SLOWLOG are answered before the storage format is looked at".to_string()),
+            ),
+        }
+    }
+
+    /// `SET` with `NX` or `XX` and/or `GET`, and `SETNX`, on a format-1
+    /// database. `on_set` and `on_kept` are the replies when the value was
+    /// and was not set; with `get` the reply is instead the string the key
+    /// held before, or nil, and a key that holds another type is the
+    /// `WRONGTYPE` error and is left as it is.
+    async fn set_with_format1(
+        &self,
+        key: &str,
+        value: String,
+        condition: Option<SetCondition>,
+        get: bool,
+        (on_set, on_kept): (Response, Response),
+    ) -> Result<Response> {
+        let existing = self.storage.get(key).await?;
+        let old = match (get, &existing) {
+            (false, _) => None,
+            (true, None) => Some(Response::Null),
+            (true, Some(DataType::String(old))) => Some(Response::String(Some(old.clone()))),
+            (true, Some(_)) => return Ok(Response::Error(WRONGTYPE.to_string())),
+        };
+        let wanted = match condition {
+            None => true,
+            Some(SetCondition::IfAbsent) => existing.is_none(),
+            Some(SetCondition::IfExists) => existing.is_some(),
+        };
+        if !wanted {
+            return Ok(old.unwrap_or(on_kept));
+        }
+        self.storage.set(key, DataType::String(value)).await?;
+        Ok(old.unwrap_or(on_set))
+    }
+
+    /// `XRANGE` on a format-1 database: one flat array of each ID followed
+    /// by its fields and values, or with `nested` Redis's shape, one
+    /// `[id, [field, value, ...]]` array per entry.
+    async fn xrange_format1(
+        &self,
+        key: &str,
+        start: &str,
+        end: &str,
+        count: Option<usize>,
+        nested: bool,
+    ) -> Result<Response> {
+        let entries = match self.storage.get(key).await? {
+            Some(data) => match data.xrange(start, end, count) {
+                Ok(entries) => entries,
+                Err(e) => return Ok(Response::Error(e)),
+            },
+            None => return Ok(Response::Array(vec![])),
+        };
+        let mut result = Vec::new();
+        for entry in entries {
+            let id = Response::String(Some(entry.id.clone()));
+            let mut fields = Vec::with_capacity(entry.fields.len() * 2);
+            for (field, value) in entry.fields {
+                fields.push(Response::String(Some(field)));
+                fields.push(Response::String(Some(value)));
+            }
+            if nested {
+                result.push(Response::Array(vec![id, Response::Array(fields)]));
+            } else {
+                result.push(id);
+                result.append(&mut fields);
             }
         }
+        Ok(Response::Array(result))
     }
     
     /// `HSCAN`, `SSCAN` or `ZSCAN` on a format-1 database.

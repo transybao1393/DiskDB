@@ -241,6 +241,12 @@ fn bulks(items: &[&str]) -> Value {
     Value::Array(items.iter().map(|item| bulk(item)).collect())
 }
 
+/// An `XRANGE` reply as a RESP client gets it: one `[id, [field, value,
+/// ...]]` array per entry.
+fn entries(entries: &[(&str, &[&str])]) -> Value {
+    Value::Array(entries.iter().map(|(id, fields)| Value::Array(vec![bulk(id), bulks(fields)])).collect())
+}
+
 /// Encode a request as a RESP array of bulk strings.
 fn resp_bytes(args: &[&[u8]]) -> Vec<u8> {
     let mut out = format!("*{}\r\n", args.len()).into_bytes();
@@ -484,8 +490,13 @@ async fn every_command_family_round_trips_on_every_server_and_transport() {
         // Streams.
         assert_eq!(c.call(&["XADD", "x", "1-1", "field", "a value"]).await, bulk("1-1"), "{}", context);
         assert_eq!(c.call(&["XLEN", "x"]).await, Value::Int(1), "{}", context);
-        assert_eq!(c.call(&["XRANGE", "x", "-", "+"]).await, bulks(&["1-1", "field", "a value"]), "{}", context);
-        assert_eq!(c.call(&["XRANGE", "x", "-", "+", "COUNT", "1"]).await, bulks(&["1-1", "field", "a value"]), "{}", context);
+        assert_eq!(c.call(&["XRANGE", "x", "-", "+"]).await, entries(&[("1-1", &["field", "a value"])]), "{}", context);
+        assert_eq!(
+            c.call(&["XRANGE", "x", "-", "+", "COUNT", "1"]).await,
+            entries(&[("1-1", &["field", "a value"])]),
+            "{}",
+            context
+        );
 
         // Keys and utilities.
         assert_eq!(c.call(&["TYPE", "s"]).await, Value::Simple("string".to_string()), "{}", context);
@@ -1753,10 +1764,15 @@ async fn stream_ids_follow_the_redis_rule_on_both_protocols() {
         let ids = |reply: Value| -> Vec<String> {
             match reply {
                 Value::Array(items) => items
-                    .chunks(3)
-                    .map(|entry| match &entry[0] {
-                        Value::Bulk(id) => String::from_utf8(id.clone()).unwrap(),
-                        other => panic!("not an ID: {:?}", other),
+                    .iter()
+                    .map(|entry| match entry {
+                        Value::Array(parts) => match &parts[..] {
+                            [Value::Bulk(id), Value::Array(fields)] if fields.len() == 2 => {
+                                String::from_utf8(id.clone()).unwrap()
+                            }
+                            other => panic!("not an ID and its fields: {:?}", other),
+                        },
+                        other => panic!("not an entry: {:?}", other),
                     })
                     .collect(),
                 other => panic!("unexpected XRANGE reply: {:?}", other),
@@ -1772,10 +1788,11 @@ async fn stream_ids_follow_the_redis_rule_on_both_protocols() {
         assert_eq!(ids(c.call(&["XRANGE", "s", "1700000000008-1", "+", "COUNT", "2"]).await), all[6..8], "{:?}", kind);
         assert_eq!(ids(c.call(&["XRANGE", "s", "01700000000010", "+1700000000010-01"]).await), all[9..10], "{:?}", kind);
         assert_eq!(c.call(&["XRANGE", "s", "+", "-"]).await, Value::Array(vec![]), "{:?}", kind);
-        // The reply is still one flat array.
+        // Over RESP each entry is an array of its ID and its fields; a
+        // line prints the same entry as three lines.
         assert_eq!(
             c.call(&["XRANGE", "s", "-", "1700000000000-0"]).await,
-            bulks(&["1700000000000-0", "f", "a value"]),
+            entries(&[("1700000000000-0", &["f", "a value"])]),
             "{:?}",
             kind
         );
@@ -1830,14 +1847,14 @@ async fn a_stream_stored_with_free_form_ids_is_served() {
         assert_eq!(c.call(&["XLEN", "old"]).await, Value::Int(4), "{:?} format {}", kind, format);
         assert_eq!(
             c.call(&["XRANGE", "old", "-", "+"]).await,
-            bulks(&["event b", "f", "1", "event a", "f", "3", "3", "f", "4", "7-0", "f", "2"]),
+            entries(&[("event b", &["f", "1"]), ("event a", &["f", "3"]), ("3", &["f", "4"]), ("7-0", &["f", "2"])]),
             "{:?} format {}",
             kind,
             format
         );
         assert_eq!(
             c.call(&["XRANGE", "old", "0", "+"]).await,
-            bulks(&["3", "f", "4", "7-0", "f", "2"]),
+            entries(&[("3", &["f", "4"]), ("7-0", &["f", "2"])]),
             "{:?} format {}",
             kind,
             format

@@ -8,6 +8,8 @@ pub mod data_types_pooled;
 pub mod database;
 pub mod error;
 mod listener;
+pub mod metrics;
+mod metrics_http;
 pub mod protocol;
 mod resp;
 pub mod scan;

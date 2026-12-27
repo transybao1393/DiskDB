@@ -1,6 +1,8 @@
 //! Helpers shared by the tests that run the real `diskdb` binary.
 #![allow(dead_code)]
 
+pub mod wire;
+
 use std::io::{BufRead, BufReader, Read};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -13,6 +15,8 @@ use std::time::Duration;
 pub struct Listening {
     pub tcp: Option<SocketAddr>,
     pub unix: Option<PathBuf>,
+    /// The metrics endpoint, reported when `DISKDB_METRICS_PORT` is set.
+    pub metrics: Option<SocketAddr>,
 }
 
 /// Read `count` `listening ...` lines from the stdout of a server started
@@ -64,6 +68,8 @@ pub fn wait_for_listeners(child: &mut Child, count: usize, deadline: Duration) -
             listening.tcp = Some(addr.parse().unwrap_or_else(|e| panic!("bad address in {:?}: {}", line, e)));
         } else if let Some(path) = line.strip_prefix("listening unix ") {
             listening.unix = Some(PathBuf::from(path));
+        } else if let Some(addr) = line.strip_prefix("listening metrics ") {
+            listening.metrics = Some(addr.parse().unwrap_or_else(|e| panic!("bad address in {:?}: {}", line, e)));
         } else {
             panic!("unexpected line on the server's stdout: {:?}", line);
         }
