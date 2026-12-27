@@ -158,7 +158,11 @@ Append-only logs for event streaming.
 entry_id = db.xadd('events', {'action': 'login', 'user': 'alice'})
 entry_id = db.xadd('events', {'action': 'purchase', 'amount': '99.99'})
 
-# Read entries
+# Fields are stored in the order given. A list of pairs can repeat a field.
+entry_id = db.xadd('events', [('tag', 'a'), ('tag', 'b')])
+
+# Read entries: each is {'id': ..., 'fields': {...}, 'pairs': [(field, value), ...]}.
+# 'pairs' is exactly what was stored; 'fields' keeps the last value of a repeated field.
 entries = db.xrange('events', '-', '+')  # All entries
 recent = db.xrange('events', '-', '+', count=10)  # Last 10
 

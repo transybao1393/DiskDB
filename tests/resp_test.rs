@@ -9,7 +9,8 @@ use diskdb::clock::ManualClock;
 use diskdb::commands::CommandExecutor;
 use diskdb::data_types::{DataType, StreamEntry};
 use diskdb::protocol::{Request, Response};
-use diskdb::storage::rocksdb_storage::RocksDBStorage;
+use diskdb::storage::format::FormatMarker;
+use diskdb::storage::rocksdb_storage::{RocksDBStorage, StorageOptions};
 use diskdb::storage::Storage;
 use diskdb::{Config, OptimizedClient, OptimizedServer, Password, Result, Server};
 use std::future::Future;
@@ -190,7 +191,7 @@ async fn start_with(
     }
     configure(&mut config);
 
-    let storage = Arc::new(RocksDBStorage::new(&config.database_path).unwrap());
+    let storage = Arc::new(RocksDBStorage::with_options(&config.database_path, &StorageOptions::from(&config)).unwrap());
     let socket = config.unix_socket_path.clone();
     let (shutdown, signal) = oneshot::channel::<()>();
     let signal = async move {
@@ -1811,8 +1812,12 @@ async fn stream_ids_follow_the_redis_rule_on_both_protocols() {
 
 #[tokio::test]
 async fn a_stream_stored_with_free_form_ids_is_served() {
-    for kind in KINDS {
-        let server = start(kind).await;
+    // Only format 1 ever stored such a stream from a command, but both
+    // formats can hold one (format 2 after a migration) and must serve it
+    // the same way.
+    for (kind, format) in KINDS.into_iter().flat_map(|kind| [(kind, 1), (kind, 2)]) {
+        let server = start_with(kind, Transport::Tcp, None, |config| config.storage_format = format).await;
+        assert_eq!(server.storage.format(), FormatMarker::for_new_database(format), "{:?}", kind);
         let entry = |id: &str, value: &str| StreamEntry {
             id: id.to_string(),
             timestamp: std::time::SystemTime::UNIX_EPOCH,
@@ -1822,17 +1827,24 @@ async fn a_stream_stored_with_free_form_ids_is_served() {
         server.storage.set("old", legacy).await.unwrap();
 
         let mut c = server.connect().await;
-        assert_eq!(c.call(&["XLEN", "old"]).await, Value::Int(4), "{:?}", kind);
+        assert_eq!(c.call(&["XLEN", "old"]).await, Value::Int(4), "{:?} format {}", kind, format);
         assert_eq!(
             c.call(&["XRANGE", "old", "-", "+"]).await,
             bulks(&["event b", "f", "1", "event a", "f", "3", "3", "f", "4", "7-0", "f", "2"]),
-            "{:?}",
-            kind
+            "{:?} format {}",
+            kind,
+            format
         );
-        assert_eq!(c.call(&["XRANGE", "old", "0", "+"]).await, bulks(&["3", "f", "4", "7-0", "f", "2"]), "{:?}", kind);
-        assert_eq!(c.call(&["XADD", "old", "7-0", "f", "5"]).await, error(ID_TOO_SMALL), "{:?}", kind);
-        assert_eq!(c.call(&["XADD", "old", "7-*", "f", "5"]).await, bulk("7-1"), "{:?}", kind);
-        assert_eq!(c.call(&["XLEN", "old"]).await, Value::Int(5), "{:?}", kind);
+        assert_eq!(
+            c.call(&["XRANGE", "old", "0", "+"]).await,
+            bulks(&["3", "f", "4", "7-0", "f", "2"]),
+            "{:?} format {}",
+            kind,
+            format
+        );
+        assert_eq!(c.call(&["XADD", "old", "7-0", "f", "5"]).await, error(ID_TOO_SMALL), "{:?} format {}", kind, format);
+        assert_eq!(c.call(&["XADD", "old", "7-*", "f", "5"]).await, bulk("7-1"), "{:?} format {}", kind, format);
+        assert_eq!(c.call(&["XLEN", "old"]).await, Value::Int(5), "{:?} format {}", kind, format);
         drop(c);
         server.shut_down().await;
     }
@@ -1881,11 +1893,27 @@ async fn nan_scores_are_refused_on_both_protocols() {
         );
         assert_eq!(c.line("ZADD z infinity far").await, "1", "{:?}", kind);
 
-        // A NaN stored by an earlier version is still readable.
+        // Format 2, which a new database is in, cannot hold a NaN score
+        // at all: the storage layer refuses one and stores nothing.
+        assert_eq!(server.storage.format(), FormatMarker { format_version: 2, min_reader_version: 2 }, "{:?}", kind);
         let stored = DataType::SortedSet([("old".to_string(), f64::NAN), ("one".to_string(), 1.0)].into_iter().collect());
+        let refused = server.storage.set("legacy", stored.clone()).await.unwrap_err().to_string();
+        assert!(refused.contains("Storage format 2 cannot store a NaN score"), "{:?}: {}", kind, refused);
+        assert_eq!(c.call(&["EXISTS", "legacy"]).await, Value::Int(0), "{:?}", kind);
+        drop(c);
+        server.shut_down().await;
+
+        // A NaN stored by an earlier version, which can only be in a
+        // format-1 database, is still readable, and a new one is refused.
+        let server = start_with(kind, Transport::Tcp, None, |config| config.storage_format = 1).await;
+        assert_eq!(server.storage.format(), FormatMarker { format_version: 1, min_reader_version: 1 }, "{:?}", kind);
+        let mut c = server.connect().await;
         server.storage.set("legacy", stored).await.unwrap();
         assert_eq!(c.call(&["ZRANGE", "legacy", "0", "-1", "WITHSCORES"]).await, bulks(&["one", "1", "old", "NaN"]), "{:?}", kind);
         assert_eq!(c.call(&["ZSCORE", "legacy", "old"]).await, bulk("NaN"), "{:?}", kind);
+        assert_eq!(c.call(&["ZADD", "legacy", "nan", "m"]).await, error(NOT_A_FLOAT), "{:?}", kind);
+        assert_eq!(c.line("ZADD legacy nan m").await, format!("ERROR: {}", NOT_A_FLOAT), "{:?}", kind);
+        assert_eq!(c.call(&["ZCARD", "legacy"]).await, Value::Int(2), "{:?}", kind);
         drop(c);
         server.shut_down().await;
     }

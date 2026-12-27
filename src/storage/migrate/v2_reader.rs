@@ -146,7 +146,7 @@ impl V2Reader<'_> {
                             return Err(damaged(key, "stream IDs are not in strictly ascending order"));
                         }
                         last = Some(id);
-                        let fields = inline::decode_hash(value).map_err(|error| damaged(key, error))?;
+                        let fields = inline::decode_fields(value).map_err(|error| damaged(key, error))?;
                         let text = format!("{}-{}", id.0, id.1);
                         read += 1;
                         if read > stream.count {

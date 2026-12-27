@@ -2,6 +2,8 @@
 
 This document records how a storage format 2 database is opened and read, what each setting was measured to gain and cost, how format 2 compares with format 1 in speed and size, and which costs remain. It belongs to the staged rewrite of the storage layout; the format itself is described in the README under "Storage format version".
 
+**Status.** Format 2 is the format a new database is created in, and its on-disk layout is stable: `the_format_2_layout_is_frozen` in `tests/v2_format_test.rs` pins the bytes of every kind of record, and a change to them would be a new format version with a migration. An existing database keeps the format it was created in; `DISKDB_STORAGE_FORMAT=1` (`StorageOptions { new_database_format: 1, .. }`) still creates a format-1 database, and `diskdb migrate` converts in either direction. A release from before format 2 cannot open a format-2 database. `SMEMBERS` and `HGETALL` reply in ascending byte order in format 2 and in no particular order in format 1. The settings below are not part of the layout and may still change from one release to the next. Where this document says "the default" or "defaults" it means the default settings of a format-2 database, not the default format. The measurements were taken while format 2 was still created only on request; they compare the two formats as they are and were not repeated for the change of default. The [costs that remain](#known-remaining-costs) are the reasons one might still choose format 1.
+
 All numbers come from one machine (see [Method](#method)). They show which of two configurations is faster on that machine and by roughly how much. They are not a statement about other hardware, and nothing here was measured on a disk that is slower than the page cache.
 
 ## Summary

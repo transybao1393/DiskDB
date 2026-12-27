@@ -349,3 +349,180 @@ async fn unix_socket_is_plain_text_when_tls_is_on() {
         assert_eq!(tls.command("GET back").await, "over-unix");
     }
 }
+
+/// Start `kind` ("basic" or "optimized") with TLS and the given limits.
+async fn start_tls_server_with(kind: &str, configure: impl FnOnce(&mut Config)) -> (TempDir, TestCert, u16) {
+    let dir = TempDir::new().unwrap();
+    let cert = generate_cert(dir.path());
+    let mut config = tls_config(dir.path(), &cert);
+    configure(&mut config);
+    let port = match kind {
+        "basic" => {
+            let bound = Server::new(config.clone(), storage(&config)).unwrap().bind().await.unwrap();
+            let port = bound.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let _ = bound.serve().await;
+            });
+            port
+        }
+        _ => {
+            let bound = OptimizedServer::new(config.clone(), storage(&config)).unwrap().bind().await.unwrap();
+            let port = bound.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let _ = bound.serve().await;
+            });
+            port
+        }
+    };
+    (dir, cert, port)
+}
+
+/// Wait for the server to close `stream`; panics if it is still open after
+/// `within`.
+async fn assert_closed_by_server(stream: &mut TcpStream, within: Duration, what: &str) {
+    let mut byte = [0u8; 1];
+    match timeout(within, stream.read(&mut byte)).await {
+        // End of stream, or a reset.
+        Ok(Ok(0)) | Ok(Err(_)) => {}
+        Ok(Ok(_)) => panic!("{}: the server sent data to a peer that never completed the handshake", what),
+        Err(_) => panic!("{}: still open after {:?}", what, within),
+    }
+}
+
+/// The start of a TLS 1.2 ClientHello record: its header announces 512
+/// bytes, of which only a few follow.
+const PARTIAL_CLIENT_HELLO: &[u8] = b"\x16\x03\x01\x02\x00\x01\x00\x01\xfc\x03\x03";
+
+/// Connections that never finish the TLS handshake fill every slot, are
+/// closed once the handshake limit (here the idle timeout of one second)
+/// has passed, and give their slots back.
+///
+/// They used to stay open for ever: the idle timeout only applied once the
+/// handshake was over.
+async fn stalled_handshakes_are_closed_and_free_their_slots(kind: &str) {
+    const SLOTS: usize = 3;
+    let (_dir, cert, port) = start_tls_server_with(kind, |config| {
+        config.idle_timeout_secs = 1;
+        config.max_connections = SLOTS;
+    })
+    .await;
+
+    let mut stalled = Vec::new();
+    for index in 0..SLOTS {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        if index == 0 {
+            stream.write_all(PARTIAL_CLIENT_HELLO).await.unwrap();
+        }
+        stalled.push(stream);
+    }
+    for (index, stream) in stalled.iter_mut().enumerate() {
+        assert_closed_by_server(stream, IO_TIMEOUT, &format!("{} server, stalled handshake {}", kind, index)).await;
+    }
+
+    // Every slot was taken by them; a real client gets one now.
+    let mut clients = Vec::new();
+    for _ in 0..SLOTS {
+        let mut client = Client::connect(port, &cert).await;
+        assert_eq!(client.command("PING").await, "PONG");
+        clients.push(client);
+    }
+}
+
+#[tokio::test]
+async fn stalled_tls_handshakes_are_closed_and_free_their_slots() {
+    stalled_handshakes_are_closed_and_free_their_slots("basic").await;
+}
+
+#[tokio::test]
+async fn stalled_tls_handshakes_are_closed_and_free_their_slots_on_the_optimized_server() {
+    stalled_handshakes_are_closed_and_free_their_slots("optimized").await;
+}
+
+/// With no idle timeout configured a handshake is still bounded, by
+/// `TLS_HANDSHAKE_TIMEOUT`, and a handshake that completes in time is not
+/// affected by the bound afterwards.
+#[tokio::test]
+async fn a_stalled_tls_handshake_is_closed_without_an_idle_timeout_too() {
+    let limit = diskdb::config::TLS_HANDSHAKE_TIMEOUT;
+    assert_eq!(diskdb::config::ConnectionLimits::default().tls_handshake_timeout(), limit);
+    assert!(limit <= Duration::from_secs(15), "the test waits for the limit");
+
+    for kind in ["basic", "optimized"] {
+        let (_dir, cert, port) = start_tls_server_with(kind, |_| {}).await;
+        let mut silent = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut partial = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        partial.write_all(PARTIAL_CLIENT_HELLO).await.unwrap();
+        let mut client = Client::connect(port, &cert).await;
+
+        // Not closed early: half the limit later both are still open.
+        let mut byte = [0u8; 1];
+        assert!(
+            timeout(limit / 2, silent.read(&mut byte)).await.is_err(),
+            "{} server: a silent connection was closed before the handshake limit",
+            kind
+        );
+        assert_closed_by_server(&mut silent, limit, &format!("{} server, silent connection", kind)).await;
+        assert_closed_by_server(&mut partial, limit, &format!("{} server, partial ClientHello", kind)).await;
+
+        // The basic server has no idle timeout by default: a session that
+        // was established stays open past the handshake limit.
+        if kind == "basic" {
+            assert_eq!(client.command("PING").await, "PONG");
+        }
+    }
+}
+
+/// A pipeline written in full before any reply is read completes over TLS
+/// too (see `tests/pipeline_backlog_test.rs`): the server keeps reading
+/// while its replies wait for room. The client is a blocking one on its own
+/// thread, which does nothing but send until it has sent everything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tls_pipeline_written_in_full_before_reading_completes() {
+    use std::io::{Read, Write};
+    const COMMANDS: usize = 100_000;
+    const STUCK: Duration = Duration::from_secs(60);
+
+    for kind in ["basic", "optimized"] {
+        let (_dir, cert, port) = start_tls_server_with(kind, |_| {}).await;
+        let pem = std::fs::read(&cert.cert).unwrap();
+        // A thread of its own, not the blocking pool: if the connection
+        // is stuck the thread never ends (the TLS library retries a send
+        // that timed out), and the runtime would wait for it.
+        let (done, finished) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let connector = native_tls::TlsConnector::builder()
+                .disable_built_in_roots(true)
+                .add_root_certificate(native_tls::Certificate::from_pem(&pem).unwrap())
+                .build()
+                .unwrap();
+            let tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            tcp.set_write_timeout(Some(STUCK)).unwrap();
+            tcp.set_read_timeout(Some(STUCK)).unwrap();
+            let mut stream = connector.connect("localhost", tcp).unwrap();
+
+            // A long key, so that the requests are far more than the socket
+            // buffers hold, as the replies are.
+            let key = "pipelined-".repeat(20);
+            let value = "v".repeat(240);
+            stream.write_all(format!("SET {} {}\n", key, value).as_bytes()).unwrap();
+            let mut ok = [0u8; 3];
+            stream.read_exact(&mut ok).unwrap();
+            assert_eq!(&ok, b"OK\n");
+
+            let requests = format!("GET {}\n", key).repeat(COMMANDS);
+            stream
+                .write_all(requests.as_bytes())
+                .unwrap_or_else(|e| panic!("{} server: sending the pipeline got stuck: {}", kind, e));
+            let mut replies = vec![0u8; COMMANDS * (value.len() + 1)];
+            stream
+                .read_exact(&mut replies)
+                .unwrap_or_else(|e| panic!("{} server: reading the replies got stuck: {}", kind, e));
+            assert!(replies == format!("{}\n", value).repeat(COMMANDS).into_bytes(), "{} server: wrong replies", kind);
+            let _ = done.send(());
+        });
+        timeout(STUCK * 2, finished)
+            .await
+            .unwrap_or_else(|_| panic!("{} server: the pipeline got stuck", kind))
+            .unwrap_or_else(|_| panic!("{} server: the pipelining client failed", kind));
+    }
+}

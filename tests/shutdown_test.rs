@@ -882,3 +882,103 @@ fn sigterm_with_a_stuck_connection_exits_zero_after_the_grace_period() {
     assert_eq!(client.command("GET small"), "value");
     assert_eq!(client.command("EXISTS big"), "1");
 }
+
+/// Write through `connections` connections until the server goes away.
+/// Returns the number of `INCR storm:ctr` commands that were answered.
+fn storm_writers(port: u16, connections: usize) -> Vec<std::thread::JoinHandle<u64>> {
+    (0..connections)
+        .map(|writer| {
+            std::thread::spawn(move || {
+                let mut acknowledged = 0u64;
+                let Ok(stream) = std::net::TcpStream::connect(("127.0.0.1", port)) else { return 0 };
+                let _ = stream.set_nodelay(true);
+                let _ = stream.set_read_timeout(Some(DEADLINE));
+                let mut reader = StdBufReader::new(stream);
+                let mut line = String::new();
+                loop {
+                    for command in ["INCR storm:ctr\n".to_string(), format!("RPUSH storm:list:{} {}\n", writer, "x".repeat(50))] {
+                        if reader.get_mut().write_all(command.as_bytes()).is_err() {
+                            return acknowledged;
+                        }
+                        line.clear();
+                        match reader.read_line(&mut line) {
+                            Ok(n) if n > 0 => {}
+                            _ => return acknowledged,
+                        }
+                        if command.starts_with("INCR") && line.trim_end().parse::<u64>().is_ok() {
+                            acknowledged += 1;
+                        }
+                    }
+                }
+            })
+        })
+        .collect()
+}
+
+/// A second signal at any moment of a shutdown under load: the process
+/// exits with status 0 (the shutdown had finished) or 1 (it was cut short),
+/// never by a crash, and in both cases the database is intact and holds
+/// every acknowledged write.
+///
+/// It used to die of a memory fault in about half the runs: the second
+/// signal called `std::process::exit` on a runtime thread, whose exit
+/// handlers destroyed RocksDB's global objects while the main thread was
+/// closing the database.
+#[test]
+fn second_signal_under_load_exits_with_status_zero_or_one_and_keeps_the_data() {
+    const ROUNDS_PER_GAP: usize = 10;
+    const WRITERS: usize = 16;
+    let mut outcomes = std::collections::BTreeMap::new();
+    for gap_ms in [0u64, 1, 5, 20, 100] {
+        for round in 0..ROUNDS_PER_GAP {
+            let dir = TempDir::new().unwrap();
+            let db_path = dir.path().join("db");
+            let mut server = ServerProcess::start(&db_path, &[]);
+            let writers = storm_writers(server.port, WRITERS);
+            std::thread::sleep(Duration::from_millis(250));
+
+            server.signal("TERM");
+            std::thread::sleep(Duration::from_millis(gap_ms));
+            // The process may be gone already: then `kill` fails, which is fine.
+            let _ = Command::new("kill")
+                .arg("-TERM")
+                .arg(server.child.id().to_string())
+                .stderr(Stdio::null())
+                .status();
+            let status = server.wait_for_exit();
+            let what = format!("gap {} ms, round {}", gap_ms, round);
+            assert!(
+                matches!(status.code(), Some(0 | 1)),
+                "{}: the server did not exit with status 0 or 1 but with {}; stderr: {}",
+                what,
+                status,
+                server.stderr()
+            );
+            *outcomes.entry((gap_ms, status.code().unwrap())).or_insert(0usize) += 1;
+            let acknowledged: u64 = writers.into_iter().map(|writer| writer.join().unwrap()).sum();
+
+            let check = Command::new(env!("CARGO_BIN_EXE_diskdb"))
+                .args(["check", "--path"])
+                .arg(&db_path)
+                .output()
+                .unwrap();
+            assert!(
+                check.status.success(),
+                "{}: `diskdb check` found problems: {}{}",
+                what,
+                String::from_utf8_lossy(&check.stdout),
+                String::from_utf8_lossy(&check.stderr)
+            );
+            let server = ServerProcess::start(&db_path, &[]);
+            let stored: u64 = server.connect().command("GET storm:ctr").parse().unwrap_or(0);
+            assert!(
+                stored >= acknowledged,
+                "{}: {} INCRs were acknowledged but the counter is {}",
+                what,
+                acknowledged,
+                stored
+            );
+        }
+    }
+    println!("exit statuses by (gap ms, status): {:?}", outcomes);
+}

@@ -15,6 +15,7 @@ pub mod server;
 pub mod shutdown;
 pub mod storage;
 pub mod tls;
+mod watch;
 pub mod network;
 pub mod optimized_server;
 pub mod client;

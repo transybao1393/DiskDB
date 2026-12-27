@@ -201,13 +201,18 @@ impl SafeParser {
             CommandType::Decr => Request::Decr { 
                 key: get_arg(0) 
             },
-            CommandType::IncrBy => Request::IncrBy { 
-                key: get_arg(0), 
-                delta: unsafe { parsed.numeric.integer_arg } 
+            // The C parser reads the number with `strtoll`, which takes
+            // more than an integer is (`+1`, `01`, leading spaces). The
+            // rule is the Rust parser's.
+            CommandType::IncrBy => Request::IncrBy {
+                key: get_arg(0),
+                delta: crate::protocol::parse_integer(&get_arg(1))
+                    .ok_or_else(|| DiskDBError::Protocol("Invalid integer".into()))?,
             },
             CommandType::DecrBy => Request::DecrBy {
                 key: get_arg(0),
-                delta: unsafe { parsed.numeric.integer_arg }
+                delta: crate::protocol::parse_integer(&get_arg(1))
+                    .ok_or_else(|| DiskDBError::Protocol("Invalid integer".into()))?,
             },
             CommandType::Append => Request::Append { 
                 key: get_arg(0), 
@@ -227,18 +232,24 @@ impl SafeParser {
                     .collect();
                 Request::RPush { key, values }
             },
-            CommandType::LPop => Request::LPop { 
-                key: get_arg(0) 
-            },
-            CommandType::RPop => Request::RPop { 
-                key: get_arg(0) 
+            CommandType::LPop | CommandType::RPop => {
+                let count = if parsed.arg_count > 1 {
+                    Some(crate::protocol::parse_pop_count(&get_arg(1))?)
+                } else {
+                    None
+                };
+                if parsed.cmd_type == CommandType::LPop {
+                    Request::LPop { key: get_arg(0), count }
+                } else {
+                    Request::RPop { key: get_arg(0), count }
+                }
             },
             CommandType::LRange => Request::LRange { 
                 key: get_arg(0),
-                start: get_arg(1).parse()
-                    .map_err(|_| DiskDBError::Protocol("Invalid start index".into()))?,
-                stop: get_arg(2).parse()
-                    .map_err(|_| DiskDBError::Protocol("Invalid stop index".into()))?,
+                start: crate::protocol::parse_integer(&get_arg(1))
+                    .ok_or_else(|| DiskDBError::Protocol("Invalid start index".into()))?,
+                stop: crate::protocol::parse_integer(&get_arg(2))
+                    .ok_or_else(|| DiskDBError::Protocol("Invalid stop index".into()))?,
             },
             CommandType::LLen => Request::LLen { 
                 key: get_arg(0) 
@@ -302,11 +313,8 @@ impl SafeParser {
                 // Parse score-member pairs
                 let mut i = 1;
                 while i + 1 < parsed.arg_count as usize {
-                    let score = get_arg(i).parse::<f64>()
-                        .map_err(|_| DiskDBError::Protocol("Invalid score".into()))?;
-                    if score.is_nan() {
-                        return Err(DiskDBError::Command(crate::data_types::NOT_A_FLOAT.to_string()));
-                    }
+                    let score = crate::protocol::parse_score(&get_arg(i))?
+                        .ok_or_else(|| DiskDBError::Protocol("Invalid score".into()))?;
                     let member = get_arg(i + 1);
                     members.push((member, score));
                     i += 2;
@@ -327,10 +335,10 @@ impl SafeParser {
             },
             CommandType::ZRange => {
                 let key = get_arg(0);
-                let start = get_arg(1).parse()
-                    .map_err(|_| DiskDBError::Protocol("Invalid start index".into()))?;
-                let stop = get_arg(2).parse()
-                    .map_err(|_| DiskDBError::Protocol("Invalid stop index".into()))?;
+                let start = crate::protocol::parse_integer(&get_arg(1))
+                    .ok_or_else(|| DiskDBError::Protocol("Invalid start index".into()))?;
+                let stop = crate::protocol::parse_integer(&get_arg(2))
+                    .ok_or_else(|| DiskDBError::Protocol("Invalid stop index".into()))?;
                 let with_scores = match parsed.arg_count {
                     3 => false,
                     4 if get_arg(3).eq_ignore_ascii_case("WITHSCORES") => true,
@@ -381,10 +389,7 @@ impl SafeParser {
                 let end = get_arg(2);
                 let count = match parsed.arg_count {
                     3 => None,
-                    5 if get_arg(3).eq_ignore_ascii_case("COUNT") => Some(
-                        get_arg(4).parse()
-                            .map_err(|_| DiskDBError::Protocol("Invalid count".into()))?,
-                    ),
+                    5 if get_arg(3).eq_ignore_ascii_case("COUNT") => Some(crate::protocol::parse_range_count(&get_arg(4))?),
                     _ => return Err(DiskDBError::Protocol("XRANGE requires key, start, end and an optional COUNT n".into())),
                 };
                 Request::XRange { key, start, end, count }

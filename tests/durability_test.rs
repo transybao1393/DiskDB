@@ -20,8 +20,12 @@ const MODES: [SyncMode; 3] = [SyncMode::Always, SyncMode::EverySec, SyncMode::No
 /// when something is broken, so it is generous for slow CI machines.
 const DEADLINE: Duration = Duration::from_secs(60);
 
-fn options(mode: SyncMode) -> StorageOptions {
-    StorageOptions { sync_mode: mode, ..StorageOptions::default() }
+/// Both storage formats: they write through different code, and every
+/// storage test below runs on a database of each.
+const FORMATS: [u32; 2] = [1, 2];
+
+fn options_in(format: u32, mode: SyncMode) -> StorageOptions {
+    StorageOptions { sync_mode: mode, new_database_format: format, ..StorageOptions::default() }
 }
 
 fn string(value: &str) -> DataType {
@@ -69,10 +73,16 @@ fn storage_options_take_the_sync_mode_from_config() {
 
 #[tokio::test]
 async fn each_mode_round_trips_and_survives_reopen() {
+    for format in FORMATS {
+        each_mode_round_trips_and_survives_reopen_in(format).await;
+    }
+}
+
+async fn each_mode_round_trips_and_survives_reopen_in(format: u32) {
     for mode in MODES {
         let dir = TempDir::new().unwrap();
         {
-            let storage = RocksDBStorage::with_options(dir.path(), &options(mode)).unwrap();
+            let storage = RocksDBStorage::with_options(dir.path(), &options_in(format, mode)).unwrap();
             assert_eq!(storage.sync_mode(), mode);
 
             for i in 0..20 {
@@ -92,17 +102,18 @@ async fn each_mode_round_trips_and_survives_reopen() {
 
         // Reopen in a different mode: the mode is a property of the open
         // database, not of the files.
-        let storage = RocksDBStorage::with_options(dir.path(), &options(SyncMode::No)).unwrap();
+        let storage = RocksDBStorage::with_options(dir.path(), &options_in(format, SyncMode::No)).unwrap();
         for i in 0..20 {
             assert_eq!(
                 storage.get_string(&format!("key{}", i)).await.unwrap(),
                 Some(format!("value{}", i)),
-                "mode {}",
+                "format {} mode {}",
+                format,
                 mode
             );
         }
         for key in ["gone", "gone_a", "gone_b"] {
-            assert!(!storage.exists(key).await.unwrap(), "mode {}: {} should be deleted", mode, key);
+            assert!(!storage.exists(key).await.unwrap(), "format {} mode {}: {} should be deleted", format, mode, key);
         }
     }
 }
@@ -111,9 +122,15 @@ async fn each_mode_round_trips_and_survives_reopen() {
 /// multi-threaded runtime with several writers at once as well.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn always_mode_handles_concurrent_writers() {
+    for format in FORMATS {
+        always_mode_handles_concurrent_writers_in(format).await;
+    }
+}
+
+async fn always_mode_handles_concurrent_writers_in(format: u32) {
     let dir = TempDir::new().unwrap();
     let storage =
-        std::sync::Arc::new(RocksDBStorage::with_options(dir.path(), &options(SyncMode::Always)).unwrap());
+        std::sync::Arc::new(RocksDBStorage::with_options(dir.path(), &options_in(format, SyncMode::Always)).unwrap());
 
     let mut tasks = Vec::new();
     for writer in 0..4 {
@@ -137,10 +154,16 @@ async fn always_mode_handles_concurrent_writers() {
 
 #[tokio::test]
 async fn flush_persists_data_in_every_mode() {
+    for format in FORMATS {
+        flush_persists_data_in_every_mode_in(format).await;
+    }
+}
+
+async fn flush_persists_data_in_every_mode_in(format: u32) {
     for mode in MODES {
         let dir = TempDir::new().unwrap();
         {
-            let storage = RocksDBStorage::with_options(dir.path(), &options(mode)).unwrap();
+            let storage = RocksDBStorage::with_options(dir.path(), &options_in(format, mode)).unwrap();
             // Flushing an empty database is fine.
             storage.flush().await.unwrap();
 
@@ -152,7 +175,7 @@ async fn flush_persists_data_in_every_mode() {
             let has_sst = std::fs::read_dir(dir.path())
                 .unwrap()
                 .any(|entry| entry.unwrap().path().extension().is_some_and(|ext| ext == "sst"));
-            assert!(has_sst, "mode {}: flush should write an SST file", mode);
+            assert!(has_sst, "format {} mode {}: flush should write an SST file", format, mode);
 
             // The database stays usable after a flush.
             storage.set("c", string("3")).await.unwrap();
@@ -160,9 +183,9 @@ async fn flush_persists_data_in_every_mode() {
             storage.flush().await.unwrap();
         }
 
-        let storage = RocksDBStorage::with_options(dir.path(), &options(mode)).unwrap();
+        let storage = RocksDBStorage::with_options(dir.path(), &options_in(format, mode)).unwrap();
         for (key, value) in [("a", "1"), ("b", "2"), ("c", "3")] {
-            assert_eq!(storage.get_string(key).await.unwrap().as_deref(), Some(value), "mode {}", mode);
+            assert_eq!(storage.get_string(key).await.unwrap().as_deref(), Some(value), "format {} mode {}", format, mode);
         }
     }
 }
@@ -182,10 +205,17 @@ async fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
 
 #[tokio::test]
 async fn everysec_flusher_syncs_after_writes() {
+    for format in FORMATS {
+        everysec_flusher_syncs_after_writes_in(format).await;
+    }
+}
+
+async fn everysec_flusher_syncs_after_writes_in(format: u32) {
     let dir = TempDir::new().unwrap();
     let opts = StorageOptions {
         sync_mode: SyncMode::EverySec,
         sync_interval: Duration::from_millis(10),
+        new_database_format: format,
         ..StorageOptions::default()
     };
     let storage = RocksDBStorage::with_options(dir.path(), &opts).unwrap();
@@ -203,12 +233,19 @@ async fn everysec_flusher_syncs_after_writes() {
 
 #[tokio::test]
 async fn everysec_flusher_stops_when_storage_is_dropped() {
+    for format in FORMATS {
+        everysec_flusher_stops_when_storage_is_dropped_in(format).await;
+    }
+}
+
+async fn everysec_flusher_stops_when_storage_is_dropped_in(format: u32) {
     let dir = TempDir::new().unwrap();
     // An interval far longer than the test: drop must wake the flusher
     // rather than wait for the next tick.
     let opts = StorageOptions {
         sync_mode: SyncMode::EverySec,
         sync_interval: Duration::from_secs(3600),
+        new_database_format: format,
         ..StorageOptions::default()
     };
     let storage = RocksDBStorage::with_options(dir.path(), &opts).unwrap();
@@ -231,10 +268,17 @@ async fn everysec_flusher_stops_when_storage_is_dropped() {
 
 #[tokio::test]
 async fn everysec_flusher_skips_the_final_sync_when_nothing_was_written() {
+    for format in FORMATS {
+        everysec_flusher_skips_the_final_sync_when_nothing_was_written_in(format).await;
+    }
+}
+
+async fn everysec_flusher_skips_the_final_sync_when_nothing_was_written_in(format: u32) {
     let dir = TempDir::new().unwrap();
     let opts = StorageOptions {
         sync_mode: SyncMode::EverySec,
         sync_interval: Duration::from_secs(3600),
+        new_database_format: format,
         ..StorageOptions::default()
     };
     let storage = RocksDBStorage::with_options(dir.path(), &opts).unwrap();
@@ -248,14 +292,20 @@ async fn everysec_flusher_skips_the_final_sync_when_nothing_was_written() {
 
 #[tokio::test]
 async fn other_modes_start_no_flusher() {
+    for format in FORMATS {
+        other_modes_start_no_flusher_in(format).await;
+    }
+}
+
+async fn other_modes_start_no_flusher_in(format: u32) {
     for mode in [SyncMode::Always, SyncMode::No] {
         let dir = TempDir::new().unwrap();
-        let storage = RocksDBStorage::with_options(dir.path(), &options(mode)).unwrap();
+        let storage = RocksDBStorage::with_options(dir.path(), &options_in(format, mode)).unwrap();
         let probe = storage.wal_flusher_probe();
-        assert!(!probe.is_running(), "mode {}", mode);
+        assert!(!probe.is_running(), "format {} mode {}", format, mode);
         storage.set("k", string("v")).await.unwrap();
         drop(storage);
-        assert_eq!(probe.sync_count(), 0, "mode {}", mode);
+        assert_eq!(probe.sync_count(), 0, "format {} mode {}", format, mode);
     }
 }
 

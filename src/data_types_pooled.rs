@@ -38,7 +38,8 @@ pub enum PooledDataType {
 pub struct PooledStreamEntry {
     pub id: PooledString,
     pub timestamp: std::time::SystemTime,
-    pub fields: HashMap<PooledString, PooledString>,
+    /// The pairs in the order they were written, repeats included.
+    pub fields: Vec<(PooledString, PooledString)>,
 }
 
 /// Convert regular DataType to PooledDataType
@@ -88,12 +89,12 @@ impl PooledDataType {
             DataType::Stream(stream) => {
                 let mut pooled_stream = PooledVec::with_capacity(stream.len())?;
                 for entry in stream {
-                    let mut pooled_fields = HashMap::new();
+                    let mut pooled_fields = Vec::with_capacity(entry.fields.len());
                     for (k, v) in entry.fields {
-                        pooled_fields.insert(
+                        pooled_fields.push((
                             PooledString::from_str(&k)?,
                             PooledString::from_str(&v)?
-                        );
+                        ));
                     }
                     pooled_stream.push(PooledStreamEntry {
                         id: PooledString::from_str(&entry.id)?,
@@ -144,9 +145,9 @@ impl PooledDataType {
             PooledDataType::Stream(stream) => {
                 let mut regular_stream = Vec::new();
                 for entry in stream.as_slice() {
-                    let mut regular_fields = HashMap::new();
+                    let mut regular_fields = Vec::with_capacity(entry.fields.len());
                     for (k, v) in &entry.fields {
-                        regular_fields.insert(k.to_string(), v.to_string());
+                        regular_fields.push((k.to_string(), v.to_string()));
                     }
                     regular_stream.push(StreamEntry {
                         id: entry.id.to_string(),

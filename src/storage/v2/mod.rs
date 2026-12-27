@@ -1,4 +1,10 @@
-//! Storage format 2 (experimental, opt-in).
+//! Storage format 2, the format a new database is created in.
+//!
+//! The layout is stable: a database written by this build stays readable
+//! and writable by later ones, and the bytes of every kind of record are
+//! pinned by `the_format_2_layout_is_frozen` in `tests/v2_format_test.rs`.
+//! A change to them needs a new format version and a migration, not an
+//! edit here.
 //!
 //! Every user key has one RocksDB entry, as in format 1, but its value is a
 //! [header record](header) with a hand-written binary layout instead of
@@ -620,8 +626,10 @@ impl V2Engine {
 
             Request::LPush { key, values } => self.push(&key, &values, list::End::Head, now),
             Request::RPush { key, values } => self.push(&key, &values, list::End::Tail, now),
-            Request::LPop { key } => self.pop(&key, list::End::Head, now),
-            Request::RPop { key } => self.pop(&key, list::End::Tail, now),
+            Request::LPop { key, count: None } => self.pop(&key, list::End::Head, now),
+            Request::RPop { key, count: None } => self.pop(&key, list::End::Tail, now),
+            Request::LPop { key, count: Some(count) } => self.pop_many(&key, list::End::Head, count, now),
+            Request::RPop { key, count: Some(count) } => self.pop_many(&key, list::End::Tail, count, now),
             Request::LRange { key, start, stop } => self.lrange(&key, start, stop, now),
             Request::LLen { key } => self.llen(&key, now),
 

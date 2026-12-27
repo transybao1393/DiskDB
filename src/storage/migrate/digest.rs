@@ -22,7 +22,11 @@
 //! | string or JSON text, list item, set member | `bstr` |
 //! | hash field | `bstr(field)`, `bstr(value)` |
 //! | sorted-set member | `bstr(member)`, `score8` |
-//! | stream entry | `bstr(id)`, `varint(m)`, then `m` times `bstr(field)`, `bstr(value)`, fields ascending |
+//! | stream entry | `bstr(id)`, `varint(m)`, then `m` times `bstr(field)`, `bstr(value)`, in the entry's stored order |
+//!
+//! The order of an entry's fields, and a field that is there twice, are
+//! data: two entries with the same pairs in another order have different
+//! digests.
 
 use super::{Element, ExportSink, KeyInfo, Problem};
 use crate::error::{DiskDBError, Result};
@@ -200,9 +204,7 @@ pub fn element_record(out: &mut Vec<u8>, key: &[u8], value_type: ValueType, inde
         Element::StreamEntry { id, fields } => {
             put_bstr(out, id);
             put_varint(out, fields.len() as u64);
-            let mut sorted: Vec<(&[u8], &[u8])> = fields.to_vec();
-            sorted.sort_unstable();
-            for (field, value) in sorted {
+            for (field, value) in fields.iter() {
                 put_bstr(out, field);
                 put_bstr(out, value);
             }

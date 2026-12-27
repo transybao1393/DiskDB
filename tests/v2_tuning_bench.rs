@@ -534,7 +534,7 @@ fn whole(kind: Kind, size: usize, pad: &str) -> DataType {
                 .map(|i| StreamEntry {
                     id: format!("{}-0", i + 1),
                     timestamp: UNIX_EPOCH,
-                    fields: HashMap::from([(s("f"), format!("value-{:08}{}", i, pad))]),
+                    fields: vec![(s("f"), format!("value-{:08}{}", i, pad))],
                 })
                 .collect(),
         ),
@@ -579,7 +579,7 @@ fn operations(kind: Kind) -> Vec<Operation> {
             (
                 "RPUSH one",
                 |i, _| Request::RPush { key: key(), values: vec![format!("new-{:08}", i)] },
-                Some(|_, _| Request::RPop { key: key() }),
+                Some(|_, _| Request::RPop { key: key(), count: None }),
             ),
             ("LRANGE head 10", |_, _| Request::LRange { key: key(), start: 0, stop: 9 }, None),
             (
@@ -854,7 +854,7 @@ fn whole_mixed(collection: &Collection, upto: usize) -> DataType {
                 .map(|i| StreamEntry {
                     id: format!("{}-0", i + 1),
                     timestamp: UNIX_EPOCH,
-                    fields: HashMap::from([(s("f"), mixed_value(i))]),
+                    fields: vec![(s("f"), mixed_value(i))],
                 })
                 .collect(),
         ),
@@ -931,7 +931,7 @@ fn undo_of(request: &Request) -> Option<Request> {
         Request::ZAdd { key, members } => {
             Some(Request::ZRem { key: key.clone(), members: members.iter().map(|(_, member)| member.clone()).collect() })
         }
-        Request::RPush { key, .. } => Some(Request::RPop { key: key.clone() }),
+        Request::RPush { key, .. } => Some(Request::RPop { key: key.clone(), count: None }),
         _ => None,
     }
 }
@@ -1956,7 +1956,7 @@ async fn churn_inside_a_collection() {
                         }
                         _ => {
                             bench.run(Request::RPush { key: key(), values: vec![format!("pushed-{:08}", done)] }).await;
-                            bench.run(Request::LPop { key: key() }).await;
+                            bench.run(Request::LPop { key: key(), count: None }).await;
                         }
                     }
                     done += 1;

@@ -467,3 +467,117 @@ async fn database_written_with_default_rocksdb_options_is_still_readable() {
     assert_eq!(storage.get("new").await.unwrap(), Some(DataType::String("value".to_string())));
     assert_eq!(storage.get("key250").await.unwrap(), Some(DataType::String("old250".to_string())));
 }
+
+// ---------------------------------------------------------------------------
+// Concurrent backups
+// ---------------------------------------------------------------------------
+
+/// The names in the backup directory, sorted.
+fn backup_names(db: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(db.with_file_name("db-backups"))
+        .map(|entries| entries.map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// Many clients asking for the same backup name at once: exactly one gets
+/// the backup, the others are told that it exists, and the backup is whole.
+///
+/// All of them used to fail with RocksDB errors such as "No such file or
+/// directory: while link file to .../same.tmp/000009.sst", because the
+/// checkpoints emptied each other's staging directory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_backups_to_one_name_give_exactly_one_backup() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("db");
+    let executor = Arc::new(CommandExecutor::new(storage_at(&db)));
+    for i in 0..200 {
+        run(&executor, &format!("SET key:{} value-{}", i, i)).await;
+        run(&executor, &format!("RPUSH list:{} a b c", i % 7)).await;
+    }
+
+    for trial in 0..5 {
+        let name = format!("same-{}", trial);
+        let tasks: Vec<_> = (0..20)
+            .map(|_| {
+                let executor = executor.clone();
+                let command = format!("BACKUP {}", name);
+                tokio::spawn(async move { run(&executor, &command).await })
+            })
+            .collect();
+        let mut paths = Vec::new();
+        for task in tasks {
+            match task.await.unwrap() {
+                Response::String(Some(path)) => paths.push(path),
+                Response::Error(message) => {
+                    assert_eq!(message, format!("Backup '{}' already exists", name), "trial {}", trial)
+                }
+                other => panic!("unexpected reply {:?}", other),
+            }
+        }
+        assert_eq!(paths.len(), 1, "trial {}: exactly one BACKUP {} must succeed, got {:?}", trial, name, paths);
+        assert_eq!(Path::new(&paths[0]), dir.path().join("db-backups").join(&name));
+
+        let backup = storage_at(Path::new(&paths[0]));
+        assert_eq!(backup.get("key:199").await.unwrap(), Some(DataType::String("value-199".to_string())));
+        assert!(backup.check().unwrap().map_or(true, |report| report.is_clean()), "trial {}: the backup is damaged", trial);
+    }
+    // Nothing but the five backups: no staging directory is left behind.
+    assert_eq!(backup_names(&db), ["same-0", "same-1", "same-2", "same-3", "same-4"]);
+}
+
+/// Unnamed backups requested at the same moment each get a backup of their
+/// own. Only one of them used to succeed: the name is made from the time
+/// in milliseconds, and they all got the same one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_unnamed_backups_each_get_their_own() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("db");
+    let executor = Arc::new(CommandExecutor::new(storage_at(&db)));
+    run(&executor, "SET k v").await;
+
+    let tasks: Vec<_> = (0..12)
+        .map(|_| {
+            let executor = executor.clone();
+            tokio::spawn(async move { run(&executor, "BACKUP").await })
+        })
+        .collect();
+    let mut paths = Vec::new();
+    for task in tasks {
+        paths.push(text(task.await.unwrap()));
+    }
+    paths.sort();
+    paths.dedup();
+    assert_eq!(paths.len(), 12, "every unnamed backup must get its own directory: {:?}", paths);
+    for path in &paths {
+        let path = Path::new(path);
+        assert!(path.file_name().unwrap().to_str().unwrap().starts_with("backup-"));
+        let backup = storage_at(path);
+        assert_eq!(backup.get("k").await.unwrap(), Some(DataType::String("v".to_string())));
+    }
+    assert_eq!(backup_names(&db).len(), 12, "{:?}", backup_names(&db));
+}
+
+/// RocksDB builds the backup `x` in the directory `x.tmp`, which it empties
+/// first. A backup could be named `x.tmp`, and `BACKUP x` then destroyed it.
+#[tokio::test]
+async fn a_backup_name_cannot_collide_with_a_staging_directory() {
+    let dir = TempDir::new().unwrap();
+    let executor = CommandExecutor::new(storage_at(&dir.path().join("db")));
+    run(&executor, "SET k v").await;
+
+    for name in ["x.tmp", "x.TMP", "a.b.tmp"] {
+        let reply = run(&executor, &format!("BACKUP {}", name)).await;
+        assert!(
+            matches!(&reply, Response::Error(message) if message.contains("Invalid backup name")),
+            "BACKUP {} should be refused, got {:?}",
+            name,
+            reply
+        );
+    }
+    // Names that merely contain it are fine.
+    text(run(&executor, "BACKUP x.tmp.1").await);
+    text(run(&executor, "BACKUP tmp").await);
+    assert_eq!(backup_names(&dir.path().join("db")), ["tmp", "x.tmp.1"]);
+}

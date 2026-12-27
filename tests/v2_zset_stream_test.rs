@@ -340,11 +340,12 @@ async fn a_per_element_sorted_set_has_the_golden_bytes() {
     assert_eq!(db.cmd("ZADD lb -0 z 0 y").await, Response::Integer(2));
     let records = db.dump();
     assert_eq!(records.len(), 12);
-    assert!(records.contains(&(hex("00 01  00 00 00 00 00 00 00 0a  01  7f ff ff ff ff ff ff ff  7a"), Vec::new())));
+    // `ZADD` stores the `-0` it is given as `0`.
+    assert!(records.contains(&(hex("00 01  00 00 00 00 00 00 00 0a  01  80 00 00 00 00 00 00 00  7a"), Vec::new())));
     assert!(records.contains(&(hex("00 01  00 00 00 00 00 00 00 0a  01  80 00 00 00 00 00 00 00  79"), Vec::new())));
-    assert!(records.contains(&(hex("00 01  00 00 00 00 00 00 00 0a  00  7a"), hex("7f ff ff ff ff ff ff ff"))));
+    assert!(records.contains(&(hex("00 01  00 00 00 00 00 00 00 0a  00  7a"), hex("80 00 00 00 00 00 00 00"))));
     assert!(records.contains(&(b"lb".to_vec(), hex("52 00  00 00 00 00 00 00 00 0a  04"))));
-    assert_eq!(items(&db.cmd("ZRANGE lb 0 -1 WITHSCORES").await), ["z", "-0", "y", "0", "alice", "100", "bob", "200"]);
+    assert_eq!(items(&db.cmd("ZRANGE lb 0 -1 WITHSCORES").await), ["y", "0", "z", "0", "alice", "100", "bob", "200"]);
     assert_eq!(db.cmd("ZREM lb z y").await, Response::Integer(2));
     assert_eq!(db.dump(), expected);
 
@@ -411,7 +412,8 @@ async fn a_per_element_stream_has_the_golden_bytes() {
     assert_eq!(items(&db.cmd("XRANGE ev - +").await), ["1700000000000-0", "temp", "21"]);
 
     // One more entry: one record and the header, with the new last ID.
-    // Fields are stored in ascending order, a repeated one once.
+    // Fields are stored as they were written: in that order, and a
+    // repeated one each time.
     assert_eq!(db.run(xadd("ev", "1700000000000-*", &[("temp", "0"), ("hum", "40"), ("temp", "22")])).await, text("1700000000000-1"));
     assert_eq!(
         db.dump(),
@@ -419,7 +421,7 @@ async fn a_per_element_stream_has_the_golden_bytes() {
             entry,
             (
                 hex("00 01  00 00 00 00 00 00 00 0b  00  00 00 01 8b cf e5 68 00  00 00 00 00 00 00 00 01"),
-                hex("02  03 68 75 6d  02 34 30  04 74 65 6d 70  02 32 32"),
+                hex("03  04 74 65 6d 70  01 30  03 68 75 6d  02 34 30  04 74 65 6d 70  02 32 32"),
             ),
             directory,
             marker_record(),
@@ -427,7 +429,7 @@ async fn a_per_element_stream_has_the_golden_bytes() {
             (b"ev".to_vec(), hex("72 00  00 00 00 00 00 00 00 0b  02  00 00 01 8b cf e5 68 00  00 00 00 00 00 00 00 01")),
         ]
     );
-    assert_eq!(items(&db.cmd("XRANGE ev - +").await), ["1700000000000-0", "temp", "21", "1700000000000-1", "hum", "40", "temp", "22"]);
+    assert_eq!(items(&db.cmd("XRANGE ev - +").await), ["1700000000000-0", "temp", "21", "1700000000000-1", "temp", "0", "hum", "40", "temp", "22"]);
 
     // DEL leaves nothing of it.
     assert_eq!(db.cmd("DEL ev").await, Response::Integer(1));
@@ -580,7 +582,8 @@ async fn scores_print_as_format_1_prints_them_and_order_as_numbers() {
         (f64::MIN, ""),
         (-1.5, "-1.5"),
         (-5e-324, ""),
-        (-0.0, "-0"),
+        // `ZADD` stores `-0` as `0`: a tie with the next, in member order.
+        (-0.0, "0"),
         (0.0, "0"),
         (5e-324, ""),
         (0.1, "0.1"),
@@ -609,7 +612,9 @@ async fn scores_print_as_format_1_prints_them_and_order_as_numbers() {
     assert_eq!(reply, expected);
     for (index, (score, printed)) in scores.iter().enumerate() {
         assert_eq!(db.run(zscore("z", &format!("m{:02}", index))).await, text(printed));
-        assert_eq!(score.to_string(), *printed, "the text is Rust's Display of the score");
+        if !(*score == 0.0 && score.is_sign_negative()) {
+            assert_eq!(score.to_string(), *printed, "the text is Rust's Display of the score");
+        }
     }
     // The same members in format 1.
     let format1 = Db::format1();
@@ -791,7 +796,7 @@ async fn a_scan_of_one_part_of_a_sorted_set_never_returns_the_other_part_or_a_ne
     // The scores include the smallest and the greatest, so the index part
     // of each sorted set begins and ends as close to its neighbours as a
     // key can.
-    let scores = [f64::NEG_INFINITY, -1.0, -0.0, 0.0, 1.0, f64::MAX, f64::INFINITY];
+    let scores = [f64::NEG_INFINITY, -1.0, -5e-324, 0.0, 1.0, f64::MAX, f64::INFINITY];
     for (key, shift) in [("z1", 0), ("z2", 3), ("z3", 5)] {
         let pairs: Vec<(f64, &str)> = members.iter().enumerate().map(|(n, member)| (scores[(n + shift) % 7], *member)).collect();
         assert_eq!(db.run(zadd(key, &pairs)).await, Response::Integer(7));
@@ -1038,14 +1043,18 @@ async fn the_fields_of_a_stream_entry_come_back_sorted_in_both_encodings() {
         assert_eq!(db.run(xadd("x", "1-2", &[])).await, text("1-2"));
         assert_eq!(db.run(xadd("x", "2-0", &[("z", "z"), ("y", "y")])).await, text("2-0"));
         assert_eq!(db.is_per_element("x"), entries == 0);
-        assert_eq!(items(&db.cmd("XRANGE x - +").await), ["1-1", "", "0", "B", "4", "a", "1", "b", "3", "1-2", "2-0", "y", "y", "z", "z"]);
+        assert_eq!(
+            items(&db.cmd("XRANGE x - +").await),
+            ["1-1", "b", "2", "", "0", "a", "1", "b", "3", "B", "4", "1-2", "2-0", "z", "z", "y", "y"]
+        );
         assert_eq!(items(&db.cmd("XRANGE x 1-2 2 COUNT 1").await), ["1-2"]);
         // The whole-value read gives the same entries.
         match db.storage().get("x").await.unwrap() {
             Some(DataType::Stream(stream)) => {
                 assert_eq!(stream.iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>(), ["1-1", "1-2", "2-0"]);
-                assert_eq!(stream[0].fields.len(), 4);
-                assert_eq!(stream[0].fields["b"], "3");
+                assert_eq!(stream[0].fields.len(), 5);
+                assert_eq!(stream[0].fields[0], ("b".to_string(), "2".to_string()));
+                assert_eq!(stream[0].fields[3], ("b".to_string(), "3".to_string()));
                 assert!(stream[1].fields.is_empty());
                 assert_eq!(stream[2].timestamp, UNIX_EPOCH + Duration::from_millis(2));
             }
@@ -1468,7 +1477,6 @@ async fn the_checker_reports_each_kind_of_damage_to_a_sorted_set_or_stream() {
             &["a stream entry's key is not a 16-byte ID"],
         ),
         ("fields that do not decode", vec![put(entry_key(5, 1), hex("02 01 66 01 76"))], &["the fields of entry", "do not decode"]),
-        ("fields out of order", vec![put(entry_key(5, 1), hex("02 01 67 00 01 66 00"))], &["do not decode"]),
         ("an entry with no value at all", vec![put(entry_key(5, 1), Vec::new())], &["do not decode"]),
         ("a stream record in another part", vec![put(keys::element_key(2, PART_SCORE_INDEX, &stream_id_suffix(5, 0)), fields.clone())], &["a record in part 0x01, which a stream does not have"]),
         // Headers of one type over the records of the other.
@@ -1561,13 +1569,17 @@ async fn commands_on_damaged_element_records_reply_with_an_error_and_never_panic
     assert_eq!(items(&db.cmd("XRANGE x 7 +").await), ["7-0", "f", "v"]);
     assert!(db.storage().get("x").await.is_err());
     db.raw(|raw| raw.delete(keys::element_key(2, PART_MAIN, &stream_id_suffix(6, 0)[..9])).unwrap());
-    for value in [hex(""), hex("01"), hex("05 01 66 01 76"), hex("01 01 66 01 76 00"), hex("02 01 66 00 01 66 00"), hex("01 01 ff 01 76"), hex("ff ff ff ff ff ff ff ff ff 7f")] {
+    for value in [hex(""), hex("01"), hex("05 01 66 01 76"), hex("01 01 66 01 76 00"), hex("01 01 ff 01 76"), hex("ff ff ff ff ff ff ff ff ff 7f")] {
         db.raw(|raw| raw.put(keys::element_key(2, PART_MAIN, &stream_id_suffix(5, 1)), &value).unwrap());
         corrupt(db.cmd("XRANGE x - +").await);
         corrupt(db.cmd("XRANGE x 5-1 5-1").await);
         assert_eq!(items(&db.cmd("XRANGE x 6 +").await), ["7-0", "f", "v"]);
         assert!(db.storage().get("x").await.is_err());
     }
+    // A field twice, and fields in descending order, are what was written.
+    db.raw(|raw| raw.put(keys::element_key(2, PART_MAIN, &stream_id_suffix(5, 1)), hex("03 01 67 00 01 66 00 01 67 01 31")).unwrap());
+    assert_eq!(items(&db.cmd("XRANGE x 5-1 5-1").await), ["5-1", "g", "", "f", "", "g", "1"]);
+    assert!(db.storage().get("x").await.is_ok());
     // The header alone answers XLEN and XADD.
     assert_eq!(db.cmd("XLEN x").await, Response::Integer(3));
     assert_eq!(db.cmd("XADD x 7-* f v").await, text("7-1"));

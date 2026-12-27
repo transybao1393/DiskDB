@@ -102,8 +102,8 @@ pub enum Element<'a> {
     HashField { field: &'a [u8], value: &'a [u8] },
     /// Sorted-set members arrive in any order.
     ZsetMember { member: &'a [u8], score: f64 },
-    /// Stream entries arrive in stored order; an entry's fields in any
-    /// order.
+    /// Stream entries arrive in stored order, and an entry's fields in
+    /// their stored order, which is data: a field may be there twice.
     StreamEntry { id: &'a [u8], fields: &'a [(&'a [u8], &'a [u8])] },
 }
 
@@ -1035,6 +1035,32 @@ impl ExportSink for ProblemCollector {
     }
 }
 
+/// What is wrong with the write-ahead log of the database at `path`, which
+/// [`open_source`] has just opened, if anything is.
+///
+/// The source is opened the way a server opens it by default: the log is
+/// replayed up to the first record that is damaged or incomplete, and the
+/// rest is dropped without a word. Here the log is replayed once more, in
+/// the recovery mode that accepts a last record cut off at the end of a
+/// file (what a crash leaves) and nothing else. If RocksDB refuses, the
+/// log is damaged before its end, and what was read is the database
+/// without every write recorded after the damage.
+///
+/// Not found this way: a log that was cut short, which looks like a crash,
+/// and a log that a server has already replayed, which is gone.
+fn wal_damage(path: &Path) -> Option<String> {
+    let mut options = source_options();
+    options.set_wal_recovery_mode(rocksdb::DBRecoveryMode::TolerateCorruptedTailRecords);
+    match DB::open_for_read_only(&options, path, false) {
+        Ok(_) => None,
+        Err(e) => Some(format!(
+            "the write-ahead log is damaged before its end ({}): a server started on this database replays the \
+             log up to the damage and discards every write recorded after it, and so did this check",
+            e
+        )),
+    }
+}
+
 /// Check the database at `path` without changing it: every value is
 /// decoded, and a format-2 database is also put through the consistency
 /// checker. The database must not be in use.
@@ -1045,8 +1071,15 @@ pub fn check_database(path: &Path) -> Result<CheckOutcome> {
         log::warn!("{}", warning);
     }
     let mut problems = Vec::new();
+    problems.extend(wal_damage(path));
     if source.layout == 2 {
-        problems.extend(check::verify(&source.db)?.problems);
+        match check::verify(&source.db) {
+            Ok(report) => problems.extend(report.problems),
+            // A table file that cannot be read ends the checker. That is a
+            // finding about the database, like the one the export below
+            // makes when it runs into the same block.
+            Err(e) => problems.push(format!("the consistency check stopped: {}", e)),
+        }
     }
     let mut digest = DigestSink::new();
     let mut collector = ProblemCollector::default();

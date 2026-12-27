@@ -452,7 +452,7 @@ async fn the_reply_is_the_cursor_and_then_the_elements_in_an_array_of_their_own(
         assert_eq!(db.line("SSCAN s 0").await, page("0", &["x", "y", "z"]), "{}", what);
         assert_eq!(
             db.line("ZSCAN z 0").await,
-            page("0", &["a", "-inf", "b", "1.5", "c", "0", "d", "-0", "e", "inf"]),
+            page("0", &["a", "-inf", "b", "1.5", "c", "0", "d", "0", "e", "inf"]),
             "{}",
             what
         );

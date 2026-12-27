@@ -142,6 +142,10 @@ impl BoundServer {
         let limits = config.connection_limits();
         let password = config.password.clone().map(Arc::new);
 
+        // Keeps the other connections served while a command blocks its
+        // worker thread. Lives until this function returns.
+        let _watch = crate::watch::RuntimeWatch::start(executor.executing());
+
         let (trigger, signal) = shutdown::channel();
         let mut connections = JoinSet::new();
         tokio::pin!(shutdown);
@@ -209,10 +213,21 @@ impl BoundServer {
             (Accepted::Tcp(stream, _), Some(acceptor)) => {
                 // A handshake in progress when shutdown starts is abandoned: no
                 // request has been read yet.
+                // It is bounded in time, or a peer that never sends its
+                // ClientHello would keep its connection slot for ever: the
+                // idle timeout only starts with the first request.
+                let limit = limits.tls_handshake_timeout();
                 let handshake = tokio::select! {
                     biased;
                     _ = shutdown.triggered() => return Ok(()),
-                    handshake = acceptor.accept(stream) => handshake,
+                    handshake = tokio::time::timeout(limit, acceptor.accept(stream)) => handshake,
+                };
+                let handshake = match handshake {
+                    Ok(handshake) => handshake,
+                    Err(_) => {
+                        info!("Closing {}: no TLS handshake within {:?}", addr, limit);
+                        return Ok(());
+                    }
                 };
                 match handshake {
                     Ok(tls_stream) => Connection::Tls(tls_stream),

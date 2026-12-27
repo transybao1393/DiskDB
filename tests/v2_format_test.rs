@@ -520,7 +520,7 @@ fn inline_empty_collections_and_empty_strings_round_trip() {
 
 #[test]
 fn inline_rejections() {
-    let rejected: [(&str, fn(&[u8]) -> bool, &str); 28] = [
+    let rejected: [(&str, fn(&[u8]) -> bool, &str); 29] = [
         // Lists.
         ("list: no count", |b| inline::decode_list(b).is_err(), ""),
         ("list: fewer entries than the count", |b| inline::decode_list(b).is_err(), "02 01 61"),
@@ -552,7 +552,8 @@ fn inline_rejections() {
         ("stream: an ID with a leading zero", |b| inline::decode_stream(b, false).is_err(), "01  04 30 35 2d 31 00"),
         ("stream: IDs that do not increase", |b| inline::decode_stream(b, false).is_err(), "02  03 35 2d 30 00  03 35 2d 30 00"),
         ("stream: IDs that decrease", |b| inline::decode_stream(b, false).is_err(), "02  03 35 2d 30 00  03 34 2d 39 00"),
-        ("stream: fields out of order", |b| inline::decode_stream(b, false).is_err(), "01  03 35 2d 30 02  01 62 00  01 61 00"),
+        ("stream: fewer fields than the count", |b| inline::decode_stream(b, false).is_err(), "01  03 35 2d 30 02  01 62 00"),
+        ("stream: a field without a value", |b| inline::decode_stream(b, false).is_err(), "01  03 35 2d 30 01  01 62"),
         ("stream: bytes after the last entry", |b| inline::decode_stream(b, false).is_err(), "01  03 35 2d 30 00 00"),
     ];
     for (what, is_rejected, bytes) in rejected {
@@ -563,7 +564,28 @@ fn inline_rejections() {
     assert!(inline::decode_stream(&hex("01  03 61 62 63 00"), true).is_ok());
     assert!(inline::decode_stream(&hex("02  03 35 2d 30 00  03 35 2d 30 00"), true).is_ok());
     assert!(inline::decode_stream(&hex("02  03 35 2d 30 00  03 34 2d 39 00"), true).is_ok());
-    assert!(inline::decode_stream(&hex("01  03 35 2d 30 02  01 62 00  01 61 00"), true).is_err());
+    assert!(inline::decode_stream(&hex("01  03 35 2d 30 02  01 62 00"), true).is_err());
+
+    // The fields of a stream entry are in the order they were written, and
+    // a field may be there more than once: neither is refused, with or
+    // without FREEFORM, inline or as the value of an entry's own record.
+    let (b, a, empty) = (&b"b"[..], &b"a"[..], &b""[..]);
+    for freeform in [false, true] {
+        let out_of_order = hex("01  03 35 2d 30 02  01 62 00  01 61 00");
+        assert_eq!(inline::decode_stream(&out_of_order, freeform).unwrap()[0].fields, vec![(b, empty), (a, empty)]);
+        let repeated = hex("01  03 35 2d 30 03  01 62 00  01 61 00  01 62 00");
+        assert_eq!(
+            inline::decode_stream(&repeated, freeform).unwrap()[0].fields,
+            vec![(b, empty), (a, empty), (b, empty)]
+        );
+    }
+    assert_eq!(inline::decode_fields(&hex("03  01 62 00  01 61 00  01 62 00")).unwrap(), vec![(b, empty), (a, empty), (b, empty)]);
+    assert!(inline::decode_fields(&hex("00")).unwrap().is_empty());
+    for refused in ["", "01", "01 01 62", "02 01 62 00", "01 01 62 00 00", "ff ff ff ff ff ff ff ff ff 01"] {
+        assert!(inline::decode_fields(&hex(refused)).is_err(), "{:?}", refused);
+    }
+    // A hash body has the same layout and keeps its rules.
+    assert!(inline::decode_hash(&hex("02  01 62 00  01 61 00")).is_err());
     assert!(inline::decode_stream(&hex("01  03 35 2d 30 00 00"), true).is_err());
 
     // One member with two scores is ordered correctly, so the order check
@@ -1001,8 +1023,8 @@ async fn commands_survive_arbitrary_records() {
                 Request::Append { key: k(), value: key("x") },
                 Request::Incr { key: k() },
                 Request::LPush { key: k(), values: vec![key("x")] },
-                Request::RPop { key: k() },
-                Request::LPop { key: k() },
+                Request::RPop { key: k(), count: None },
+                Request::LPop { key: k(), count: None },
                 Request::SAdd { key: k(), members: vec![key("x")] },
                 Request::SRem { key: k(), members: vec![key("x")] },
                 Request::HSet { key: k(), field: key("x"), value: key("y") },
@@ -1101,6 +1123,224 @@ async fn commands_write_the_golden_records() {
     assert_eq!(keys, ["ev", "j", "lb", "mylist", "name", "tags", "user:1"]);
 }
 
+/// The layout of format 2 is frozen: it is the format new databases are
+/// created in, and a database written today must stay readable. This writes
+/// a small fixed value of every type, in both encodings, with the commands a
+/// client would use, and compares every record RocksDB then holds, key and
+/// value, with bytes written down here.
+///
+/// If this test fails, the change under test altered what is stored. Do not
+/// update the bytes: databases with the old ones exist. A layout change
+/// needs a new format version and a migration.
+#[tokio::test]
+async fn the_format_2_layout_is_frozen() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("db");
+    // More than two entries make a collection per-element. The thresholds
+    // are a setting, not part of the layout; small ones keep the table
+    // below short.
+    let options = StorageOptions { inline_max_entries: 2, ..StorageOptions::default() };
+    assert_eq!(options.new_database_format, 2, "the frozen layout is the one a new database gets");
+    {
+        let storage = Arc::new(RocksDBStorage::with_options(&path, &options).unwrap());
+        assert_eq!(storage.format(), marker(2, 2));
+        let executor = CommandExecutor::with_clock(storage.clone(), Arc::new(ManualClock::new(1_700_000_000_000)));
+        let args = |line: &[&str]| Request::from_args(line.iter().map(|arg| arg.to_string()).collect()).unwrap();
+        for line in [
+            // Strings and JSON are always one record.
+            &["SET", "s", "hi"][..],
+            &["SET", "", ""],
+            &["INCR", "n"],
+            &["JSON.SET", "j", "$", " {\"b\": 1, \"a\": [true, null]} "],
+            // Inline: the whole collection in the record of its key.
+            &["RPUSH", "l", "a", "b"],
+            &["SADD", "st", "b", "a"],
+            &["HSET", "h", "name", "John"],
+            &["ZADD", "z", "200", "bob", "-0", "zero"],
+            &["XADD", "x", "*", "f", "v"],
+            // Fields are stored in the order written, repeats included.
+            &["XADD", "x", "1700000000000-5", "z", "1", "a", "2", "z", "3"],
+            // Per-element: a header, a directory record and one record per
+            // element (two for a sorted set), in this order of creation.
+            &["RPUSH", "L", "a", "b", "c"],
+            &["LPUSH", "L", "z"],
+            &["SADD", "S", "c", "a", ""],
+            &["HSET", "H", "name", "John"],
+            &["HSET", "H", "age", "30"],
+            &["HSET", "H", "", ""],
+            &["ZADD", "Z", "200", "bob", "-1.5", "alice", "-0", "zero", "inf", "top"],
+            &["XADD", "X", "1700000000000-0", "temp", "21"],
+            &["XADD", "X", "1700000000000-1", "b", "2", "a", "1"],
+            &["XADD", "X", "1700000000001-0", "", ""],
+            &["XADD", "X", "1700000000001-1", "b", "1", "a", "2", "b", "1"],
+            // Leave nothing behind but a used collection ID.
+            &["SET", "gone", "x"],
+            &["DEL", "gone"],
+            &["SADD", "emptied", "a", "b", "c"],
+            &["DEL", "emptied"],
+        ] {
+            let reply = executor.execute(args(line)).await.unwrap();
+            assert!(!matches!(reply, Response::Error(_)), "{:?}: {:?}", line, reply);
+        }
+        // A stream with an ID that is not one can only come from format-1
+        // data, through a migration or `Storage::set`.
+        let entry = |id: &str, value: &str| StreamEntry {
+            id: id.to_string(),
+            timestamp: UNIX_EPOCH,
+            fields: vec![("f".to_string(), value.to_string())],
+        };
+        storage.set("xf", DataType::Stream(vec![entry("7-0", "1"), entry("abc", "2")])).await.unwrap();
+        // `ZADD` stores a score of `-0` as `0` (see `z` and `Z`). A `-0`
+        // can only come from data written before it did; its encoding,
+        // which sorts below `0`, stays readable.
+        let minus_zero: BTreeMap<String, f64> = [("neg".to_string(), -0.0)].into_iter().collect();
+        storage.set("zn", DataType::SortedSet(minus_zero)).await.unwrap();
+    }
+
+    // Every record, in key order: (what it is, key, value).
+    let expected: [(&str, &str, &str); 45] = [
+        // The empty key sorts before the reserved namespace.
+        ("string, empty key and value", "", "10 00"),
+        // Elements: 00 01, collection ID (8 bytes), part, then the element.
+        // A list element is at a 64-bit position that starts in the middle.
+        ("L[0], pushed left", "00 01  00 00 00 00 00 00 00 01  00  7f ff ff ff ff ff ff ff", "7a"),
+        ("L[1]", "00 01  00 00 00 00 00 00 00 01  00  80 00 00 00 00 00 00 00", "61"),
+        ("L[2]", "00 01  00 00 00 00 00 00 00 01  00  80 00 00 00 00 00 00 01", "62"),
+        ("L[3]", "00 01  00 00 00 00 00 00 00 01  00  80 00 00 00 00 00 00 02", "63"),
+        ("S member, empty", "00 01  00 00 00 00 00 00 00 02  00", ""),
+        ("S member a", "00 01  00 00 00 00 00 00 00 02  00  61", ""),
+        ("S member c", "00 01  00 00 00 00 00 00 00 02  00  63", ""),
+        ("H field, empty name and value", "00 01  00 00 00 00 00 00 00 03  00", ""),
+        ("H field age", "00 01  00 00 00 00 00 00 00 03  00  61 67 65", "33 30"),
+        ("H field name", "00 01  00 00 00 00 00 00 00 03  00  6e 61 6d 65", "4a 6f 68 6e"),
+        // A sorted set has two parts: member to score, and score then member.
+        ("Z alice = -1.5", "00 01  00 00 00 00 00 00 00 04  00  61 6c 69 63 65", "40 07 ff ff ff ff ff ff"),
+        ("Z bob = 200", "00 01  00 00 00 00 00 00 00 04  00  62 6f 62", "c0 69 00 00 00 00 00 00"),
+        ("Z top = inf", "00 01  00 00 00 00 00 00 00 04  00  74 6f 70", "ff f0 00 00 00 00 00 00"),
+        ("Z zero = 0, given as -0", "00 01  00 00 00 00 00 00 00 04  00  7a 65 72 6f", "80 00 00 00 00 00 00 00"),
+        ("Z index -1.5 alice", "00 01  00 00 00 00 00 00 00 04  01  40 07 ff ff ff ff ff ff  61 6c 69 63 65", ""),
+        ("Z index 0 zero", "00 01  00 00 00 00 00 00 00 04  01  80 00 00 00 00 00 00 00  7a 65 72 6f", ""),
+        ("Z index 200 bob", "00 01  00 00 00 00 00 00 00 04  01  c0 69 00 00 00 00 00 00  62 6f 62", ""),
+        ("Z index inf top", "00 01  00 00 00 00 00 00 00 04  01  ff f0 00 00 00 00 00 00  74 6f 70", ""),
+        // A stream entry is at its ID, milliseconds then sequence number;
+        // its value is the number of fields and the fields in the order
+        // they were written, a field as often as it was written.
+        (
+            "X 1700000000000-0",
+            "00 01  00 00 00 00 00 00 00 05  00  00 00 01 8b cf e5 68 00  00 00 00 00 00 00 00 00",
+            "01  04 74 65 6d 70  02 32 31",
+        ),
+        (
+            "X 1700000000000-1",
+            "00 01  00 00 00 00 00 00 00 05  00  00 00 01 8b cf e5 68 00  00 00 00 00 00 00 00 01",
+            "02  01 62  01 32  01 61  01 31",
+        ),
+        (
+            "X 1700000000001-0",
+            "00 01  00 00 00 00 00 00 00 05  00  00 00 01 8b cf e5 68 01  00 00 00 00 00 00 00 00",
+            "01  00  00",
+        ),
+        (
+            "X 1700000000001-1",
+            "00 01  00 00 00 00 00 00 00 05  00  00 00 01 8b cf e5 68 01  00 00 00 00 00 00 00 01",
+            "03  01 62  01 31  01 61  01 32  01 62  01 31",
+        ),
+        // Directory: 00 02, user key, to the collection ID.
+        ("directory H", "00 02  48", "00 00 00 00 00 00 00 03"),
+        ("directory L", "00 02  4c", "00 00 00 00 00 00 00 01"),
+        ("directory S", "00 02  53", "00 00 00 00 00 00 00 02"),
+        ("directory X", "00 02  58", "00 00 00 00 00 00 00 05"),
+        ("directory Z", "00 02  5a", "00 00 00 00 00 00 00 04"),
+        ("the format marker", "00 64 69 73 6b 64 62 00 66 6f 72 6d 61 74", "44 4b 44 42  02 00 00 00  02 00 00 00"),
+        // Collection IDs are handed out in blocks of 1024: 1 to 6 were
+        // used (6 by the set that was deleted), and the next block starts
+        // at 1025.
+        ("the next collection ID", "00 64 69 73 6b 64 62 00 6e 65 78 74 5f 63 69 64", "00 00 00 00 00 00 04 01"),
+        // Per-element headers: kind, flags, collection ID, then the count
+        // (a list: head and tail positions; a stream: count and last ID).
+        ("H header", "48", "42 00  00 00 00 00 00 00 00 03  03"),
+        ("L header", "4c", "22 00  00 00 00 00 00 00 00 01  7f ff ff ff ff ff ff ff  80 00 00 00 00 00 00 03"),
+        ("S header", "53", "32 00  00 00 00 00 00 00 00 02  03"),
+        (
+            "X header",
+            "58",
+            "72 00  00 00 00 00 00 00 00 05  04  00 00 01 8b cf e5 68 01  00 00 00 00 00 00 00 01",
+        ),
+        ("Z header", "5a", "52 00  00 00 00 00 00 00 00 04  04"),
+        // Inline values: kind, flags, then the whole value.
+        ("h, inline hash", "68", "41 00 01  04 6e 61 6d 65  04 4a 6f 68 6e"),
+        ("j, JSON as canonical text", "6a", "60 00  7b 22 61 22 3a 5b 74 72 75 65 2c 6e 75 6c 6c 5d 2c 22 62 22 3a 31 7d"),
+        ("l, inline list", "6c", "21 00 02  01 61  01 62"),
+        ("n, a counter is its decimal text", "6e", "10 00  31"),
+        ("s, string", "73", "10 00  68 69"),
+        ("st, inline set in byte order", "73 74", "31 00 02  01 61  01 62"),
+        (
+            "x, inline stream",
+            "78",
+            "71 00 02  0f 31 37 30 30 30 30 30 30 30 30 30 30 30 2d 30  01  01 66  01 76 \
+             0f 31 37 30 30 30 30 30 30 30 30 30 30 30 2d 35  03  01 7a  01 31  01 61  01 32  01 7a  01 33",
+        ),
+        ("xf, inline stream flagged free-form", "78 66", "71 02 02  03 37 2d 30  01  01 66  01 31  03 61 62 63  01  01 66  01 32"),
+        (
+            "z, inline sorted set in score order",
+            "7a",
+            "51 00 02  80 00 00 00 00 00 00 00  04 7a 65 72 6f  c0 69 00 00 00 00 00 00  03 62 6f 62",
+        ),
+        ("zn, a score of -0 from older data", "7a 6e", "51 00 01  7f ff ff ff ff ff ff ff  03 6e 65 67"),
+    ];
+
+    let found = raw_dump(&path);
+    assert_eq!(found.len(), expected.len(), "{:02x?}", found);
+    for ((found_key, found_value), (what, key, value)) in found.iter().zip(expected.iter()) {
+        assert_eq!(found_key, &hex(key), "{}: the key", what);
+        assert_eq!(found_value, &hex(value), "{}: the value", what);
+    }
+
+    // What was written is what is read back, by this build, after a reopen
+    // with the default thresholds, and reading rewrote nothing.
+    {
+        let storage = Arc::new(RocksDBStorage::new(&path).unwrap());
+        assert_eq!(storage.format(), marker(2, 2));
+        let executor = CommandExecutor::new(storage.clone());
+        let run = |line: &'static str| {
+            let executor = &executor;
+            async move { executor.execute(Request::parse(line).unwrap()).await.unwrap() }
+        };
+        assert_eq!(run("GET s").await, text("hi"));
+        assert_eq!(run("GET n").await, text("1"));
+        assert_eq!(run("JSON.GET j $").await, text(r#"{"a":[true,null],"b":1}"#));
+        for (list, items) in [("LRANGE l 0 -1", &["a", "b"][..]), ("LRANGE L 0 -1", &["z", "a", "b", "c"])] {
+            assert_eq!(run(list).await, texts(items), "{}", list);
+        }
+        assert_eq!(run("SMEMBERS st").await, texts(&["a", "b"]));
+        assert_eq!(run("SMEMBERS S").await, texts(&["", "a", "c"]));
+        assert_eq!(run("HGETALL h").await, texts(&["name", "John"]));
+        assert_eq!(run("HGETALL H").await, texts(&["", "", "age", "30", "name", "John"]));
+        assert_eq!(run("ZRANGE z 0 -1 WITHSCORES").await, texts(&["zero", "0", "bob", "200"]));
+        assert_eq!(run("ZRANGE zn 0 -1 WITHSCORES").await, texts(&["neg", "-0"]));
+        assert_eq!(
+            run("ZRANGE Z 0 -1 WITHSCORES").await,
+            texts(&["alice", "-1.5", "zero", "0", "bob", "200", "top", "inf"])
+        );
+        assert_eq!(
+            run("XRANGE x - +").await,
+            texts(&["1700000000000-0", "f", "v", "1700000000000-5", "z", "1", "a", "2", "z", "3"])
+        );
+        assert_eq!(
+            run("XRANGE X - +").await,
+            texts(&[
+                "1700000000000-0", "temp", "21", "1700000000000-1", "b", "2", "a", "1", "1700000000001-0", "", "",
+                "1700000000001-1", "b", "1", "a", "2", "b", "1",
+            ])
+        );
+        assert_eq!(run("XRANGE xf - +").await, texts(&["abc", "f", "2", "7-0", "f", "1"]));
+        assert_eq!(run("EXISTS gone emptied").await, Response::Integer(0));
+        let report = storage.check().unwrap().expect("a format-2 database has a consistency checker");
+        assert_eq!(report.problems, Vec::<String>::new());
+    }
+    assert_eq!(raw_dump(&path), found, "reading the database changed it");
+}
+
 #[tokio::test]
 async fn a_string_with_an_expiry_from_a_later_version_is_readable() {
     // 23.1, second record: never written by this build, must be read.
@@ -1129,7 +1369,7 @@ async fn a_free_form_stream_has_the_golden_bytes_and_the_legacy_behaviour() {
     let entry = |id: &str, value: &str| StreamEntry {
         id: id.to_string(),
         timestamp: UNIX_EPOCH,
-        fields: HashMap::from([("temp".to_string(), value.to_string())]),
+        fields: vec![("temp".to_string(), value.to_string())],
     };
     let legacy = DataType::Stream(vec![entry("1700000000000-0", "21"), entry("abc", "22")]);
     db.storage().set("ev", legacy).await.unwrap();
@@ -1468,51 +1708,76 @@ async fn this_build_opens_a_format_1_and_a_format_2_database() {
     let dir = TempDir::new().unwrap();
     let (one, two) = (dir.path().join("one"), dir.path().join("two"));
 
-    // A new database is format 1 unless format 2 is asked for.
-    assert_eq!(StorageOptions::default().new_database_format, 1);
-    assert_eq!(diskdb::Config::default().storage_format, 1);
+    // A new database is format 2 unless format 1 is asked for.
+    assert_eq!(StorageOptions::default().new_database_format, 2);
+    assert_eq!(diskdb::Config::default().storage_format, 2);
+    let format1_options = StorageOptions { new_database_format: 1, ..StorageOptions::default() };
     {
-        let storage = RocksDBStorage::new(&one).unwrap();
+        let storage = RocksDBStorage::with_options(&one, &format1_options).unwrap();
         assert_eq!(storage.format(), marker(1, 1));
         assert!(storage.command_engine().is_none(), "format 1 runs on the executor's built-in code");
         storage.set("k", string("v")).await.unwrap();
     }
     {
-        let storage = RocksDBStorage::with_options(&two, &format2_options()).unwrap();
+        let storage = RocksDBStorage::new(&two).unwrap();
         assert_eq!(storage.format(), marker(2, 2));
         assert!(storage.command_engine().is_some());
         storage.set("k", string("v")).await.unwrap();
     }
     // The same value, in two layouts.
     let bincode_bytes = bincode::serialize(&string("v")).unwrap();
-    assert_eq!(raw_open(&one).get(b"k").unwrap(), Some(bincode_bytes));
+    assert_eq!(raw_open(&one).get(b"k").unwrap(), Some(bincode_bytes.clone()));
     assert_eq!(raw_open(&two).get(b"k").unwrap(), Some(hex("10 00 76")));
 
     // An existing database opens in its own format, whatever is asked for
-    // new ones, and its marker is not rewritten.
+    // new ones and when nothing is asked for, and neither its marker nor
+    // its data is rewritten: a format-1 database is not converted by being
+    // opened with a build whose new databases are format 2.
     for _ in 0..2 {
-        let storage = RocksDBStorage::with_options(&one, &format2_options()).unwrap();
-        assert_eq!(storage.format(), marker(1, 1));
-        assert!(storage.command_engine().is_none());
-        assert_eq!(storage.get("k").await.unwrap(), Some(string("v")));
+        for options in [StorageOptions::default(), format2_options(), format1_options.clone()] {
+            let asked_for = options.new_database_format;
+            let storage = RocksDBStorage::with_options(&one, &options).unwrap();
+            assert_eq!(storage.format(), marker(1, 1), "asked for {}", asked_for);
+            assert!(storage.command_engine().is_none(), "asked for {}", asked_for);
+            assert_eq!(storage.get("k").await.unwrap(), Some(string("v")), "asked for {}", asked_for);
+            // Written to, it stays format 1 as well.
+            storage.set("again", string("w")).await.unwrap();
+            drop(storage);
+            assert_eq!(raw_open(&one).get(b"again").unwrap(), Some(bincode::serialize(&string("w")).unwrap()));
 
-        let storage = RocksDBStorage::new(&two).unwrap();
-        assert_eq!(storage.format(), marker(2, 2));
-        assert!(storage.command_engine().is_some());
-        assert_eq!(storage.get("k").await.unwrap(), Some(string("v")));
+            let storage = RocksDBStorage::with_options(&two, &options).unwrap();
+            assert_eq!(storage.format(), marker(2, 2), "asked for {}", asked_for);
+            assert!(storage.command_engine().is_some(), "asked for {}", asked_for);
+            assert_eq!(storage.get("k").await.unwrap(), Some(string("v")), "asked for {}", asked_for);
+            storage.set("again", string("w")).await.unwrap();
+            drop(storage);
+            assert_eq!(raw_open(&two).get(b"again").unwrap(), Some(hex("10 00 77")));
+        }
+    }
+    {
+        let storage = Database::open(&one).unwrap();
+        assert_eq!(storage.format(), marker(1, 1), "the embedded API with its default options");
     }
     assert_eq!(raw_open(&one).get(FORMAT_MARKER_KEY).unwrap(), Some(marker(1, 1).encode().to_vec()));
+    assert_eq!(raw_open(&one).get(b"k").unwrap(), Some(bincode_bytes));
     assert_eq!(raw_open(&two).get(FORMAT_MARKER_KEY).unwrap(), Some(marker(2, 2).encode().to_vec()));
+    assert_eq!(raw_open(&two).get(b"k").unwrap(), Some(hex("10 00 76")));
 }
 
 #[tokio::test]
 async fn an_unmarked_database_with_data_is_format_1_whatever_is_asked_for() {
-    let dir = TempDir::new().unwrap();
-    raw_open(dir.path()).put(b"old", bincode::serialize(&string("data")).unwrap()).unwrap();
-    let storage = RocksDBStorage::with_options(dir.path(), &format2_options()).unwrap();
-    assert_eq!(storage.format(), marker(1, 1));
-    assert!(storage.command_engine().is_none());
-    assert_eq!(storage.get("old").await.unwrap(), Some(string("data")));
+    let bytes = bincode::serialize(&string("data")).unwrap();
+    for options in [StorageOptions::default(), format2_options(), StorageOptions { new_database_format: 1, ..format2_options() }] {
+        let dir = TempDir::new().unwrap();
+        raw_open(dir.path()).put(b"old", &bytes).unwrap();
+        let storage = RocksDBStorage::with_options(dir.path(), &options).unwrap();
+        assert_eq!(storage.format(), marker(1, 1), "asked for {}", options.new_database_format);
+        assert!(storage.command_engine().is_none());
+        assert_eq!(storage.get("old").await.unwrap(), Some(string("data")));
+        drop(storage);
+        assert_eq!(raw_open(dir.path()).get(FORMAT_MARKER_KEY).unwrap(), Some(marker(1, 1).encode().to_vec()));
+        assert_eq!(raw_open(dir.path()).get(b"old").unwrap(), Some(bytes.clone()), "the data was rewritten");
+    }
 }
 
 #[test]
@@ -1632,7 +1897,7 @@ async fn the_storage_methods_read_and_write_whole_values() {
     assert_eq!(db.cmd("HGETALL h").await, texts(&["", "", "a", "z", "f", "v"]));
     assert_eq!(db.cmd("ZRANGE z 0 -1 WITHSCORES").await, texts(&["d", "-inf", "b", "-0", "c", "0", "a", "2", "e", "inf"]));
     assert_eq!(db.cmd("JSON.GET j $").await, text(r#"{"a":"x","b":[1,2.5,null]}"#));
-    assert_eq!(db.cmd("XRANGE x - +").await, texts(&["5-0", "a", "b", "f", "v", "5-1"]));
+    assert_eq!(db.cmd("XRANGE x - +").await, texts(&["5-0", "f", "v", "a", "b", "5-1"]));
     assert_eq!(db.cmd("TYPE el").await, text("list"));
     assert_eq!(db.cmd("EXISTS el est eh ez ex").await, Response::Integer(5));
     assert_eq!(db.cmd("LLEN el").await, Response::Integer(0));
@@ -1704,8 +1969,8 @@ async fn hand_picked_requests_get_the_same_replies_in_both_formats() {
         Request::LPush { key: k("l"), values: none() },
         Request::Type { key: k("l") },
         Request::LLen { key: k("l") },
-        Request::LPop { key: k("l") },
-        Request::RPop { key: k("l") },
+        Request::LPop { key: k("l"), count: None },
+        Request::RPop { key: k("l"), count: None },
         Request::LRange { key: k("l"), start: 0, stop: -1 },
         Request::Type { key: k("l") },
         Request::RPush { key: k("l"), values: none() },
@@ -2085,16 +2350,46 @@ fn the_server_creates_a_format_2_database_when_asked_and_keeps_serving_it() {
     assert_eq!(raw_open(&db_path).get(FORMAT_MARKER_KEY).unwrap(), Some(marker(2, 2).encode().to_vec()));
     assert_eq!(raw_open(&db_path).get(b"name").unwrap(), Some(hex("10 00 41 6c 69 63 65 21")));
 
-    // A new database is format 1 by default, and an empty value means unset.
-    for setting in [None, Some(""), Some("1"), Some(" 1 ")] {
+    // A new database is format 2 by default, and an empty value means unset.
+    for setting in [None, Some(""), Some("2"), Some(" 2 ")] {
         let db_path = dir.path().join(format!("default-{:?}", setting).replace(['"', ' '], "_"));
         let mut command = server_command(&db_path);
         if let Some(setting) = setting {
             command.env("DISKDB_STORAGE_FORMAT", setting);
         }
         assert_eq!(serve(&mut command, &["SET k v"]), ["OK"]);
+        assert_eq!(raw_open(&db_path).get(FORMAT_MARKER_KEY).unwrap(), Some(marker(2, 2).encode().to_vec()), "{:?}", setting);
+        assert_eq!(raw_open(&db_path).get(b"k").unwrap(), Some(hex("10 00 76")), "{:?}", setting);
+    }
+}
+
+#[test]
+fn the_server_creates_a_format_1_database_when_asked_and_keeps_serving_it() {
+    let dir = TempDir::new().unwrap();
+    let bincode_of = |value: &str| Some(bincode::serialize(&string(value)).unwrap());
+    for setting in ["1", " 1 "] {
+        let db_path = dir.path().join(format!("format1-{}", setting.len()));
+        let replies = serve(
+            server_command(&db_path).env("DISKDB_STORAGE_FORMAT", setting),
+            &["SET name Alice", "GET name", "RPUSH mylist a b", "LLEN mylist", "SADD s b a c", "INCR n"],
+        );
+        assert_eq!(replies, ["OK", "Alice", "2", "2", "3", "1"], "{:?}", setting);
         assert_eq!(raw_open(&db_path).get(FORMAT_MARKER_KEY).unwrap(), Some(marker(1, 1).encode().to_vec()), "{:?}", setting);
-        assert_eq!(raw_open(&db_path).get(b"k").unwrap(), Some(bincode::serialize(&string("v")).unwrap()), "{:?}", setting);
+        assert_eq!(raw_open(&db_path).get(b"name").unwrap(), bincode_of("Alice"), "{:?}", setting);
+        let list = DataType::List(vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(raw_open(&db_path).get(b"mylist").unwrap(), Some(bincode::serialize(&list).unwrap()), "{:?}", setting);
+
+        // Without the variable, where a new database would be format 2,
+        // and with format 2 asked for, the database stays format 1: it is
+        // served as it is and nothing in it is converted.
+        let replies = serve(&mut server_command(&db_path), &["GET name", "INCR n", "LLEN mylist", "SCARD s"]);
+        assert_eq!(replies, ["Alice", "2", "2", "3"], "{:?}", setting);
+        let replies = serve(server_command(&db_path).env("DISKDB_STORAGE_FORMAT", "2"), &["INCR n", "APPEND name !"]);
+        assert_eq!(replies, ["3", "6"], "{:?}", setting);
+        assert_eq!(raw_open(&db_path).get(FORMAT_MARKER_KEY).unwrap(), Some(marker(1, 1).encode().to_vec()), "{:?}", setting);
+        assert_eq!(raw_open(&db_path).get(b"name").unwrap(), bincode_of("Alice!"), "{:?}", setting);
+        assert_eq!(raw_open(&db_path).get(b"n").unwrap(), bincode_of("3"), "{:?}", setting);
+        assert_eq!(raw_open(&db_path).get(b"mylist").unwrap(), Some(bincode::serialize(&list).unwrap()), "{:?}", setting);
     }
 }
 

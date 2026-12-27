@@ -19,6 +19,11 @@ def stream_id(text):
     return int(ms), int(seq)
 
 
+def entry(entry_id, pairs):
+    """A stream entry as xrange() returns it."""
+    return {"id": entry_id, "fields": dict(pairs), "pairs": pairs}
+
+
 # Test if server is running
 try:
     test_db = DiskDB()
@@ -441,9 +446,22 @@ class TestDiskDBStreams:
         # Range query
         entries = self.db.xrange("mystream", "-", "+")
         assert entries == [
-            {"id": id1, "fields": {"field1": "value1", "field2": "value2"}},
-            {"id": id2, "fields": {"field3": "value3"}},
+            entry(id1, [("field1", "value1"), ("field2", "value2")]),
+            entry(id2, [("field3", "value3")]),
         ]
+
+    def test_stream_fields_keep_their_order_and_repeats(self):
+        # Not in ascending order, and one field twice: only a sequence of
+        # pairs can say that.
+        pairs = [("z", "1"), ("a", "2"), ("z", "3"), ("m", "4")]
+        assert self.db.xadd("mystream", pairs, id="1-1") == "1-1"
+        assert self.db.xadd("mystream", {"z": "1", "a": "2"}, id="1-2") == "1-2"
+        entries = self.db.xrange("mystream")
+        assert entries[0]["pairs"] == pairs
+        # The dictionary keeps the last value of a repeated field.
+        assert entries[0]["fields"] == {"z": "3", "a": "2", "m": "4"}
+        assert entries[1]["pairs"] == [("z", "1"), ("a", "2")]
+        assert list(entries[1]["fields"]) == ["z", "a"]
 
     def test_explicit_ids_follow_the_redis_rule(self):
         assert self.db.xadd("mystream", {"f": "v"}, id="5") == "5-0"
@@ -512,22 +530,25 @@ class TestDiskDBStreams:
         for entry_id, fields in awkward:
             assert self.db.xadd("mystream", fields, id=entry_id) == entry_id
         entries = self.db.xrange("mystream")
-        assert entries == [{"id": entry_id, "fields": fields} for entry_id, fields in awkward]
+        assert entries == [entry(entry_id, list(fields.items())) for entry_id, fields in awkward]
         assert self.db.xrange("mystream", "1-2", "2") == [
-            {"id": entry_id, "fields": fields} for entry_id, fields in awkward[1:3]
+            entry(entry_id, list(fields.items())) for entry_id, fields in awkward[1:3]
         ]
 
     def test_stream_reply_parser(self):
         parse = DiskDB._parse_stream_entries
         assert parse([]) == []
-        assert parse(["1-0", "a", "b"]) == [{"id": "1-0", "fields": {"a": "b"}}]
+        assert parse(["1-0", "a", "b"]) == [entry("1-0", [("a", "b")])]
         assert parse(["1-0", "a", "2-0", "3-0", "c", "d"]) == [
-            {"id": "1-0", "fields": {"a": "2-0"}},
-            {"id": "3-0", "fields": {"c": "d"}},
+            entry("1-0", [("a", "2-0")]),
+            entry("3-0", [("c", "d")]),
+        ]
+        assert parse(["1-0", "b", "1", "a", "2", "b", "3"]) == [
+            {"id": "1-0", "fields": {"b": "3", "a": "2"}, "pairs": [("b", "1"), ("a", "2"), ("b", "3")]},
         ]
         # IDs compare as numbers: 9-0 is below 10-0.
         assert [entry["id"] for entry in parse(["9-0", "a", "b", "10-0", "a", "b"])] == ["9-0", "10-0"]
-        assert parse(["10-0", "9-0", "b"]) == [{"id": "10-0", "fields": {"9-0": "b"}}]
+        assert parse(["10-0", "9-0", "b"]) == [entry("10-0", [("9-0", "b")])]
         with pytest.raises(DiskDBError):
             parse(["1-0", "a", "b", "c"])
 

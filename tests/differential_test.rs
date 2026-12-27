@@ -72,8 +72,7 @@ use tempfile::TempDir;
 // Settings
 // ---------------------------------------------------------------------------
 
-/// Seeds of the default run. Even and odd seeds use different stream
-/// grammars (see [`StreamGrammar`]), so keep both kinds.
+/// Seeds of the default run.
 const DEFAULT_SEEDS: [u64; 6] = [1, 2, 3, 4, 0xD15C_DB, 20_260_101];
 const DEFAULT_STEPS: usize = 3000;
 /// A full comparison of every key happens after this many commands.
@@ -108,28 +107,22 @@ struct Comparison {
     set_member_order: ReplyOrder,
     /// Order of the field/value pairs in an `HGETALL` reply.
     hash_field_order: ReplyOrder,
-    /// Order of the field/value pairs inside each entry of an `XRANGE`
-    /// reply. The order of the entries themselves is always compared.
-    stream_field_order: ReplyOrder,
 }
 
 impl Comparison {
     const ANY_ORDER: Comparison = Comparison {
         set_member_order: ReplyOrder::Any,
         hash_field_order: ReplyOrder::Any,
-        stream_field_order: ReplyOrder::Any,
     };
     const EXACT_ORDER: Comparison = Comparison {
         set_member_order: ReplyOrder::Exact,
         hash_field_order: ReplyOrder::Exact,
-        stream_field_order: ReplyOrder::Exact,
     };
 
     /// What format 2 promises when it is the right-hand side.
     const SORTED_ON_RIGHT: Comparison = Comparison {
         set_member_order: ReplyOrder::SortedOnRight,
         hash_field_order: ReplyOrder::SortedOnRight,
-        stream_field_order: ReplyOrder::SortedOnRight,
     };
 
     fn from_env() -> Comparison {
@@ -138,31 +131,6 @@ impl Comparison {
             Some("exact") => Comparison::EXACT_ORDER,
             Some(other) => panic!("DISKDB_DIFF_ORDER must be 'any' or 'exact', not {:?}", other),
         }
-    }
-}
-
-/// How the tokens of a flat `XRANGE` reply (`id, field, value, ..., id, ...`)
-/// are told apart, which is needed to sort the fields of each entry.
-///
-/// The generator keeps the two sets disjoint: a stream field name starts
-/// with `f` or, in one grammar, is empty; a stream ID never starts with `f`
-/// and is empty only in the other grammar. Values are unrestricted, because
-/// they are recognized by position. Both the empty ID and the empty field
-/// name are therefore generated, on different seeds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct StreamGrammar {
-    /// True: the empty string may be a stream ID and is never a field name.
-    /// False: the other way round.
-    empty_is_id: bool,
-}
-
-impl StreamGrammar {
-    fn for_seed(seed: u64) -> StreamGrammar {
-        StreamGrammar { empty_is_id: seed.is_multiple_of(2) }
-    }
-
-    fn is_field(&self, token: &str) -> bool {
-        token.starts_with('f') || (token.is_empty() && !self.empty_is_id)
     }
 }
 
@@ -310,7 +278,7 @@ const SPECIAL_TOKENS: &[&str] = &[
 
 /// Text that is, or nearly is, an integer: for the counter commands.
 const INTEGER_TOKENS: &[&str] = &[
-    "0", "1", "-1", "42", "10", "-0", "+5", "05", " 5", "5 ", "1.5", "1e3", "0x10",
+    "0", "1", "-1", "42", "10", "-0", "+5", "05", " 5", "5 ", "1.5", "1e3", "0x10", "+12", "012", "00", "-01", "-", "+",
     "9223372036854775807", "9223372036854775806", "-9223372036854775808", "-9223372036854775807",
     "9223372036854775808",
 ];
@@ -364,8 +332,10 @@ const ODD_CURSORS: &[&str] = &[
     "99999999999999999999999999999999",
 ];
 
-/// Stream field names. All start with `f`; see [`StreamGrammar`].
-const STREAM_FIELDS: &[&str] = &["f0", "f1", "f2", "f3", "f", "f sp", "f\r\n", "f\0x", "fé"];
+/// Stream field names, in no particular order. An `XRANGE` reply is
+/// compared exactly, so the order in which an entry's fields were written,
+/// and a field written twice, must come back the same from both sides.
+const STREAM_FIELDS: &[&str] = &["z", "f0", "a", "f1", "m", "f2", "b", "f3", "f", "", "f sp", "Z", "f\r\n", "f\0x", "fé", "5-1", "0"];
 
 // ---------------------------------------------------------------------------
 // Command generator
@@ -432,7 +402,6 @@ enum Queued {
 struct Generator {
     rng: Rng,
     options: GeneratorOptions,
-    grammar: StreamGrammar,
     now_ms: u64,
     /// Commands already decided: a burst or a drain is many commands.
     queue: VecDeque<Queued>,
@@ -447,7 +416,6 @@ impl Generator {
         Generator {
             rng,
             options,
-            grammar: StreamGrammar::for_seed(seed),
             now_ms,
             queue: VecDeque::new(),
             recent_ids: Vec::new(),
@@ -580,6 +548,18 @@ impl Generator {
         }
     }
 
+    /// The count of `LPOP` or `RPOP`: mostly none; otherwise 0, a few,
+    /// about as many as an inline list holds, or more than any list has.
+    fn pop_count(&mut self) -> Option<usize> {
+        match self.rng.below(100) {
+            0..=54 => None,
+            55..=61 => Some(0),
+            62..=81 => Some(self.rng.between(1, 4) as usize),
+            82..=93 => Some(self.rng.between(5, 140) as usize),
+            _ => Some(*self.rng.pick(&[1000, usize::MAX])),
+        }
+    }
+
     fn score(&mut self) -> f64 {
         if self.options.nan_scores && self.rng.chance(1, 40) {
             return if self.rng.chance(1, 2) { f64::NAN } else { -f64::NAN };
@@ -625,20 +605,19 @@ impl Generator {
     }
 
     fn stream_fields(&mut self) -> Vec<(String, String)> {
-        let count = self.rng.between(1, 4);
+        let count = self.rng.between(1, 6);
         let mut fields: Vec<(String, String)> = Vec::new();
         for _ in 0..count {
-            let name = if !self.grammar.empty_is_id && self.rng.chance(1, 12) {
-                String::new()
-            } else {
-                self.rng.pick(STREAM_FIELDS).to_string()
-            };
+            let name = self.rng.pick(STREAM_FIELDS).to_string();
             fields.push((name, self.token()));
         }
-        // A repeated field name: the last value wins.
-        if self.rng.chance(1, 6) {
-            let name = self.rng.pick(&fields).0.clone();
-            fields.push((name, self.token()));
+        // A repeated field name, with another value or the same one: both
+        // pairs are kept, where they were written.
+        if self.rng.chance(1, 4) {
+            let (name, value) = self.rng.pick(&fields).clone();
+            let value = if self.rng.chance(1, 3) { value } else { self.token() };
+            let at = self.rng.below(fields.len() as u64 + 1) as usize;
+            fields.insert(at, (name, value));
         }
         fields
     }
@@ -685,17 +664,15 @@ impl Generator {
                     "18446744073709551616-*",
                 ])
                 .to_string(),
-            90..=92 if self.grammar.empty_is_id => String::new(),
+            90..=92 => String::new(),
             _ => {
                 let free_form: &[&str] = &[
                     "abc", "x-1", "1-x", "-", "+", "-5", "1-2-3", " 5-1", "5-1 ", "5- 1", "5--1", "5--0", "1-", "-1", "**",
                     "*-*", "*-1", "1-2-*", "5-**", "(5-1", "0x5-1", "id sp", "id\r\nlf", "i\0d", "é-1", "٥-١", "",
                 ];
-                let id = self.rng.pick(free_form).to_string();
-                if id.is_empty() && !self.grammar.empty_is_id { "abc".to_string() } else { id }
+                self.rng.pick(free_form).to_string()
             }
         };
-        assert!(!self.grammar.is_field(&id), "stream ID {:?} could be taken for a field name", id);
         self.remember_id(match id.strip_suffix('*') {
             Some(start) => format!("{}0", if start.is_empty() { format!("{}-", now) } else { start.to_string() }),
             None => id.clone(),
@@ -797,8 +774,8 @@ impl Generator {
 
             Op::LPush => Request::LPush { key: self.key(Kind::List), values: self.tokens(5) },
             Op::RPush => Request::RPush { key: self.key(Kind::List), values: self.tokens(5) },
-            Op::LPop => Request::LPop { key: self.key(Kind::List) },
-            Op::RPop => Request::RPop { key: self.key(Kind::List) },
+            Op::LPop => Request::LPop { key: self.key(Kind::List), count: self.pop_count() },
+            Op::RPop => Request::RPop { key: self.key(Kind::List), count: self.pop_count() },
             Op::LRange => Request::LRange { key: self.key(Kind::List), start: self.index(), stop: self.index() },
             Op::LLen => Request::LLen { key: self.key(Kind::List) },
 
@@ -1088,8 +1065,8 @@ impl Generator {
                 for (index, chunk) in chunks.into_iter().enumerate() {
                     let key = key.clone();
                     self.enqueue(match kind {
-                        Kind::List if index % 2 == 0 => Request::LPop { key },
-                        Kind::List => Request::RPop { key },
+                        Kind::List if index % 2 == 0 => Request::LPop { key, count: None },
+                        Kind::List => Request::RPop { key, count: None },
                         Kind::Set => Request::SRem { key, members: chunk },
                         Kind::Hash => Request::HDel { key, fields: chunk },
                         Kind::Zset => Request::ZRem { key, members: chunk },
@@ -1120,7 +1097,7 @@ impl Generator {
                 let some: Vec<String> = names.iter().take(names.len().div_ceil(2)).cloned().collect();
                 let key = key.clone();
                 self.enqueue(match kind {
-                    Kind::List => Request::LPop { key },
+                    Kind::List => Request::LPop { key, count: None },
                     Kind::Set => Request::SRem { key, members: some },
                     Kind::Hash => Request::HDel { key, fields: some },
                     Kind::Zset => Request::ZRem { key, members: some },
@@ -1153,7 +1130,7 @@ impl Generator {
                         1 => false,
                         _ => i % 2 == 0,
                     };
-                    self.enqueue(if from_head { Request::LPop { key } } else { Request::RPop { key } });
+                    self.enqueue(if from_head { Request::LPop { key, count: None } } else { Request::RPop { key, count: None } });
                 }
             }
             // Nothing removes one stream entry.
@@ -1393,16 +1370,14 @@ fn page_fault(kind: ScanKind, count: usize, after: Option<&[u8]>, next: &str, el
 /// Always: a nil bulk string and a null are the same reply on both wire
 /// protocols, so `String(None)` becomes `Null`. (An executor `Err` has
 /// already become `Response::Error` with its text; see [`Side::run`].)
-/// Depending on `comparison`: the order-insensitive forms of `SMEMBERS`,
-/// `HGETALL` and `XRANGE`.
-fn canonical(request: &Request, reply: Response, comparison: &Comparison, grammar: StreamGrammar) -> Response {
+/// Depending on `comparison`: the order-insensitive forms of `SMEMBERS`
+/// and `HGETALL`. An `XRANGE` reply is never changed: the order of the
+/// entries and of the fields inside each entry is data.
+fn canonical(request: &Request, reply: Response, comparison: &Comparison) -> Response {
     let reply = without_nil_strings(reply);
     match request {
         Request::SMembers { .. } if comparison.set_member_order != ReplyOrder::Exact => sorted_members(reply),
         Request::HGetAll { .. } if comparison.hash_field_order != ReplyOrder::Exact => sorted_pairs(reply),
-        Request::XRange { .. } if comparison.stream_field_order != ReplyOrder::Exact => {
-            with_sorted_entry_fields(reply, grammar)
-        }
         _ => reply,
     }
 }
@@ -1413,18 +1388,17 @@ fn canonical(request: &Request, reply: Response, comparison: &Comparison, gramma
 ///
 /// A reply in sorted order is its own canonical form, so the check is that
 /// canonicalising changes nothing. Strings compare by their bytes.
-fn unsorted_on_right(request: &Request, reply: &Response, comparison: &Comparison, grammar: StreamGrammar) -> Option<String> {
+fn unsorted_on_right(request: &Request, reply: &Response, comparison: &Comparison) -> Option<String> {
     let (order, what) = match request {
         Request::SMembers { .. } => (comparison.set_member_order, "the members are not in ascending order"),
         Request::HGetAll { .. } => (comparison.hash_field_order, "the fields are not in ascending order"),
-        Request::XRange { .. } => (comparison.stream_field_order, "the fields of an entry are not in ascending order"),
         _ => return None,
     };
     if order != ReplyOrder::SortedOnRight {
         return None;
     }
     let reply = without_nil_strings(reply.clone());
-    if canonical(request, reply.clone(), comparison, grammar) == reply {
+    if canonical(request, reply.clone(), comparison) == reply {
         return None;
     }
     Some(what.to_string())
@@ -1497,36 +1471,6 @@ fn sorted_pairs(reply: Response) -> Response {
         Ok(items) => string_array(items),
         Err(reply) => reply,
     }
-}
-
-/// Sort the field/value pairs inside each entry of a flat `XRANGE` reply,
-/// leaving the entries in their order.
-fn with_sorted_entry_fields(reply: Response, grammar: StreamGrammar) -> Response {
-    let tokens = match string_items(reply) {
-        Ok(tokens) => tokens,
-        Err(reply) => return reply,
-    };
-    let mut out: Vec<String> = Vec::with_capacity(tokens.len());
-    let mut tokens = tokens.into_iter().peekable();
-    while let Some(id) = tokens.next() {
-        out.push(id);
-        let mut pairs: Vec<(String, String)> = Vec::new();
-        while tokens.peek().is_some_and(|token| grammar.is_field(token)) {
-            let field = tokens.next().expect("peeked");
-            match tokens.next() {
-                Some(value) => pairs.push((field, value)),
-                // A field name with no value: keep it where it is.
-                None => {
-                    pairs.sort();
-                    out.extend(pairs.drain(..).flat_map(|(field, value)| [field, value]));
-                    out.push(field);
-                }
-            }
-        }
-        pairs.sort();
-        out.extend(pairs.into_iter().flat_map(|(field, value)| [field, value]));
-    }
-    string_array(out)
 }
 
 /// `Debug` output, shortened if it is very long.
@@ -1609,13 +1553,16 @@ fn storage_options() -> StorageOptions {
 }
 
 fn open_format1_storage(path: &Path) -> Arc<RocksDBStorage> {
-    let storage = RocksDBStorage::with_options(path, &storage_options())
+    // Format 1 is asked for by name: a new database is format 2 by default.
+    let options = StorageOptions { new_database_format: 1, ..storage_options() };
+    let storage = RocksDBStorage::with_options(path, &options)
         .unwrap_or_else(|e| panic!("cannot open {}: {}", path.display(), e));
     assert_eq!(storage.format(), FormatMarker { format_version: 1, min_reader_version: 1 });
+    assert!(storage.command_engine().is_none(), "a format-1 database runs on the executor's built-in code");
     Arc::new(storage)
 }
 
-/// Today's storage format, run by the executor's built-in code.
+/// Storage format 1, run by the executor's built-in code.
 fn format1() -> EngineSpec {
     EngineSpec {
         label: "format 1",
@@ -2204,7 +2151,6 @@ impl fmt::Display for Mismatch {
 
 struct Harness {
     config: RunConfig,
-    grammar: StreamGrammar,
     clock: Arc<ManualClock>,
     left: Side,
     right: Side,
@@ -2237,15 +2183,15 @@ impl Harness {
     /// Run one request on both sides and require the same reply. Returns the
     /// reply in its canonical form.
     async fn compare(&mut self, index: usize, phase: &'static str, request: Request) -> Checked<Response> {
-        let left = canonical(&request, self.left.run(request.clone()).await, &self.config.comparison, self.grammar);
+        let left = canonical(&request, self.left.run(request.clone()).await, &self.config.comparison);
         let right = self.right.run(request.clone()).await;
-        let disorder = unsorted_on_right(&request, &right, &self.config.comparison, self.grammar)
+        let disorder = unsorted_on_right(&request, &right, &self.config.comparison)
             .or_else(|| repeated_on_right(&request, &right, &self.config.comparison));
         if let Some(disorder) = disorder {
             let detail = format!("{} must reply in ascending order: {}", self.right.spec.label, disorder);
             return Err(self.mismatch(index, phase, show(&request), show(&left), show(&right), Some(detail)));
         }
-        let right = canonical(&request, right, &self.config.comparison, self.grammar);
+        let right = canonical(&request, right, &self.config.comparison);
         if left != right {
             let detail = first_difference(&left, &right);
             return Err(self.mismatch(index, phase, show(&request), show(&left), show(&right), detail));
@@ -2534,7 +2480,6 @@ async fn run_differential(config: RunConfig, left: &EngineSpec, right: &EngineSp
     let clock = Arc::new(ManualClock::new(0));
     let mut harness = Harness {
         config,
-        grammar: StreamGrammar::for_seed(config.seed),
         left: Side::open(left, &clock),
         right: Side::open(right, &clock),
         clock,
@@ -3127,6 +3072,14 @@ fn the_generator_produces_the_inputs_the_line_protocol_could_not() {
     assert!(any("\"nul\\0mid\""), "a member with an interior NUL");
     assert!(any("\"line\\r\\nbreak\""), "a member with a line break");
     assert!(any("NaN"), "a NaN score");
+    assert!(commands.iter().any(|command| command.starts_with("LPop") && command.contains("count: Some(0)")), "a pop of no items");
+    assert!(commands.iter().any(|command| command.contains("Pop {") && command.contains("count: Some(18446744073709551615)")), "a pop of everything");
+    assert!(commands.iter().any(|command| command.starts_with("LPop") && command.contains("count: None")), "a pop without a count");
+    let repeated_field = |command: &String| {
+        command.starts_with("XAdd") && command.matches("(\"z\", ").count() >= 2
+    };
+    assert!(commands.iter().any(repeated_field), "a stream entry that names a field twice");
+    assert!(any("fields: [(\"z\", "), "a stream entry whose fields are not in ascending order");
     assert!(any("inf"), "an infinite score");
     assert!(any("-9223372036854775808"), "the smallest integer");
     assert!(any("id: \"*\""), "an automatic stream ID");
@@ -3179,63 +3132,63 @@ fn strings(items: &[&str]) -> Response {
 
 #[test]
 fn order_insensitive_comparison_ignores_only_order() {
-    let grammar = StreamGrammar { empty_is_id: false };
     let any = Comparison::ANY_ORDER;
     let exact = Comparison::EXACT_ORDER;
     let key = || "k".to_string();
 
     let smembers = Request::SMembers { key: key() };
-    assert_eq!(canonical(&smembers, strings(&["b", "a", ""]), &any, grammar), strings(&["", "a", "b"]));
-    assert_eq!(canonical(&smembers, strings(&["b", "a"]), &exact, grammar), strings(&["b", "a"]));
+    assert_eq!(canonical(&smembers, strings(&["b", "a", ""]), &any), strings(&["", "a", "b"]));
+    assert_eq!(canonical(&smembers, strings(&["b", "a"]), &exact), strings(&["b", "a"]));
     assert_ne!(
-        canonical(&smembers, strings(&["a", "b"]), &any, grammar),
-        canonical(&smembers, strings(&["a", "c"]), &any, grammar)
+        canonical(&smembers, strings(&["a", "b"]), &any),
+        canonical(&smembers, strings(&["a", "c"]), &any)
     );
 
     let hgetall = Request::HGetAll { key: key() };
     assert_eq!(
-        canonical(&hgetall, strings(&["z", "1", "a", "2"]), &any, grammar),
+        canonical(&hgetall, strings(&["z", "1", "a", "2"]), &any),
         strings(&["a", "2", "z", "1"])
     );
     // A swapped field and value is not a reordering.
     assert_ne!(
-        canonical(&hgetall, strings(&["a", "1"]), &any, grammar),
-        canonical(&hgetall, strings(&["1", "a"]), &any, grammar)
+        canonical(&hgetall, strings(&["a", "1"]), &any),
+        canonical(&hgetall, strings(&["1", "a"]), &any)
     );
 
     let xrange = Request::XRange { key: key(), start: "-".to_string(), end: "+".to_string(), count: None };
     let one_way = strings(&["5-0", "f1", "f0", "f0", "", "", "x", "abc", "f", "v"]);
     let other_way = strings(&["5-0", "", "x", "f0", "", "f1", "f0", "abc", "f", "v"]);
-    assert_eq!(canonical(&xrange, one_way.clone(), &any, grammar), canonical(&xrange, other_way.clone(), &any, grammar));
-    assert_ne!(canonical(&xrange, one_way, &exact, grammar), canonical(&xrange, other_way, &exact, grammar));
-    // The order of the entries is never ignored.
-    assert_ne!(
-        canonical(&xrange, strings(&["1-0", "f", "v", "2-0", "f", "v"]), &any, grammar),
-        canonical(&xrange, strings(&["2-0", "f", "v", "1-0", "f", "v"]), &any, grammar)
-    );
-    // In the other grammar the empty string is an ID, not a field name.
-    let empty_id = StreamGrammar { empty_is_id: true };
-    let entries = strings(&["1-0", "f1", "b", "f0", "a", "", "f1", "b", "f0", "a"]);
-    assert_eq!(
-        canonical(&xrange, entries, &any, empty_id),
-        strings(&["1-0", "f0", "a", "f1", "b", "", "f0", "a", "f1", "b"])
-    );
+    // Neither the order of the entries nor that of an entry's fields is
+    // ever ignored: both are data.
+    for comparison in [&any, &exact, &Comparison::SORTED_ON_RIGHT] {
+        assert_eq!(canonical(&xrange, one_way.clone(), comparison), one_way);
+        assert_ne!(canonical(&xrange, one_way.clone(), comparison), canonical(&xrange, other_way.clone(), comparison));
+        assert_ne!(
+            canonical(&xrange, strings(&["1-0", "f", "v", "2-0", "f", "v"]), comparison),
+            canonical(&xrange, strings(&["2-0", "f", "v", "1-0", "f", "v"]), comparison)
+        );
+        // A repeated field is not the field once.
+        assert_ne!(
+            canonical(&xrange, strings(&["1-0", "f", "v", "f", "v"]), comparison),
+            canonical(&xrange, strings(&["1-0", "f", "v"]), comparison)
+        );
+        assert_eq!(unsorted_on_right(&xrange, &other_way, comparison), None);
+    }
 
     // Orders that a command does define are never touched.
     let lrange = Request::LRange { key: key(), start: 0, stop: -1 };
-    assert_eq!(canonical(&lrange, strings(&["b", "a"]), &any, grammar), strings(&["b", "a"]));
+    assert_eq!(canonical(&lrange, strings(&["b", "a"]), &any), strings(&["b", "a"]));
     // An error is compared as it is, and a nil string is a null.
-    assert_eq!(canonical(&smembers, Response::Error("x".to_string()), &any, grammar), Response::Error("x".to_string()));
-    assert_eq!(canonical(&lrange, Response::String(None), &any, grammar), Response::Null);
+    assert_eq!(canonical(&smembers, Response::Error("x".to_string()), &any), Response::Error("x".to_string()));
+    assert_eq!(canonical(&lrange, Response::String(None), &any), Response::Null);
 }
 
 #[test]
 fn sorted_on_right_checks_the_order_of_the_right_hand_reply_only() {
-    let grammar = StreamGrammar { empty_is_id: false };
     let sorted = Comparison::SORTED_ON_RIGHT;
     let key = || "k".to_string();
     let disorder = |request: &Request, reply: &Response, comparison: &Comparison| {
-        unsorted_on_right(request, reply, comparison, grammar).or_else(|| repeated_on_right(request, reply, comparison))
+        unsorted_on_right(request, reply, comparison).or_else(|| repeated_on_right(request, reply, comparison))
     };
 
     let smembers = Request::SMembers { key: key() };
@@ -3250,7 +3203,7 @@ fn sorted_on_right_checks_the_order_of_the_right_hand_reply_only() {
     assert_eq!(disorder(&smembers, &strings(&["b", "a"]), &Comparison::ANY_ORDER), None);
     assert_eq!(disorder(&smembers, &strings(&["b", "a"]), &Comparison::EXACT_ORDER), None);
     // The left-hand reply is still compared as a set.
-    assert_eq!(canonical(&smembers, strings(&["b", "a"]), &sorted, grammar), strings(&["a", "b"]));
+    assert_eq!(canonical(&smembers, strings(&["b", "a"]), &sorted), strings(&["a", "b"]));
 
     let hgetall = Request::HGetAll { key: key() };
     assert_eq!(disorder(&hgetall, &strings(&["a", "9", "b", "1"]), &sorted), None);
@@ -3259,7 +3212,8 @@ fn sorted_on_right_checks_the_order_of_the_right_hand_reply_only() {
 
     let xrange = Request::XRange { key: key(), start: "-".to_string(), end: "+".to_string(), count: None };
     assert_eq!(disorder(&xrange, &strings(&["1-0", "f0", "b", "f1", "a", "2-0", "f0", "x"]), &sorted), None);
-    assert!(disorder(&xrange, &strings(&["1-0", "f1", "a", "f0", "b"]), &sorted).is_some());
+    // The fields of a stream entry are in written order, sorted or not.
+    assert_eq!(disorder(&xrange, &strings(&["1-0", "f1", "a", "f0", "b", "f1", "c"]), &sorted), None);
 
     // An error or a reply of another shape is left to the comparison.
     assert_eq!(disorder(&smembers, &Response::Error("x".to_string()), &sorted), None);
@@ -3393,8 +3347,7 @@ fn state_that_no_reply_revealed_is_caught_by_the_audit() {
         let config = RunConfig::new(0, 0);
         let mut harness = Harness {
             config,
-            grammar: StreamGrammar::for_seed(config.seed),
-            left: Side::open(&format1(), &clock),
+                left: Side::open(&format1(), &clock),
             right: Side::open(&format1(), &clock),
             clock,
             stats: Stats::default(),
@@ -3849,7 +3802,8 @@ fn format1_writes_the_bytes_it_always_wrote() {
             // Members in byte order, each followed by its score.
             v1_value(
                 4,
-                &[v1_count(3), v1_text("alice"), score(100.0), v1_text("bob"), score(200.0), v1_text("zero"), score(-0.0)],
+                // `ZADD` stores the score `-0` it was given as `0`.
+                &[v1_count(3), v1_text("alice"), score(100.0), v1_text("bob"), score(200.0), v1_text("zero"), score(0.0)],
             ),
         ),
     ];

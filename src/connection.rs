@@ -96,7 +96,7 @@ impl Connection {
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
     {
-        let mut reader = BufReader::new(reader);
+        let mut reader = BufReader::new(Prefetch::new(reader));
         let mut requests = RequestReader::new();
         let mut reply = Vec::new();
 
@@ -132,7 +132,8 @@ impl Connection {
                 Ok(Incoming::LineTooLong) => {
                     // The rest of the line is unread, so the stream cannot be
                     // resynchronised: report the error and close.
-                    let _ = writer.write_all(line_too_long(limits.max_line_bytes).to_string().as_bytes()).await;
+                    let limit = line_limit(&limits, authenticated);
+                    let _ = writer.write_all(line_too_long(limit).to_string().as_bytes()).await;
                     close_after_error(&mut reader, &mut writer, close_order).await;
                     break;
                 }
@@ -168,7 +169,11 @@ impl Connection {
                 }
             };
 
-            if let Err(e) = writer.write_all(&reply).await {
+            // A pipelining client may still be sending: keep taking its
+            // input in while the reply waits for room, or neither side
+            // would ever move again.
+            let read_ahead = read_ahead_limit(&limits, auth.is_authenticated());
+            if let Err(e) = write_all_reading(&mut writer, &reply, reader.get_mut(), read_ahead).await {
                 error!("Failed to write response: {}", e);
                 break;
             }
@@ -189,14 +194,170 @@ impl Connection {
     }
 }
 
+/// The read half of a connection, able to take input in while a reply is
+/// being written.
+///
+/// A client may send many requests before it reads any reply (a pipeline).
+/// The replies to the first ones then fill the socket towards a client that
+/// is still busy sending, the server waits for room, and if it did not read
+/// meanwhile the client's send would wait for the server in turn: neither
+/// side would ever move again. So while a reply cannot be written,
+/// [`write_all_reading`] moves input from the socket into this buffer, up
+/// to a limit, which lets the client finish sending and start reading.
+///
+/// The buffer holds requests, not replies, and requests that were not
+/// executed yet: a client that never reads makes the server hold at most
+/// the limit, and then nothing more is read from it, as before.
+pub(crate) struct Prefetch<R> {
+    inner: R,
+    /// Input taken in ahead of time; `buffer[start..]` is still to be read.
+    buffer: Vec<u8>,
+    start: usize,
+    /// The peer has closed its side; set while reading ahead.
+    eof: bool,
+    /// A read error met while reading ahead, reported once the buffered
+    /// input has been read.
+    error: Option<std::io::Error>,
+}
+
+impl<R: AsyncRead + Unpin> Prefetch<R> {
+    pub(crate) fn new(inner: R) -> Self {
+        Self { inner, buffer: Vec::new(), start: 0, eof: false, error: None }
+    }
+
+    fn buffered(&self) -> usize {
+        self.buffer.len() - self.start
+    }
+
+    /// Move input from the socket into the buffer, as long as it holds less
+    /// than `limit` bytes. `Ready(true)` means something was read;
+    /// `Ready(false)` that nothing more will be (the buffer is full, or the
+    /// stream has ended or failed); `Pending` that the socket has nothing
+    /// now and the task is woken when it does.
+    fn poll_read_ahead(&mut self, cx: &mut std::task::Context<'_>, limit: usize) -> std::task::Poll<bool> {
+        use std::task::Poll;
+        const CHUNK: usize = 64 * 1024;
+
+        if self.eof || self.error.is_some() || self.buffered() >= limit {
+            return Poll::Ready(false);
+        }
+        if self.start > 0 && self.start == self.buffer.len() {
+            self.buffer.clear();
+            self.start = 0;
+        }
+        let filled = self.buffer.len();
+        self.buffer.resize(filled + CHUNK.min(limit - self.buffered()), 0);
+        let mut space = tokio::io::ReadBuf::new(&mut self.buffer[filled..]);
+        let read = std::pin::Pin::new(&mut self.inner).poll_read(cx, &mut space);
+        let received = space.filled().len();
+        self.buffer.truncate(filled + received);
+        match read {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(())) if received == 0 => {
+                self.eof = true;
+                Poll::Ready(false)
+            }
+            Poll::Ready(Ok(())) => Poll::Ready(true),
+            Poll::Ready(Err(e)) => {
+                self.error = Some(e);
+                Poll::Ready(false)
+            }
+        }
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for Prefetch<R> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::task::Poll;
+        /// A backlog buffer larger than this is given back once it is read.
+        const KEEP: usize = 64 * 1024;
+
+        let this = &mut *self;
+        if this.buffered() > 0 {
+            let count = this.buffered().min(buf.remaining());
+            buf.put_slice(&this.buffer[this.start..this.start + count]);
+            this.start += count;
+            if this.buffered() == 0 {
+                this.start = 0;
+                if this.buffer.capacity() > KEEP {
+                    this.buffer = Vec::new();
+                } else {
+                    this.buffer.clear();
+                }
+            }
+            return Poll::Ready(Ok(()));
+        }
+        if let Some(error) = this.error.take() {
+            return Poll::Ready(Err(error));
+        }
+        if this.eof {
+            return Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+/// Write all of `data`, and whenever the writer has no room, take input in
+/// from `input` meanwhile (at most `limit` bytes of it are held). See
+/// [`Prefetch`]. With a `limit` of 0 this is `write_all`.
+pub(crate) async fn write_all_reading<W, R>(
+    writer: &mut W,
+    data: &[u8],
+    input: &mut Prefetch<R>,
+    limit: usize,
+) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+{
+    use std::task::Poll;
+
+    let mut written = 0;
+    std::future::poll_fn(|cx| {
+        while written < data.len() {
+            match std::pin::Pin::new(&mut *writer).poll_write(cx, &data[written..]) {
+                Poll::Ready(Ok(0)) => return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into())),
+                Poll::Ready(Ok(count)) => written += count,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => {
+                    // No room: the task is woken when there is some. Until
+                    // then read ahead; each piece that arrives is a reason
+                    // to try the write again, and to read on.
+                    match input.poll_read_ahead(cx, limit) {
+                        Poll::Ready(true) => continue,
+                        Poll::Ready(false) | Poll::Pending => return Poll::Pending,
+                    }
+                }
+            }
+        }
+        Poll::Ready(Ok(()))
+    })
+    .await
+}
+
+/// The most input [`write_all_reading`] holds for a connection: what one
+/// request may be at most, and nothing before the connection has
+/// authenticated.
+pub(crate) fn read_ahead_limit(limits: &ConnectionLimits, authenticated: bool) -> usize {
+    if authenticated {
+        limits.max_request_bytes
+    } else {
+        0
+    }
+}
+
 /// Largest reply buffer a connection keeps between requests.
 const MAX_RETAINED_REPLY_BYTES: usize = 64 * 1024;
 
 /// One request as it arrived, in either protocol.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Incoming {
-    /// The peer closed the connection. A partly received RESP request is
-    /// dropped.
+    /// The peer closed the connection. A partly received request, in
+    /// either protocol, is dropped.
     Eof,
     /// A line-protocol request: the line is in [`RequestReader::line`].
     Line,
@@ -232,8 +393,8 @@ impl RequestReader {
         &self.line
     }
 
-    /// Read the next request. `authenticated` selects the RESP size limits
-    /// (see [`resp_limits`]).
+    /// Read the next request. `authenticated` selects the size limits (see
+    /// [`resp_limits`] and [`line_limit`]).
     ///
     /// If the returned future is dropped before it completes, the partly
     /// received request is lost and the connection must be closed.
@@ -250,7 +411,8 @@ impl RequestReader {
             None => return Ok(Incoming::Eof),
             Some(b'*') => {}
             Some(_) => {
-                return Ok(match read_line_limited(reader, &mut self.line, limits.max_line_bytes).await? {
+                let max_bytes = line_limit(limits, authenticated);
+                return Ok(match read_line_limited(reader, &mut self.line, max_bytes).await? {
                     LineRead::Eof => Incoming::Eof,
                     LineRead::Line => Incoming::Line,
                     LineRead::TooLong => Incoming::LineTooLong,
@@ -297,6 +459,18 @@ pub(crate) fn resp_limits(limits: &ConnectionLimits, authenticated: bool) -> res
     }
 }
 
+/// The longest line the next line-protocol request of a connection may be.
+/// Like [`resp_limits`]: before the connection has authenticated, a peer
+/// that has not shown the password cannot make the server buffer more than
+/// [`UNAUTHENTICATED_MAX_REQUEST_BYTES`] of one request.
+pub(crate) fn line_limit(limits: &ConnectionLimits, authenticated: bool) -> usize {
+    if authenticated {
+        limits.max_line_bytes
+    } else {
+        limits.max_line_bytes.min(UNAUTHENTICATED_MAX_REQUEST_BYTES)
+    }
+}
+
 /// The text of the error reply to malformed RESP.
 pub(crate) fn resp_protocol_error(message: &str) -> String {
     format!("ERR Protocol error: {}", message)
@@ -305,9 +479,10 @@ pub(crate) fn resp_protocol_error(message: &str) -> String {
 /// Outcome of reading one request line.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum LineRead {
-    /// The peer closed the connection and no data was pending.
+    /// The peer closed the connection. Bytes it sent after the last
+    /// newline are not a line and are dropped.
     Eof,
-    /// A line is in the buffer, including its newline if one was sent.
+    /// A line is in the buffer, including its newline.
     Line,
     /// The line is longer than the limit. The buffer contents are unspecified.
     TooLong,
@@ -316,6 +491,11 @@ pub(crate) enum LineRead {
 /// Read one line into `buf`, giving up as soon as it grows past `max_bytes`
 /// (not counting the line terminator) so a client cannot make the server
 /// buffer an unbounded amount of data.
+///
+/// A line ends with a newline. If the stream ends first, what was received
+/// is not a line: a request that was cut short by a lost connection (`SET k
+/// val` of `SET k value`) must not be executed as if it were whole. RESP
+/// requests and Redis's inline commands are treated the same way.
 pub(crate) async fn read_line_limited<R>(
     reader: &mut R,
     buf: &mut Vec<u8>,
@@ -328,7 +508,8 @@ where
     loop {
         let available = reader.fill_buf().await?;
         if available.is_empty() {
-            return Ok(if buf.is_empty() { LineRead::Eof } else { LineRead::Line });
+            buf.clear();
+            return Ok(LineRead::Eof);
         }
 
         match available.iter().position(|&b| b == b'\n') {
@@ -460,10 +641,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn final_line_without_newline_is_returned() {
+    async fn final_line_without_newline_is_not_a_line() {
         let lines = read_all(b"PING", 100).await;
-        assert_eq!(lines[0], (LineRead::Line, b"PING".to_vec()));
-        assert_eq!(lines[1].0, LineRead::Eof);
+        assert_eq!(lines, [(LineRead::Eof, Vec::new())]);
+        // The complete lines before it are.
+        let lines = read_all(b"SET a 1\nSET b val", 100).await;
+        assert_eq!(lines, [(LineRead::Line, b"SET a 1\n".to_vec()), (LineRead::Eof, Vec::new())]);
+    }
+
+    #[test]
+    fn the_line_limit_is_smaller_before_authentication() {
+        let limits = ConnectionLimits::default();
+        assert_eq!(line_limit(&limits, true), limits.max_line_bytes);
+        assert_eq!(line_limit(&limits, false), UNAUTHENTICATED_MAX_REQUEST_BYTES);
+        // A configured limit below the cap stays.
+        let small = ConnectionLimits { max_line_bytes: 100, ..limits };
+        assert_eq!(line_limit(&small, false), 100);
     }
 
     #[tokio::test]

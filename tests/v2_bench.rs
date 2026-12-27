@@ -533,14 +533,14 @@ async fn list_write_round(bench: &Bench, size: usize) -> [Vec<f64>; 2] {
             bench,
             points,
             |i| Request::RPush { key: key(), values: vec![list_item(size + i)] },
-            Some(&|_| Request::RPop { key: key() }),
+            Some(&|_| Request::RPop { key: key(), count: None }),
             |reply| *reply == Response::Integer(size as i64 + 1),
         )
         .await,
         samples(
             bench,
             points,
-            |_| Request::LPop { key: key() },
+            |_| Request::LPop { key: key(), count: None },
             Some(&|_| Request::LPush { key: key(), values: vec![list_item(0)] }),
             |reply| *reply == Response::String(Some(list_item(0))),
         )
@@ -659,7 +659,7 @@ fn ordered_value(shape: Ordered, size: usize) -> DataType {
                 .map(|i| diskdb::data_types::StreamEntry {
                     id: format!("{}-0", i + 1),
                     timestamp: std::time::UNIX_EPOCH + std::time::Duration::from_millis(i as u64 + 1),
-                    fields: HashMap::from([("field".to_string(), format!("value-{:08}", i))]),
+                    fields: vec![("field".to_string(), format!("value-{:08}", i))],
                 })
                 .collect(),
         ),

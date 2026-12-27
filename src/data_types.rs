@@ -236,11 +236,23 @@ impl<'de> Deserialize<'de> for DataType {
     }
 }
 
+/// One entry of a stream.
+///
+/// The order and the names of these fields are the format-1 layout of an
+/// entry on disk (bincode writes them one after another): do not reorder
+/// them or add serde attributes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StreamEntry {
     pub id: String,
     pub timestamp: SystemTime,
-    pub fields: HashMap<String, String>,
+    /// The entry's field-value pairs, exactly as `XADD` was given them: in
+    /// that order, and with a field that was named twice in it twice.
+    ///
+    /// This was a `HashMap` once. Bincode writes a map and a list of pairs
+    /// the same way (the count as 8 bytes, then each key and value), so
+    /// entries stored then are read as they are, with their pairs in the
+    /// order the map happened to be written in.
+    pub fields: Vec<(String, String)>,
 }
 
 impl DataType {
@@ -276,7 +288,8 @@ impl DataType {
     pub fn incr(&mut self, delta: i64) -> Result<i64, String> {
         match self {
             DataType::String(s) => {
-                let val: i64 = s.parse().map_err(|_| "Value is not an integer")?;
+                // The Redis rule: `+12`, `012` and `-0` are text, not integers.
+                let val: i64 = crate::protocol::parse_integer(s).ok_or("Value is not an integer")?;
                 let new_val = val
                     .checked_add(delta)
                     .ok_or("Increment or decrement would overflow")?;
@@ -592,7 +605,7 @@ impl DataType {
 
     /// `XADD` with the system time. `id` is the ID argument as text; `None`
     /// means `*`.
-    pub fn xadd(&mut self, id: Option<String>, fields: HashMap<String, String>) -> Result<String, String> {
+    pub fn xadd(&mut self, id: Option<String>, fields: Vec<(String, String)>) -> Result<String, String> {
         let now_ms = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -602,7 +615,7 @@ impl DataType {
 
     /// [`DataType::xadd`] with the current time, in milliseconds since the
     /// Unix epoch, supplied by the caller. Only `*` depends on it.
-    pub fn xadd_at(&mut self, id: Option<String>, fields: HashMap<String, String>, now_ms: u64) -> Result<String, String> {
+    pub fn xadd_at(&mut self, id: Option<String>, fields: Vec<(String, String)>, now_ms: u64) -> Result<String, String> {
         let id = match id {
             Some(id) => XAddId::parse(&id)?,
             None => XAddId::Auto,
@@ -613,7 +626,7 @@ impl DataType {
     /// Append an entry whose ID argument is already parsed. Returns the ID
     /// the entry got, in canonical `<ms>-<seq>` form. See
     /// [`XAddId::resolve`] for the rules.
-    pub fn xadd_parsed(&mut self, id: XAddId, fields: HashMap<String, String>, now_ms: u64) -> Result<String, String> {
+    pub fn xadd_parsed(&mut self, id: XAddId, fields: Vec<(String, String)>, now_ms: u64) -> Result<String, String> {
         let last = self.stream_last_id()?;
         match self {
             DataType::Stream(s) => {
@@ -802,7 +815,7 @@ mod stream_id_tests {
                 .map(|(n, id)| StreamEntry {
                     id: id.to_string(),
                     timestamp: SystemTime::UNIX_EPOCH,
-                    fields: HashMap::from([("n".to_string(), n.to_string())]),
+                    fields: vec![("n".to_string(), n.to_string())],
                 })
                 .collect(),
         )
@@ -815,7 +828,7 @@ mod stream_id_tests {
     #[test]
     fn xadd_stores_canonical_ids_and_refuses_the_rest() {
         let mut data = DataType::Stream(Vec::new());
-        let mut add = |id: Option<&str>, now_ms: u64| data.xadd_at(id.map(str::to_string), HashMap::new(), now_ms);
+        let mut add = |id: Option<&str>, now_ms: u64| data.xadd_at(id.map(str::to_string), Vec::new(), now_ms);
         assert_eq!(add(None, 50), Ok("50-0".to_string()));
         assert_eq!(add(None, 50), Ok("50-1".to_string()));
         assert_eq!(add(Some("*"), 40), Ok("50-2".to_string()));
@@ -833,7 +846,7 @@ mod stream_id_tests {
         assert_eq!(data.xrange("x", "+", None), Err(INVALID_STREAM_ID.to_string()));
 
         let mut text = DataType::String("x".to_string());
-        assert_eq!(text.xadd_at(None, HashMap::new(), 0), Err(WRONGTYPE.to_string()));
+        assert_eq!(text.xadd_at(None, Vec::new(), 0), Err(WRONGTYPE.to_string()));
         assert_eq!(text.stream_last_id(), Err(WRONGTYPE.to_string()));
     }
 
@@ -854,12 +867,12 @@ mod stream_id_tests {
         assert_eq!(ids(data.xrange("5", "7-0", None).unwrap()), ["5", "5-0", "7-0"]);
         // The last ID is the greatest valid one, wherever it is stored.
         assert_eq!(data.stream_last_id(), Ok(id(9, 0)));
-        assert_eq!(data.xadd_at(Some("9-0".to_string()), HashMap::new(), 0), Err(STREAM_ID_TOO_SMALL.to_string()));
-        assert_eq!(data.xadd_at(None, HashMap::new(), 3), Ok("9-1".to_string()));
+        assert_eq!(data.xadd_at(Some("9-0".to_string()), Vec::new(), 0), Err(STREAM_ID_TOO_SMALL.to_string()));
+        assert_eq!(data.xadd_at(None, Vec::new(), 3), Ok("9-1".to_string()));
 
         let mut free_form = stream(&["x", "y"]);
         assert_eq!(free_form.stream_last_id(), Ok(StreamId::MIN));
-        assert_eq!(free_form.xadd_at(None, HashMap::new(), 0), Ok("0-1".to_string()));
+        assert_eq!(free_form.xadd_at(None, Vec::new(), 0), Ok("0-1".to_string()));
         assert_eq!(ids(free_form.xrange("-", "+", None).unwrap()), ["x", "y", "0-1"]);
     }
 }

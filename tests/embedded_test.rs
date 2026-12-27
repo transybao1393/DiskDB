@@ -121,7 +121,7 @@ async fn execute_runs_requests_of_every_type() {
 
     let values = vec!["a b".to_string(), "c".to_string()];
     assert_eq!(db.execute(Request::RPush { key: key("list"), values }).await.unwrap(), Response::Integer(2));
-    assert_eq!(db.execute(Request::RPop { key: key("list") }).await.unwrap(), string("c"));
+    assert_eq!(db.execute(Request::RPop { key: key("list"), count: None }).await.unwrap(), string("c"));
     assert_eq!(
         db.execute(Request::LRange { key: key("list"), start: 0, stop: -1 }).await.unwrap(),
         strings(&["a b"])
@@ -385,15 +385,34 @@ async fn format_marker_is_reported() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("db");
 
+    // A new database is created in format 2.
+    let format2 = FormatMarker { format_version: 2, min_reader_version: 2 };
+    assert_eq!(FormatMarker::for_new_database(StorageOptions::default().new_database_format), format2);
     let db = Database::open(&path).unwrap();
-    assert_eq!(db.format(), FormatMarker::CURRENT);
+    assert_eq!(db.format(), format2);
     drop(db);
 
     // The same marker the low-level storage reports, and it is stable.
     let storage = RocksDBStorage::new(&path).unwrap();
-    assert_eq!(storage.format(), FormatMarker::CURRENT);
+    assert_eq!(storage.format(), format2);
     drop(storage);
-    assert_eq!(Database::open(&path).unwrap().format(), FormatMarker::CURRENT);
+    assert_eq!(Database::open(&path).unwrap().format(), format2);
+
+    // Format 1 when it is asked for, and from then on whatever is asked for.
+    let path = dir.path().join("format1");
+    let format1 = FormatMarker { format_version: 1, min_reader_version: 1 };
+    assert_eq!(format1, FormatMarker::CURRENT);
+    let options = StorageOptions { new_database_format: 1, ..StorageOptions::default() };
+    let db = Database::open_with_options(&path, &options).unwrap();
+    assert_eq!(db.format(), format1);
+    db.set("k", "v").await.unwrap();
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    assert_eq!(db.format(), format1);
+    assert_eq!(db.get("k").await.unwrap().as_deref(), Some("v"));
+    drop(db);
+    let storage = RocksDBStorage::new(&path).unwrap();
+    assert_eq!(storage.format(), format1);
 }
 
 #[tokio::test]
@@ -799,9 +818,24 @@ async fn nan_scores_are_refused_on_every_path() {
     assert_eq!(db.zscore("z", "bottom").await.unwrap(), Some(f64::NEG_INFINITY));
     assert_eq!(db.zrange("z", 0, -1).await.unwrap(), ["bottom", "bottom2", "top", "top2"]);
 
-    // A NaN stored by an earlier version is still readable.
+    // Format 2, which this database is in, has no encoding for a NaN score:
+    // the storage layer refuses one as well, and stores nothing.
+    assert_eq!(db.format(), FormatMarker { format_version: 2, min_reader_version: 2 });
     let stored = diskdb::data_types::DataType::SortedSet([(key("old"), f64::NAN)].into_iter().collect());
+    let refused = db.storage().set("legacy", stored.clone()).await.unwrap_err().to_string();
+    assert!(refused.contains("Storage format 2 cannot store a NaN score"), "{}", refused);
+    assert_eq!(db.key_type("legacy").await.unwrap(), None);
+
+    // A NaN stored by an earlier version, which can only be in a format-1
+    // database, is still readable, and a new one is refused there too.
+    let dir = TempDir::new().unwrap();
+    let options = StorageOptions { new_database_format: 1, ..StorageOptions::default() };
+    let db = Database::open_with_options(dir.path().join("db"), &options).unwrap();
+    assert_eq!(db.format(), FormatMarker { format_version: 1, min_reader_version: 1 });
     db.storage().set("legacy", stored).await.unwrap();
     assert!(db.zscore("legacy", "old").await.unwrap().is_some_and(f64::is_nan));
+    assert_eq!(db.zrange("legacy", 0, -1).await.unwrap(), ["old"]);
+    assert_command_error(db.zadd("legacy", f64::NAN, "m").await, NOT_A_FLOAT);
+    assert_command_error(db.execute_str("ZADD legacy nan m").await, NOT_A_FLOAT);
     assert_eq!(db.zrange("legacy", 0, -1).await.unwrap(), ["old"]);
 }

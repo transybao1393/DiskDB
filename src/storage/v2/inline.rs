@@ -8,10 +8,13 @@
 //! | set | `bstr member` | strictly ascending by member bytes |
 //! | hash | `bstr field, bstr value` | strictly ascending by field bytes |
 //! | zset | `score8, bstr member` | strictly ascending by `(score8, member)` |
-//! | stream | `bstr id, varint m, m × (bstr field, bstr value)` | insertion order; fields strictly ascending |
+//! | stream | `bstr id, varint m, m × (bstr field, bstr value)` | insertion order; an entry's fields in the order they were written, a field may repeat |
 //!
 //! The decoders borrow from the body, check every length and every ordering
 //! rule, and reject bytes left over after the last entry.
+//!
+//! The fields of a stream entry have the layout of a hash body and none of
+//! its rules: [`decode_fields`] reads them, in any order and with repeats.
 
 use super::codec::{bstr_len, decode_score, put_bstr, put_u64be, put_varint, strict_stream_id, varint_len, DecodeError, Reader};
 use crate::data_types::StreamId;
@@ -116,6 +119,37 @@ where
     }
 }
 
+/// The fields of one stream entry: `varint m`, then `m` `(field, value)`
+/// pairs in the order they were written. Unlike a hash body, the pairs are
+/// in no particular order and a field may appear more than once: the order
+/// is data. (Entries written before this was so have their fields in
+/// ascending order, each once; they are read the same way.)
+pub fn decode_fields(value: &[u8]) -> Result<Vec<(&[u8], &[u8])>, DecodeError> {
+    let mut reader = Reader::new(value);
+    let fields = read_fields(&mut reader)?;
+    reader.finish()?;
+    Ok(fields)
+}
+
+fn read_fields<'a>(reader: &mut Reader<'a>) -> Result<Vec<(&'a [u8], &'a [u8])>, DecodeError> {
+    let count = entry_count(reader, 2)?;
+    let mut fields: Vec<(&[u8], &[u8])> = Vec::with_capacity(count);
+    for _ in 0..count {
+        let field = reader.bstr()?;
+        fields.push((field, reader.bstr()?));
+    }
+    Ok(fields)
+}
+
+/// Encode the fields of one stream entry, in the order given.
+pub fn encode_fields<'a, I>(out: &mut Vec<u8>, fields: I)
+where
+    I: IntoIterator<Item = (&'a [u8], &'a [u8])>,
+    I::IntoIter: ExactSizeIterator,
+{
+    encode_hash(out, fields)
+}
+
 /// A sorted-set body: `(score8, member)` entries in ascending order of that
 /// pair. `score8` is the sortable form of the score (see
 /// [`encode_score`](super::codec::encode_score)).
@@ -173,7 +207,8 @@ where
 pub struct StreamEntryRef<'a> {
     /// The ID text exactly as stored.
     pub id: &'a [u8],
-    /// `(field, value)` pairs in ascending field order.
+    /// `(field, value)` pairs in stored order: the order they were
+    /// written in. A field may appear more than once.
     pub fields: Vec<(&'a [u8], &'a [u8])>,
 }
 
@@ -196,30 +231,21 @@ pub fn decode_stream(body: &[u8], freeform: bool) -> Result<Vec<StreamEntryRef<'
             }
             last = Some(parsed);
         }
-        let field_count = entry_count(&mut reader, 2)?;
-        let mut fields: Vec<(&[u8], &[u8])> = Vec::with_capacity(field_count);
-        for _ in 0..field_count {
-            let at = reader.position();
-            let field = reader.bstr()?;
-            if fields.last().is_some_and(|(previous, _)| *previous >= field) {
-                return Err(DecodeError::new("stream entry fields are not in strictly ascending order", at));
-            }
-            fields.push((field, reader.bstr()?));
-        }
+        let fields = read_fields(&mut reader)?;
         entries.push(StreamEntryRef { id, fields });
     }
     reader.finish()?;
     Ok(entries)
 }
 
-/// Append one stream entry. `fields` must be strictly ascending by field.
+/// Append one stream entry. `fields` are stored in the order given.
 pub fn put_stream_entry<'a, I>(out: &mut Vec<u8>, id: &[u8], fields: I)
 where
     I: IntoIterator<Item = (&'a [u8], &'a [u8])>,
     I::IntoIter: ExactSizeIterator,
 {
     put_bstr(out, id);
-    encode_hash(out, fields);
+    encode_fields(out, fields);
 }
 
 /// Encode a stream body.

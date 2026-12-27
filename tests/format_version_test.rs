@@ -4,7 +4,7 @@ use diskdb::commands::CommandExecutor;
 use diskdb::data_types::DataType;
 use diskdb::protocol::{Request, Response};
 use diskdb::storage::format::{
-    FormatMarker, CURRENT_FORMAT_VERSION, FORMAT_MARKER_KEY, FORMAT_MARKER_MAGIC,
+    FormatMarker, CURRENT_FORMAT_VERSION, DEFAULT_NEW_FORMAT_VERSION, FORMAT_MARKER_KEY, FORMAT_MARKER_MAGIC,
 };
 use diskdb::storage::rocksdb_storage::{RocksDBStorage, StorageOptions};
 use diskdb::storage::Storage;
@@ -69,6 +69,19 @@ fn build_database(path: &Path, keys: usize, marker_bytes: Option<&[u8]>) {
     db.flush().unwrap();
 }
 
+/// Every way a new database comes to be: with nothing asked for, which is
+/// format 2, and with each format asked for by name. The second item is the
+/// marker the database must get.
+const NEW_DATABASES: [(Option<u32>, (u32, u32)); 3] = [(None, (2, 2)), (Some(1), (1, 1)), (Some(2), (2, 2))];
+
+/// The options a database of [`NEW_DATABASES`] is created with.
+fn options_for(format: Option<u32>) -> StorageOptions {
+    match format {
+        Some(format) => StorageOptions { new_database_format: format, ..StorageOptions::default() },
+        None => StorageOptions::default(),
+    }
+}
+
 fn open_error(path: &Path) -> String {
     match RocksDBStorage::new(path) {
         Ok(_) => panic!("the database should have been refused"),
@@ -87,25 +100,49 @@ fn marker_key_and_layout_are_fixed() {
     assert_eq!(FORMAT_MARKER_MAGIC, *b"DKDB");
     assert_eq!(CURRENT_FORMAT_VERSION, 1);
     assert_eq!(marker(1, 1).encode(), *b"DKDB\x01\x00\x00\x00\x01\x00\x00\x00");
+    assert_eq!(marker(2, 2).encode(), *b"DKDB\x02\x00\x00\x00\x02\x00\x00\x00");
+}
+
+/// What a new database is when nothing is asked for. Unmarked data stays
+/// format 1 whatever this is: see
+/// `unmarked_database_with_data_is_stamped_and_stays_usable`.
+#[test]
+fn a_new_database_is_format_2_by_default() {
+    assert_eq!(DEFAULT_NEW_FORMAT_VERSION, 2);
+    assert_eq!(StorageOptions::default().new_database_format, 2);
+    assert_eq!(diskdb::Config::default().storage_format, 2);
+    assert_eq!(StorageOptions::from(&diskdb::Config::default()).new_database_format, 2);
+
+    let dir = TempDir::new().unwrap();
+    let storage = RocksDBStorage::new(dir.path()).unwrap();
+    assert_eq!(storage.format(), marker(2, 2));
+    assert!(storage.command_engine().is_some(), "a format-2 database runs commands on its own engine");
+    drop(storage);
+    assert_eq!(raw_marker(dir.path()), Some(marker(2, 2).encode().to_vec()));
 }
 
 #[tokio::test]
 async fn new_database_is_stamped_and_reopening_changes_nothing() {
-    let dir = TempDir::new().unwrap();
-    {
-        let storage = RocksDBStorage::new(dir.path()).unwrap();
-        assert_eq!(storage.format(), marker(1, 1));
-    }
-    let stamped = raw_dump(dir.path());
-    assert_eq!(stamped, vec![(FORMAT_MARKER_KEY.to_vec(), marker(1, 1).encode().to_vec())]);
+    for (format, (format_version, min_reader_version)) in NEW_DATABASES {
+        let expected = marker(format_version, min_reader_version);
+        let dir = TempDir::new().unwrap();
+        {
+            let storage = RocksDBStorage::with_options(dir.path(), &options_for(format)).unwrap();
+            assert_eq!(storage.format(), expected, "{:?}", format);
+        }
+        let stamped = raw_dump(dir.path());
+        assert_eq!(stamped, vec![(FORMAT_MARKER_KEY.to_vec(), expected.encode().to_vec())], "{:?}", format);
 
-    {
-        let storage = RocksDBStorage::new(dir.path()).unwrap();
-        assert_eq!(storage.format(), marker(1, 1));
-        storage.set("k", string("v")).await.unwrap();
-        assert!(storage.delete("k").await.unwrap());
+        // Reopened with nothing asked for, and with the other format asked
+        // for: the database keeps the format it was created in.
+        for reopen in [None, Some(1), Some(2)] {
+            let storage = RocksDBStorage::with_options(dir.path(), &options_for(reopen)).unwrap();
+            assert_eq!(storage.format(), expected, "{:?} reopened with {:?}", format, reopen);
+            storage.set("k", string("v")).await.unwrap();
+            assert!(storage.delete("k").await.unwrap());
+        }
+        assert_eq!(raw_dump(dir.path()), stamped, "{:?}", format);
     }
-    assert_eq!(raw_dump(dir.path()), stamped);
 }
 
 #[tokio::test]
@@ -208,19 +245,24 @@ fn corrupt_marker_is_refused() {
 
 #[tokio::test]
 async fn backup_carries_the_marker() {
-    let dir = TempDir::new().unwrap();
-    let db_path = dir.path().join("db");
-    let options = StorageOptions { backup_dir: Some(dir.path().join("backups")), ..StorageOptions::default() };
+    for (format, (format_version, min_reader_version)) in NEW_DATABASES {
+        let expected = marker(format_version, min_reader_version);
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("db");
+        let options = StorageOptions { backup_dir: Some(dir.path().join("backups")), ..options_for(format) };
 
-    let storage = RocksDBStorage::with_options(&db_path, &options).unwrap();
-    storage.set("k", string("v")).await.unwrap();
-    let backup_path = storage.backup(Some("snap")).await.unwrap();
+        let storage = RocksDBStorage::with_options(&db_path, &options).unwrap();
+        storage.set("k", string("v")).await.unwrap();
+        let backup_path = storage.backup(Some("snap")).await.unwrap();
 
-    assert_eq!(raw_marker(Path::new(&backup_path)), Some(marker(1, 1).encode().to_vec()));
+        assert_eq!(raw_marker(Path::new(&backup_path)), Some(expected.encode().to_vec()), "{:?}", format);
 
-    let backup = RocksDBStorage::new(&backup_path).unwrap();
-    assert_eq!(backup.format(), marker(1, 1));
-    assert_eq!(backup.get("k").await.unwrap(), Some(string("v")));
+        // Opened with nothing asked for, the backup is in the format of
+        // the database it was taken from.
+        let backup = RocksDBStorage::new(&backup_path).unwrap();
+        assert_eq!(backup.format(), expected, "{:?}", format);
+        assert_eq!(backup.get("k").await.unwrap(), Some(string("v")), "{:?}", format);
+    }
 }
 
 #[tokio::test]
@@ -239,9 +281,9 @@ async fn backup_of_a_newer_additive_format_keeps_that_marker() {
 // Reserved key namespace
 // ---------------------------------------------------------------------------
 
-fn executor() -> (TempDir, Arc<RocksDBStorage>, CommandExecutor) {
+fn executor(format: Option<u32>) -> (TempDir, Arc<RocksDBStorage>, CommandExecutor) {
     let dir = TempDir::new().unwrap();
-    let storage = Arc::new(RocksDBStorage::new(dir.path()).unwrap());
+    let storage = Arc::new(RocksDBStorage::with_options(dir.path(), &options_for(format)).unwrap());
     let executor = CommandExecutor::new(storage.clone());
     (dir, storage, executor)
 }
@@ -260,149 +302,184 @@ fn is_reserved_error<T: std::fmt::Debug>(result: &diskdb::Result<T>) -> bool {
     matches!(result, Err(diskdb::DiskDBError::Command(msg)) if msg.contains(RESERVED_ERROR))
 }
 
-/// The guard itself, below any parser: every key-taking `Storage` method.
+/// The guard itself, below any parser: every key-taking `Storage` method,
+/// in a database of either format.
 #[tokio::test]
 async fn storage_rejects_reserved_keys_in_every_method() {
-    let dir = TempDir::new().unwrap();
-    let storage = RocksDBStorage::new(dir.path()).unwrap();
-    let storage: &dyn Storage = &storage;
-    let marker_key = std::str::from_utf8(FORMAT_MARKER_KEY).unwrap();
+    for (format, _) in NEW_DATABASES {
+        let dir = TempDir::new().unwrap();
+        let storage = RocksDBStorage::with_options(dir.path(), &options_for(format)).unwrap();
+        let storage: &dyn Storage = &storage;
+        let marker_key = std::str::from_utf8(FORMAT_MARKER_KEY).unwrap();
 
-    for key in [marker_key, "\0", "\0other"] {
-        assert!(is_reserved_error(&storage.get(key).await), "get {:?}", key);
-        assert!(is_reserved_error(&storage.set(key, string("x")).await), "set {:?}", key);
-        assert!(is_reserved_error(&storage.delete(key).await), "delete {:?}", key);
-        assert!(is_reserved_error(&storage.exists(key).await), "exists {:?}", key);
-        assert!(is_reserved_error(&storage.get_type(key).await), "get_type {:?}", key);
-        assert!(is_reserved_error(&storage.get_string(key).await), "get_string {:?}", key);
-        assert!(is_reserved_error(&storage.get_or_create_list(key).await), "get_or_create_list {:?}", key);
-        assert!(is_reserved_error(&storage.get_or_create_set(key).await), "get_or_create_set {:?}", key);
-        assert!(is_reserved_error(&storage.get_or_create_hash(key).await), "get_or_create_hash {:?}", key);
-        assert!(
-            is_reserved_error(&storage.get_or_create_sorted_set(key).await),
-            "get_or_create_sorted_set {:?}",
-            key
-        );
-        assert!(is_reserved_error(&storage.get_or_create_stream(key).await), "get_or_create_stream {:?}", key);
+        for key in [marker_key, "\0", "\0other"] {
+            assert!(is_reserved_error(&storage.get(key).await), "{:?}: get {:?}", format, key);
+            assert!(is_reserved_error(&storage.set(key, string("x")).await), "{:?}: set {:?}", format, key);
+            assert!(is_reserved_error(&storage.delete(key).await), "{:?}: delete {:?}", format, key);
+            assert!(is_reserved_error(&storage.exists(key).await), "{:?}: exists {:?}", format, key);
+            assert!(is_reserved_error(&storage.get_type(key).await), "{:?}: get_type {:?}", format, key);
+            assert!(is_reserved_error(&storage.get_string(key).await), "{:?}: get_string {:?}", format, key);
+            assert!(
+                is_reserved_error(&storage.get_or_create_list(key).await),
+                "{:?}: get_or_create_list {:?}",
+                format,
+                key
+            );
+            assert!(is_reserved_error(&storage.get_or_create_set(key).await), "{:?}: get_or_create_set {:?}", format, key);
+            assert!(
+                is_reserved_error(&storage.get_or_create_hash(key).await),
+                "{:?}: get_or_create_hash {:?}",
+                format,
+                key
+            );
+            assert!(
+                is_reserved_error(&storage.get_or_create_sorted_set(key).await),
+                "{:?}: get_or_create_sorted_set {:?}",
+                format,
+                key
+            );
+            assert!(
+                is_reserved_error(&storage.get_or_create_stream(key).await),
+                "{:?}: get_or_create_stream {:?}",
+                format,
+                key
+            );
+        }
+
+        // A NUL anywhere but the first byte is an ordinary key.
+        storage.set("a\0b", string("fine")).await.unwrap();
+        assert_eq!(storage.get("a\0b").await.unwrap(), Some(string("fine")), "{:?}", format);
+        assert!(storage.delete("a\0b").await.unwrap(), "{:?}", format);
     }
-
-    // A NUL anywhere but the first byte is an ordinary key.
-    storage.set("a\0b", string("fine")).await.unwrap();
-    assert_eq!(storage.get("a\0b").await.unwrap(), Some(string("fine")));
-    assert!(storage.delete("a\0b").await.unwrap());
 }
 
 #[tokio::test]
 async fn storage_multi_key_calls_with_a_reserved_key_do_nothing() {
-    let dir = TempDir::new().unwrap();
-    {
-        let storage = RocksDBStorage::new(dir.path()).unwrap();
-        storage.set("a", string("1")).await.unwrap();
-        storage.set("b", string("2")).await.unwrap();
+    for (format, (format_version, min_reader_version)) in NEW_DATABASES {
+        let expected = marker(format_version, min_reader_version);
+        let dir = TempDir::new().unwrap();
+        {
+            let storage = RocksDBStorage::with_options(dir.path(), &options_for(format)).unwrap();
+            storage.set("a", string("1")).await.unwrap();
+            storage.set("b", string("2")).await.unwrap();
 
-        let marker_key = String::from_utf8(FORMAT_MARKER_KEY.to_vec()).unwrap();
-        // The reserved key in every position, including last.
-        for keys in [
-            vec![marker_key.clone(), "a".to_string(), "b".to_string()],
-            vec!["a".to_string(), marker_key.clone(), "b".to_string()],
-            vec!["a".to_string(), "b".to_string(), marker_key.clone()],
-        ] {
-            assert!(is_reserved_error(&storage.delete_multiple(&keys).await), "{:?}", keys);
-            assert!(is_reserved_error(&storage.exists_multiple(&keys).await), "{:?}", keys);
+            let marker_key = String::from_utf8(FORMAT_MARKER_KEY.to_vec()).unwrap();
+            // The reserved key in every position, including last.
+            for keys in [
+                vec![marker_key.clone(), "a".to_string(), "b".to_string()],
+                vec!["a".to_string(), marker_key.clone(), "b".to_string()],
+                vec!["a".to_string(), "b".to_string(), marker_key.clone()],
+            ] {
+                assert!(is_reserved_error(&storage.delete_multiple(&keys).await), "{:?}: {:?}", format, keys);
+                assert!(is_reserved_error(&storage.exists_multiple(&keys).await), "{:?}: {:?}", format, keys);
+            }
+
+            assert_eq!(storage.exists_multiple(&["a".to_string(), "b".to_string()]).await.unwrap(), 2, "{:?}", format);
+            assert_eq!(storage.format(), expected, "{:?}", format);
         }
-
-        assert_eq!(storage.exists_multiple(&["a".to_string(), "b".to_string()]).await.unwrap(), 2);
-        assert_eq!(storage.format(), marker(1, 1));
+        assert_eq!(raw_marker(dir.path()), Some(expected.encode().to_vec()), "{:?}", format);
     }
-    assert_eq!(raw_marker(dir.path()), Some(marker(1, 1).encode().to_vec()));
 }
 
-/// Every command family, through whichever parser this build uses. The Rust
-/// parser and the C parser both pass a NUL byte through as part of the key,
-/// so each command must reach the storage guard and come back as an error.
+/// Every command family, through whichever parser this build uses, in a
+/// database of either format. The Rust parser and the C parser both pass a
+/// NUL byte through as part of the key, so each command must reach the
+/// storage guard and come back as an error.
 #[tokio::test]
 async fn commands_reject_reserved_keys() {
-    let (dir, storage, executor) = executor();
-    let marker_key = std::str::from_utf8(FORMAT_MARKER_KEY).unwrap();
+    for (format, (format_version, min_reader_version)) in NEW_DATABASES {
+        let expected = marker(format_version, min_reader_version);
+        let (dir, storage, executor) = executor(format);
+        let marker_key = std::str::from_utf8(FORMAT_MARKER_KEY).unwrap();
 
-    for key in [marker_key, "\0mine"] {
-        let commands = [
-            format!("GET {}", key),
-            format!("SET {} value", key),
-            format!("DEL {}", key),
-            format!("EXISTS {}", key),
-            format!("TYPE {}", key),
-            format!("INCR {}", key),
-            format!("DECR {}", key),
-            format!("INCRBY {} 5", key),
-            format!("APPEND {} tail", key),
-            format!("LPUSH {} a", key),
-            format!("RPUSH {} a", key),
-            format!("LPOP {}", key),
-            format!("LRANGE {} 0 -1", key),
-            format!("LLEN {}", key),
-            format!("HSET {} field value", key),
-            format!("HGET {} field", key),
-            format!("HGETALL {}", key),
-            format!("SADD {} member", key),
-            format!("SMEMBERS {}", key),
-            format!("ZADD {} 1 member", key),
-            format!("ZRANGE {} 0 -1", key),
-        ];
-        for cmd in &commands {
-            let response = run(&executor, cmd).await;
-            assert!(
-                matches!(&response, Response::Error(msg) if msg.contains(RESERVED_ERROR)),
-                "{:?} should be rejected as a reserved key, got {:?}",
-                cmd,
-                response
-            );
+        for key in [marker_key, "\0mine"] {
+            let commands = [
+                format!("GET {}", key),
+                format!("SET {} value", key),
+                format!("DEL {}", key),
+                format!("EXISTS {}", key),
+                format!("TYPE {}", key),
+                format!("INCR {}", key),
+                format!("DECR {}", key),
+                format!("INCRBY {} 5", key),
+                format!("APPEND {} tail", key),
+                format!("LPUSH {} a", key),
+                format!("RPUSH {} a", key),
+                format!("LPOP {}", key),
+                format!("LRANGE {} 0 -1", key),
+                format!("LLEN {}", key),
+                format!("HSET {} field value", key),
+                format!("HGET {} field", key),
+                format!("HGETALL {}", key),
+                format!("SADD {} member", key),
+                format!("SMEMBERS {}", key),
+                format!("ZADD {} 1 member", key),
+                format!("ZRANGE {} 0 -1", key),
+            ];
+            for cmd in &commands {
+                let response = run(&executor, cmd).await;
+                assert!(
+                    matches!(&response, Response::Error(msg) if msg.contains(RESERVED_ERROR)),
+                    "{:?}: {:?} should be rejected as a reserved key, got {:?}",
+                    format,
+                    cmd,
+                    response
+                );
+            }
         }
+
+        // The executor is still usable after the rejections.
+        assert_eq!(run(&executor, "SET normal value").await, Response::Ok, "{:?}", format);
+        assert_eq!(run(&executor, "GET normal").await, Response::String(Some("value".to_string())), "{:?}", format);
+
+        // Nothing reserved was created, and the marker is intact.
+        drop(executor);
+        assert_eq!(storage.format(), expected, "{:?}", format);
+        drop(storage);
+        let reserved: Vec<_> = raw_dump(dir.path()).into_iter().filter(|(key, _)| key.first() == Some(&0)).collect();
+        assert_eq!(reserved, vec![(FORMAT_MARKER_KEY.to_vec(), expected.encode().to_vec())], "{:?}", format);
     }
-
-    // The executor is still usable after the rejections.
-    assert_eq!(run(&executor, "SET normal value").await, Response::Ok);
-    assert_eq!(run(&executor, "GET normal").await, Response::String(Some("value".to_string())));
-
-    // Nothing reserved was created, and the marker is intact.
-    drop(executor);
-    assert_eq!(storage.format(), marker(1, 1));
-    drop(storage);
-    let reserved: Vec<_> = raw_dump(dir.path()).into_iter().filter(|(key, _)| key.first() == Some(&0)).collect();
-    assert_eq!(reserved, vec![(FORMAT_MARKER_KEY.to_vec(), marker(1, 1).encode().to_vec())]);
 }
 
 #[tokio::test]
 async fn multi_key_del_and_exists_with_a_reserved_key_touch_nothing() {
-    let (dir, storage, executor) = executor();
-    let marker_key = std::str::from_utf8(FORMAT_MARKER_KEY).unwrap();
-    assert_eq!(run(&executor, "SET a 1").await, Response::Ok);
-    assert_eq!(run(&executor, "SET b 2").await, Response::Ok);
+    for (format, (format_version, min_reader_version)) in NEW_DATABASES {
+        let (dir, storage, executor) = executor(format);
+        let marker_key = std::str::from_utf8(FORMAT_MARKER_KEY).unwrap();
+        assert_eq!(run(&executor, "SET a 1").await, Response::Ok, "{:?}", format);
+        assert_eq!(run(&executor, "SET b 2").await, Response::Ok, "{:?}", format);
 
-    for cmd in [
-        format!("EXISTS a {} b", marker_key),
-        format!("EXISTS a b {}", marker_key),
-        format!("DEL a {} b", marker_key),
-        format!("DEL a b {}", marker_key),
-        format!("DEL {} a b", marker_key),
-    ] {
-        let response = run(&executor, &cmd).await;
-        assert!(
-            matches!(&response, Response::Error(msg) if msg.contains(RESERVED_ERROR)),
-            "{:?} should be rejected, got {:?}",
-            cmd,
-            response
+        for cmd in [
+            format!("EXISTS a {} b", marker_key),
+            format!("EXISTS a b {}", marker_key),
+            format!("DEL a {} b", marker_key),
+            format!("DEL a b {}", marker_key),
+            format!("DEL {} a b", marker_key),
+        ] {
+            let response = run(&executor, &cmd).await;
+            assert!(
+                matches!(&response, Response::Error(msg) if msg.contains(RESERVED_ERROR)),
+                "{:?}: {:?} should be rejected, got {:?}",
+                format,
+                cmd,
+                response
+            );
+        }
+
+        assert_eq!(run(&executor, "EXISTS a b").await, Response::Integer(2), "{:?}", format);
+        assert_eq!(run(&executor, "GET a").await, Response::String(Some("1".to_string())), "{:?}", format);
+        assert_eq!(run(&executor, "GET b").await, Response::String(Some("2".to_string())), "{:?}", format);
+        assert_eq!(run(&executor, "DEL a b").await, Response::Integer(2), "{:?}", format);
+
+        drop(executor);
+        drop(storage);
+        assert_eq!(
+            raw_marker(dir.path()),
+            Some(marker(format_version, min_reader_version).encode().to_vec()),
+            "{:?}",
+            format
         );
     }
-
-    assert_eq!(run(&executor, "EXISTS a b").await, Response::Integer(2));
-    assert_eq!(run(&executor, "GET a").await, Response::String(Some("1".to_string())));
-    assert_eq!(run(&executor, "GET b").await, Response::String(Some("2".to_string())));
-    assert_eq!(run(&executor, "DEL a b").await, Response::Integer(2));
-
-    drop(executor);
-    drop(storage);
-    assert_eq!(raw_marker(dir.path()), Some(marker(1, 1).encode().to_vec()));
 }
 
 // ---------------------------------------------------------------------------

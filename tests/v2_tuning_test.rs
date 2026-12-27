@@ -613,8 +613,8 @@ async fn stage_two(db: &Open) {
             db.run(Request::HSet { key: name("hash", index), field: member(i), value: s("changed") }).await;
         }
         for _ in 0..size / 3 {
-            db.run(Request::LPop { key: name("list", index) }).await;
-            db.run(Request::RPop { key: name("list", index) }).await;
+            db.run(Request::LPop { key: name("list", index), count: None }).await;
+            db.run(Request::RPop { key: name("list", index), count: None }).await;
         }
     }
     // Empty a collection element by element.
@@ -623,7 +623,7 @@ async fn stage_two(db: &Open) {
     db.run(Request::SRem { key: name("set", 10), members: all.clone() }).await;
     db.run(Request::ZRem { key: name("zset", 10), members: all }).await;
     for _ in 0..size_of(10) {
-        db.run(Request::LPop { key: name("list", 10) }).await;
+        db.run(Request::LPop { key: name("list", 10), count: None }).await;
     }
     for i in 0..40 {
         if i % 4 == 0 {
@@ -1069,7 +1069,7 @@ async fn many_collections(db: &Open) -> (u64, u64, u64) {
             db.run(Request::SRem { key: name("set", index), members: most.clone() }).await;
             db.run(Request::ZRem { key: name("zset", index), members: most }).await;
             for _ in 0..EACH - 3 {
-                db.run(Request::LPop { key: name("list", index) }).await;
+                db.run(Request::LPop { key: name("list", index), count: None }).await;
             }
         }
     }
@@ -1708,7 +1708,7 @@ async fn a_scan_asks_for_a_compaction_only_when_tombstones_are_many_for_what_it_
     grow(&db, "list", "queue", 0, 50).await;
     for i in 0..500 {
         db.run(Request::RPush { key: s("queue"), values: vec![format!("pushed-{}", i)] }).await;
-        db.run(Request::LPop { key: s("queue") }).await;
+        db.run(Request::LPop { key: s("queue"), count: None }).await;
         let (_, over) = stepped_over(&db, Request::LRange { key: s("queue"), start: 0, stop: -1 }).await;
         assert_eq!(over, 0);
     }

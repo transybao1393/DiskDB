@@ -26,8 +26,8 @@ static const CommandInfo commands[] = {
     // List operations
     {"LPUSH", CMD_LPUSH, 2, MAX_ARGS},
     {"RPUSH", CMD_RPUSH, 2, MAX_ARGS},
-    {"LPOP", CMD_LPOP, 1, 1},
-    {"RPOP", CMD_RPOP, 1, 1},
+    {"LPOP", CMD_LPOP, 1, 2},
+    {"RPOP", CMD_RPOP, 1, 2},
     {"LRANGE", CMD_LRANGE, 3, 3},
     {"LLEN", CMD_LLEN, 1, 1},
     // Set operations

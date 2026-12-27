@@ -108,6 +108,12 @@ pub struct Database {
 impl Database {
     /// Open the database in directory `path`, creating it if it does not
     /// exist, with the default [`StorageOptions`] (`everysec` sync mode).
+    ///
+    /// A database that is created here is in storage format 2. One that
+    /// already exists opens in the format it was created in and is not
+    /// converted. To create a format-1 database, use
+    /// [`Database::open_with_options`] with
+    /// [`StorageOptions::new_database_format`] set to 1.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         Self::open_with_options(path, &StorageOptions::default())
     }
@@ -221,12 +227,26 @@ impl Database {
 
     /// `LPOP`: remove and return the head of the list.
     pub async fn lpop(&self, key: &str) -> Result<Option<String>> {
-        optional_string(self.execute(Request::LPop { key: key.to_string() }).await?)
+        optional_string(self.execute(Request::LPop { key: key.to_string(), count: None }).await?)
+    }
+
+    /// `LPOP key count`: remove and return up to `count` items from the
+    /// head of the list, the head first. `None` if the key does not
+    /// exist; an empty list of items for a count of 0.
+    pub async fn lpop_count(&self, key: &str, count: usize) -> Result<Option<Vec<String>>> {
+        optional_strings(self.execute(Request::LPop { key: key.to_string(), count: Some(count) }).await?)
     }
 
     /// `RPOP`: remove and return the tail of the list.
     pub async fn rpop(&self, key: &str) -> Result<Option<String>> {
-        optional_string(self.execute(Request::RPop { key: key.to_string() }).await?)
+        optional_string(self.execute(Request::RPop { key: key.to_string(), count: None }).await?)
+    }
+
+    /// `RPOP key count`: remove and return up to `count` items from the
+    /// tail of the list, the last item first. `None` if the key does not
+    /// exist; an empty list of items for a count of 0.
+    pub async fn rpop_count(&self, key: &str, count: usize) -> Result<Option<Vec<String>>> {
+        optional_strings(self.execute(Request::RPop { key: key.to_string(), count: Some(count) }).await?)
     }
 
     /// `LRANGE`: the elements from `start` to `stop`, both inclusive.
@@ -306,7 +326,8 @@ impl Database {
 
     /// `ZADD`: add `member` with `score`, or update its score. Returns
     /// `true` if the member is new. A NaN score is refused with
-    /// `ERR value is not a valid float`; infinities are accepted.
+    /// `ERR value is not a valid float`; infinities are accepted; `-0.0`
+    /// is stored as `0.0`.
     pub async fn zadd(&self, key: &str, score: f64, member: &str) -> Result<bool> {
         let request = Request::ZAdd { key: key.to_string(), members: vec![(score, member.to_string())] };
         Ok(integer(self.execute(request).await?)? > 0)
@@ -449,6 +470,14 @@ fn strings(response: Response) -> Result<Vec<String>> {
             })
             .collect(),
         other => Err(unexpected(other)),
+    }
+}
+
+/// An array of strings, or nil.
+fn optional_strings(response: Response) -> Result<Option<Vec<String>>> {
+    match response {
+        Response::Null | Response::String(None) => Ok(None),
+        other => strings(other).map(Some),
     }
 }
 

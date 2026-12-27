@@ -16,8 +16,9 @@ use crate::protocol::{Request, Response};
 use std::fmt;
 use std::sync::Arc;
 
-/// Failed `AUTH` attempts allowed on one connection. The reply to the last
-/// one is followed by closing the connection.
+/// Failed `AUTH` attempts in a row allowed on one connection. The reply to
+/// the last one is followed by closing the connection. A successful `AUTH`
+/// starts the count again.
 pub const MAX_AUTH_FAILURES: u32 = 5;
 
 /// The only username `AUTH <username> <password>` accepts.
@@ -185,6 +186,8 @@ impl ConnectionAuth {
         let username_ok = username.is_none_or(|name| name == DEFAULT_USERNAME);
         if password_ok & username_ok {
             self.authenticated = true;
+            // The limit is on failures in a row.
+            self.failures = 0;
             return Decision::Reply(Response::Ok);
         }
 
@@ -383,6 +386,31 @@ mod tests {
         for _ in 1..MAX_AUTH_FAILURES {
             assert_eq!(reply(state.check(Ok(auth("nope")))), (error(WRONGPASS), false));
             assert!(matches!(state.check(Ok(Request::Ping)), Decision::Execute(Request::Ping)));
+        }
+        assert_eq!(reply(state.check(Ok(auth("nope")))), (error(WRONGPASS), true));
+    }
+
+    /// The limit is on failures in a row: a success starts the count again,
+    /// so a connection that mistypes now and then is not closed in the end.
+    #[test]
+    fn a_success_resets_the_failure_count() {
+        let mut state = with_password("pw");
+        for _ in 0..3 {
+            for _ in 1..MAX_AUTH_FAILURES {
+                assert_eq!(reply(state.check(Ok(auth("nope")))), (error(WRONGPASS), false));
+            }
+            assert_eq!(reply(state.check(Ok(auth("pw")))), (Response::Ok, false));
+        }
+        // And HELLO ... AUTH resets it like AUTH does.
+        for _ in 1..MAX_AUTH_FAILURES {
+            assert_eq!(reply(state.check(Ok(auth("nope")))), (error(WRONGPASS), false));
+        }
+        assert!(matches!(
+            state.check(Ok(hello(Some(2), Some(("default", "pw"))))),
+            Decision::Execute(Request::Hello { .. })
+        ));
+        for _ in 1..MAX_AUTH_FAILURES {
+            assert_eq!(reply(state.check(Ok(auth("nope")))), (error(WRONGPASS), false));
         }
         assert_eq!(reply(state.check(Ok(auth("nope")))), (error(WRONGPASS), true));
     }

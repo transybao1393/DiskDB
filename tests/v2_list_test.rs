@@ -209,11 +209,11 @@ fn rpush(key: &str, values: &[&str]) -> Request {
 }
 
 fn lpop(key: &str) -> Request {
-    Request::LPop { key: key.to_string() }
+    Request::LPop { key: key.to_string(), count: None }
 }
 
 fn rpop(key: &str) -> Request {
-    Request::RPop { key: key.to_string() }
+    Request::RPop { key: key.to_string(), count: None }
 }
 
 fn lrange(key: &str, start: i64, stop: i64) -> Request {

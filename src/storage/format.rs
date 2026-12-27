@@ -16,15 +16,19 @@ use std::fmt;
 /// `min_reader_version` is above this is refused.
 pub const MAX_SUPPORTED_FORMAT_VERSION: u32 = 2;
 
-/// The format a new, empty database is created in.
-pub const DEFAULT_NEW_FORMAT_VERSION: u32 = 1;
+/// The format a new, empty database is created in, unless format 1 is
+/// asked for (`DISKDB_STORAGE_FORMAT=1`, or
+/// `StorageOptions::new_database_format`). A database that already exists
+/// keeps the format its marker names.
+pub const DEFAULT_NEW_FORMAT_VERSION: u32 = 2;
 
-/// The format this binary writes to a new or unmarked database.
+/// The format an unmarked database that already holds data is stamped as.
 ///
 /// Version 1 is one RocksDB entry per user key holding a bincode-serialized
 /// `DataType`, plus the marker. Version 0 is the same layout without the
-/// marker (everything written before the marker existed).
-pub const CURRENT_FORMAT_VERSION: u32 = DEFAULT_NEW_FORMAT_VERSION;
+/// marker (everything written before the marker existed), so unmarked data
+/// is always version 1 whatever a new database is created in.
+pub const CURRENT_FORMAT_VERSION: u32 = 1;
 
 /// Keys starting with this byte are reserved for internal records and are
 /// never visible to client commands.
@@ -55,7 +59,8 @@ pub struct FormatMarker {
 }
 
 impl FormatMarker {
-    /// The marker this binary writes to a new or unmarked database.
+    /// The marker of a format-1 database, which is also what an unmarked
+    /// database that already holds data is stamped with.
     pub const CURRENT: FormatMarker = FormatMarker {
         format_version: CURRENT_FORMAT_VERSION,
         min_reader_version: CURRENT_FORMAT_VERSION,
@@ -128,13 +133,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn current_marker_is_one_one() {
+    fn unmarked_data_is_format_1_and_a_new_database_is_format_2() {
         assert_eq!(CURRENT_FORMAT_VERSION, 1);
-        assert_eq!(DEFAULT_NEW_FORMAT_VERSION, 1);
+        assert_eq!(DEFAULT_NEW_FORMAT_VERSION, 2);
         assert_eq!(MAX_SUPPORTED_FORMAT_VERSION, 2);
         assert_eq!(FormatMarker::CURRENT, FormatMarker { format_version: 1, min_reader_version: 1 });
         assert_eq!(FormatMarker::for_new_database(1), FormatMarker::CURRENT);
         assert_eq!(FormatMarker::for_new_database(2), FormatMarker { format_version: 2, min_reader_version: 2 });
+        assert_eq!(
+            FormatMarker::for_new_database(DEFAULT_NEW_FORMAT_VERSION),
+            FormatMarker { format_version: 2, min_reader_version: 2 }
+        );
     }
 
     #[test]

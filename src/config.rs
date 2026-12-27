@@ -21,6 +21,10 @@ pub const UNAUTHENTICATED_MAX_REQUEST_BYTES: usize = 16 * 1024;
 /// authenticated yet, when the server has a password.
 pub const UNAUTHENTICATED_MAX_REQUEST_ARGS: usize = 10;
 
+/// Longest a TLS handshake may take, from the accepted TCP connection to
+/// the established session. See [`ConnectionLimits::tls_handshake_timeout`].
+pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Per-connection limits applied while reading requests.
 #[derive(Debug, Clone, Copy)]
 pub struct ConnectionLimits {
@@ -34,6 +38,23 @@ pub struct ConnectionLimits {
     pub max_request_args: usize,
     /// Close a connection that sends nothing for this long. `None` waits forever.
     pub idle_timeout: Option<Duration>,
+}
+
+impl ConnectionLimits {
+    /// How long a TLS handshake may take before the connection is closed:
+    /// [`TLS_HANDSHAKE_TIMEOUT`], or the idle timeout when that is shorter.
+    ///
+    /// The idle timeout only starts with the first request, so without this
+    /// bound a peer that connects and never sends its ClientHello (or stops
+    /// in the middle of the handshake) would hold a connection slot for
+    /// ever. It applies with no idle timeout configured as well: a
+    /// handshake has no reason to pause.
+    pub fn tls_handshake_timeout(&self) -> Duration {
+        match self.idle_timeout {
+            Some(idle) => idle.min(TLS_HANDSHAKE_TIMEOUT),
+            None => TLS_HANDSHAKE_TIMEOUT,
+        }
+    }
 }
 
 impl Default for ConnectionLimits {
@@ -92,6 +113,56 @@ impl std::str::FromStr for SyncMode {
     }
 }
 
+/// What opening a database does when its write-ahead log is damaged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WalRecoveryMode {
+    /// Replay the log up to the first record that is damaged or incomplete
+    /// and drop the rest (RocksDB's point-in-time recovery). A record cut
+    /// off by a crash or a power cut is recovered from without anyone
+    /// having to act; so is damage in the middle of the log, at the price
+    /// of every write recorded after it.
+    #[default]
+    PointInTime,
+    /// Refuse to open if any record of the log is damaged or incomplete
+    /// (RocksDB's absolute-consistency recovery). Nothing is dropped
+    /// silently; but a last record cut off by a crash or a power cut,
+    /// which can happen with any sync mode other than `always`, also
+    /// keeps the database from opening until it is opened once in
+    /// point-in-time mode.
+    Strict,
+}
+
+impl WalRecoveryMode {
+    /// The name accepted by `DISKDB_WAL_RECOVERY`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            WalRecoveryMode::PointInTime => "point-in-time",
+            WalRecoveryMode::Strict => "strict",
+        }
+    }
+}
+
+impl std::fmt::Display for WalRecoveryMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for WalRecoveryMode {
+    type Err = DiskDBError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "point-in-time" => Ok(WalRecoveryMode::PointInTime),
+            "strict" => Ok(WalRecoveryMode::Strict),
+            _ => Err(DiskDBError::Config(format!(
+                "Invalid write-ahead log recovery mode '{}': expected one of point-in-time, strict",
+                s
+            ))),
+        }
+    }
+}
+
 /// Parse an octal file mode of permission bits only, such as `600` or `0660`.
 fn parse_socket_mode(text: &str) -> Option<u32> {
     let text = text.trim();
@@ -132,9 +203,12 @@ pub struct Config {
     pub block_cache_mb: usize,
     /// When writes are synced to disk. Defaults to once a second.
     pub sync_mode: SyncMode,
-    /// The storage format a new, empty database is created in: 1 (the
-    /// default) or 2 (experimental). A database that already exists keeps
-    /// the format it was created in.
+    /// What to do at startup when the write-ahead log is damaged. Defaults
+    /// to point-in-time recovery.
+    pub wal_recovery: WalRecoveryMode,
+    /// The storage format a new, empty database is created in: 2 (the
+    /// default) or 1. A database that already exists keeps the format it
+    /// was created in, whatever this says; `diskdb migrate` converts one.
     pub storage_format: u32,
     /// Whether a format-2 database is opened with its index and read
     /// settings (`StorageOptions::format2`). On by default; turning it off
@@ -166,7 +240,13 @@ impl Config {
 
     /// Read the configuration from `DISKDB_*` environment variables.
     ///
-    /// Fails if `DISKDB_SYNC` is set to a value that is not a sync mode, if
+    /// An empty value counts as unset for every variable. Fails if a
+    /// numeric variable (`DISKDB_PORT`, `DISKDB_MAX_CONNECTIONS`,
+    /// `DISKDB_MAX_LINE_BYTES`, `DISKDB_MAX_REQUEST_BYTES`,
+    /// `DISKDB_IDLE_TIMEOUT`, `DISKDB_SHUTDOWN_TIMEOUT`, `DISKDB_CACHE_MB`)
+    /// is not a number in its range, if `DISKDB_USE_TLS` is not a true/false
+    /// value, if `DISKDB_SYNC` is set to a value that is not a sync mode, if
+    /// `DISKDB_WAL_RECOVERY` is not `point-in-time` or `strict`, if
     /// `DISKDB_STORAGE_FORMAT` is not `1` or `2`, if `DISKDB_FORMAT2_TUNING`
     /// is not an on/off value, if
     /// `DISKDB_UNIX_SOCKET_PERM` is not an octal file mode, if `DISKDB_TCP`
@@ -185,6 +265,18 @@ impl Config {
                     DiskDBError::Config(format!(
                         "Invalid DISKDB_SYNC value '{}': expected one of always, everysec, no",
                         sync
+                    ))
+                })?;
+            }
+        }
+
+        if let Ok(mode) = std::env::var("DISKDB_WAL_RECOVERY") {
+            // An empty value is treated as unset.
+            if !mode.trim().is_empty() {
+                config.wal_recovery = mode.parse().map_err(|_| {
+                    DiskDBError::Config(format!(
+                        "Invalid DISKDB_WAL_RECOVERY value '{}': expected one of point-in-time, strict",
+                        mode
                     ))
                 })?;
             }
@@ -256,72 +348,67 @@ impl Config {
             }
         }
 
-        if let Ok(path) = std::env::var("DISKDB_BACKUP_PATH") {
-            config.backup_path = Some(PathBuf::from(path));
+        if let Some(path) = env_path("DISKDB_BACKUP_PATH") {
+            config.backup_path = Some(path);
         }
 
-        if let Ok(max_line) = std::env::var("DISKDB_MAX_LINE_BYTES") {
-            if let Ok(m) = max_line.parse::<usize>() {
-                if m > 0 {
-                    config.max_line_bytes = m;
-                }
-            }
+        // A number that does not parse must not fall back to the default:
+        // a mistyped port would otherwise listen on 6380.
+        if let Some(bytes) = env_number::<usize>("DISKDB_MAX_LINE_BYTES", "a number of bytes of at least 1")? {
+            config.max_line_bytes = at_least_one("DISKDB_MAX_LINE_BYTES", bytes, "a number of bytes of at least 1")?;
         }
 
-        if let Ok(max_request) = std::env::var("DISKDB_MAX_REQUEST_BYTES") {
-            if let Ok(m) = max_request.parse::<usize>() {
-                if m > 0 {
-                    config.max_request_bytes = m;
-                }
-            }
+        if let Some(bytes) = env_number::<usize>("DISKDB_MAX_REQUEST_BYTES", "a number of bytes of at least 1")? {
+            config.max_request_bytes = at_least_one("DISKDB_MAX_REQUEST_BYTES", bytes, "a number of bytes of at least 1")?;
         }
 
-        if let Ok(idle) = std::env::var("DISKDB_IDLE_TIMEOUT") {
-            if let Ok(secs) = idle.parse() {
-                config.idle_timeout_secs = secs;
-            }
+        if let Some(secs) = env_number("DISKDB_IDLE_TIMEOUT", "a whole number of seconds, 0 for no timeout")? {
+            config.idle_timeout_secs = secs;
         }
 
-        if let Ok(grace) = std::env::var("DISKDB_SHUTDOWN_TIMEOUT") {
-            if let Ok(secs) = grace.parse() {
-                config.shutdown_timeout_secs = secs;
-            }
+        if let Some(secs) = env_number("DISKDB_SHUTDOWN_TIMEOUT", "a whole number of seconds")? {
+            config.shutdown_timeout_secs = secs;
         }
 
-        if let Ok(cache) = std::env::var("DISKDB_CACHE_MB") {
-            if let Ok(mb) = cache.parse() {
-                config.block_cache_mb = mb;
-            }
+        if let Some(mb) = env_number("DISKDB_CACHE_MB", "a whole number of megabytes")? {
+            config.block_cache_mb = mb;
         }
 
-        if let Ok(port) = std::env::var("DISKDB_PORT") {
-            if let Ok(p) = port.parse() {
-                config.server_port = p;
-            }
+        if let Some(port) = env_number("DISKDB_PORT", "a port number from 0 to 65535")? {
+            config.server_port = port;
         }
-        
-        if let Ok(path) = std::env::var("DISKDB_PATH") {
-            config.database_path = PathBuf::from(path);
+
+        if let Some(path) = env_path("DISKDB_PATH") {
+            config.database_path = path;
         }
-        
+
         if let Ok(tls) = std::env::var("DISKDB_USE_TLS") {
-            config.use_tls = tls.to_lowercase() == "true" || tls == "1";
-        }
-        
-        if let Ok(cert) = std::env::var("DISKDB_CERT_PATH") {
-            config.cert_path = Some(PathBuf::from(cert));
-        }
-        
-        if let Ok(key) = std::env::var("DISKDB_KEY_PATH") {
-            config.key_path = Some(PathBuf::from(key));
-        }
-        
-        if let Ok(max_conn) = std::env::var("DISKDB_MAX_CONNECTIONS") {
-            if let Ok(m) = max_conn.parse() {
-                config.max_connections = m;
+            match tls.trim().to_ascii_lowercase().as_str() {
+                "" => {}
+                "off" | "false" | "0" | "no" => config.use_tls = false,
+                "on" | "true" | "1" | "yes" => config.use_tls = true,
+                _ => {
+                    return Err(DiskDBError::Config(format!(
+                        "Invalid DISKDB_USE_TLS value '{}': expected true or false",
+                        tls
+                    )))
+                }
             }
         }
-        
+
+        if let Some(cert) = env_path("DISKDB_CERT_PATH") {
+            config.cert_path = Some(cert);
+        }
+
+        if let Some(key) = env_path("DISKDB_KEY_PATH") {
+            config.key_path = Some(key);
+        }
+
+        if let Some(connections) = env_number::<usize>("DISKDB_MAX_CONNECTIONS", "a number of connections of at least 1")? {
+            config.max_connections =
+                at_least_one("DISKDB_MAX_CONNECTIONS", connections, "a number of connections of at least 1")?;
+        }
+
         config.password = password_from_env()?;
 
         if let Ok(mode) = std::env::var("DISKDB_PROTECTED_MODE") {
@@ -459,6 +546,7 @@ impl Default for Config {
             idle_timeout_secs: 0,
             block_cache_mb: 64,
             sync_mode: SyncMode::default(),
+            wal_recovery: WalRecoveryMode::default(),
             storage_format: crate::storage::format::DEFAULT_NEW_FORMAT_VERSION,
             format2_tuning: true,
             shutdown_timeout_secs: 5,
@@ -472,6 +560,42 @@ impl Default for Config {
         }
     }
 }
+
+/// A path from the environment. An empty value counts as unset.
+fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from)
+}
+
+/// A number from the environment. An unset variable and an empty value give
+/// `None`; anything that is not a number of type `T` (not a number at all,
+/// negative, or too large) is an error that names the variable and the
+/// value. `expected` says what would have been accepted.
+fn env_number<T: std::str::FromStr>(name: &str, expected: &str) -> Result<Option<T>> {
+    let Some(value) = std::env::var_os(name) else {
+        return Ok(None);
+    };
+    let text = value.to_string_lossy();
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    match value.to_str().and_then(|text| text.trim().parse::<T>().ok()) {
+        Some(number) => Ok(Some(number)),
+        None => Err(invalid_number(name, &text, expected)),
+    }
+}
+
+/// Refuse 0 for a setting that has no use for it.
+fn at_least_one(name: &str, number: usize, expected: &str) -> Result<usize> {
+    if number == 0 {
+        return Err(invalid_number(name, "0", expected));
+    }
+    Ok(number)
+}
+
+fn invalid_number(name: &str, value: &str, expected: &str) -> DiskDBError {
+    DiskDBError::Config(format!("Invalid {} value '{}': expected {}", name, value, expected))
+}
+
 /// Read the password from `DISKDB_PASSWORD` or from the file named by
 /// `DISKDB_PASSWORD_FILE`. An empty variable counts as unset. No error
 /// contains the password.

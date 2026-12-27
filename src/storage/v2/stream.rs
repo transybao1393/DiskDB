@@ -13,7 +13,7 @@
 //!
 //! | Encoding | Layout |
 //! |---|---|
-//! | inline | the header's body holds every entry: its ID as text, then its fields |
+//! | inline | the header's body holds every entry: its ID as text, then its fields in the order they were written |
 //! | per-element | the header's body is `cid, count, last ID`; each entry is the record `00 01 cid 00 ms seq` (both halves of the ID as 8 big-endian bytes) whose value is the entry's fields, encoded as in the inline form |
 //!
 //! Per-element entries sort by ID, so `XRANGE` seeks to its lower bound and
@@ -32,7 +32,6 @@ use super::{bulk, inline, keys, text, write_outcome, Change, Outcome, State, Sto
 use crate::data_types::{parse_stream_range, DataType, StreamEntry, StreamId, XAddId};
 use crate::error::Result;
 use crate::protocol::Response;
-use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, UNIX_EPOCH};
 
 /// The ID an entry is ordered by, if its stored text is one. The rule of
@@ -66,14 +65,14 @@ fn suffix_id(suffix: &[u8]) -> std::result::Result<StreamId, &'static str> {
     })
 }
 
-/// The value of an entry's record: its fields, ascending, each once.
+/// The value of an entry's record: its fields, in the order written.
 fn entry_value<'a, I>(fields: I) -> Vec<u8>
 where
     I: IntoIterator<Item = (&'a [u8], &'a [u8])>,
     I::IntoIter: ExactSizeIterator,
 {
     let mut value = Vec::new();
-    inline::encode_hash(&mut value, fields);
+    inline::encode_fields(&mut value, fields);
     value
 }
 
@@ -124,7 +123,6 @@ impl V2Engine {
                     Ok(id) => id,
                     Err(message) => return Ok(Outcome::reply(Response::Error(message))),
                 };
-                let fields: BTreeMap<String, String> = fields.into_iter().collect();
                 let value = entry_value(fields.iter().map(|(field, value)| (field.as_bytes(), value.as_bytes())));
                 let mut changes = Changes::new();
                 changes.put_element(body.cid, PART_MAIN, &id_suffix(new_id), &value);
@@ -156,8 +154,7 @@ impl V2Engine {
             Err(message) => return Ok(write_outcome(key, stale, Response::Error(message), Change::None)),
         };
 
-        // A field named twice keeps its last value; fields are stored sorted.
-        let fields: BTreeMap<String, String> = fields.into_iter().collect();
+        // The fields are stored as given: in that order, repeats included.
         let mut record = begin_record(ValueType::Stream, Encoding::Inline, freeform, expiry_ms, old_entries.len() + 64);
         put_varint(&mut record, count as u64 + 1);
         record.extend_from_slice(old_entries);
@@ -201,7 +198,7 @@ impl V2Engine {
                     if id > upper {
                         break;
                     }
-                    let fields = inline::decode_hash(value).map_err(|e| keys::corrupt(key, e))?;
+                    let fields = inline::decode_fields(value).map_err(|e| keys::corrupt(key, e))?;
                     reply.push(Response::String(Some(id.to_string())));
                     for (field, value) in fields {
                         reply.push(bulk(key, field)?);
@@ -270,9 +267,9 @@ impl V2Engine {
                 scan.first();
                 while let Some((suffix, value)) = scan.current()? {
                     let id = suffix_id(suffix).map_err(|reason| keys::corrupt_content(key, reason))?;
-                    let mut fields = HashMap::new();
-                    for (field, value) in inline::decode_hash(value).map_err(|e| keys::corrupt(key, e))? {
-                        fields.insert(text(key, field)?, text(key, value)?);
+                    let mut fields = Vec::new();
+                    for (field, value) in inline::decode_fields(value).map_err(|e| keys::corrupt(key, e))? {
+                        fields.push((text(key, field)?, text(key, value)?));
                     }
                     stream.push(StreamEntry { id: id.to_string(), timestamp: time_of(Some(id)), fields });
                     scan.next();
@@ -285,9 +282,9 @@ impl V2Engine {
         let mut stream = Vec::with_capacity(entries.len());
         for entry in entries {
             let timestamp = time_of(strict_stream_id(entry.id));
-            let mut fields = HashMap::with_capacity(entry.fields.len());
+            let mut fields = Vec::with_capacity(entry.fields.len());
             for (field, value) in entry.fields {
-                fields.insert(text(key, field)?, text(key, value)?);
+                fields.push((text(key, field)?, text(key, value)?));
             }
             stream.push(StreamEntry { id: text(key, entry.id)?, timestamp, fields });
         }
@@ -315,10 +312,11 @@ impl V2Engine {
         let mut record = begin_record(ValueType::Stream, Encoding::Inline, freeform, None, 0);
         put_varint(&mut record, entries.len() as u64);
         for entry in entries {
-            let mut fields: Vec<(&[u8], &[u8])> =
-                entry.fields.iter().map(|(field, value)| (field.as_bytes(), value.as_bytes())).collect();
-            fields.sort_unstable();
-            inline::put_stream_entry(&mut record, entry.id.as_bytes(), fields);
+            inline::put_stream_entry(
+                &mut record,
+                entry.id.as_bytes(),
+                entry.fields.iter().map(|(field, value)| (field.as_bytes(), value.as_bytes())),
+            );
         }
         self.store_stream(changes, key, &record, entries.len())
     }
@@ -366,7 +364,7 @@ impl ElementChecker for StreamChecker {
             }
             Err(reason) => problems.push(format!("entry key {:02x?}: {}", suffix, reason)),
         }
-        if let Err(e) = inline::decode_hash(value) {
+        if let Err(e) = inline::decode_fields(value) {
             problems.push(format!("the fields of entry {:02x?} do not decode: {}", suffix, e));
         }
     }

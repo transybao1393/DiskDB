@@ -13,7 +13,7 @@ use crate::storage::v2::{
 };
 use crate::storage::Storage;
 use async_trait::async_trait;
-use crate::config::{Config, SyncMode};
+use crate::config::{Config, SyncMode, WalRecoveryMode};
 use rocksdb::checkpoint::Checkpoint;
 use rocksdb::{
     BlockBasedOptions, Cache, DBCompressionType, DataBlockIndexType, IteratorMode, Options, ReadOptions,
@@ -21,10 +21,11 @@ use rocksdb::{
 };
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
+use tokio::sync::oneshot;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Settings that apply to a storage format 2 database only. A format-1
@@ -171,9 +172,14 @@ pub struct StorageOptions {
     /// How often the background flusher syncs the write-ahead log. Only used
     /// with [`SyncMode::EverySec`].
     pub sync_interval: Duration,
-    /// The storage format a new, empty database is created in: 1, or 2
-    /// (experimental). It has no effect on a database that already exists,
-    /// which always opens in the format its marker names.
+    /// What opening does when the write-ahead log is damaged: replay it up
+    /// to the damage and drop the rest (the default), or refuse to open.
+    /// See [`WalRecoveryMode`] and [`RocksDBStorage::wal_findings`].
+    pub wal_recovery: WalRecoveryMode,
+    /// The storage format a new, empty database is created in: 2 (the
+    /// default), or 1. It has no effect on a database that already exists,
+    /// which always opens in the format its marker names, nor on unmarked
+    /// data from before the marker existed, which is format 1.
     pub new_database_format: u32,
     /// Storage format 2 only: a set or hash with more entries than this is
     /// stored as one record per entry instead of inside its header record.
@@ -196,6 +202,7 @@ impl Default for StorageOptions {
             backup_dir: None,
             sync_mode: SyncMode::default(),
             sync_interval: Duration::from_secs(1),
+            wal_recovery: WalRecoveryMode::default(),
             new_database_format: DEFAULT_NEW_FORMAT_VERSION,
             inline_max_entries: DEFAULT_INLINE_MAX_ENTRIES,
             inline_max_bytes: DEFAULT_INLINE_MAX_BYTES,
@@ -211,11 +218,150 @@ impl From<&Config> for StorageOptions {
             background_threads: config.thread_pool_size,
             backup_dir: config.backup_path.clone(),
             sync_mode: config.sync_mode,
+            wal_recovery: config.wal_recovery,
             new_database_format: config.storage_format,
             format2: if config.format2_tuning { Format2Tuning::default() } else { Format2Tuning::NONE },
             ..Self::default()
         }
     }
+}
+
+/// What RocksDB dropped from a write-ahead log file while the database was
+/// being opened in [`WalRecoveryMode::PointInTime`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalFinding {
+    /// The log file, as RocksDB names it.
+    pub file: String,
+    /// The number of bytes RocksDB reported as dropped at this point. The
+    /// records after it in the log were not replayed either.
+    pub dropped_bytes: u64,
+    /// RocksDB's reason, such as `Corruption: checksum mismatch`.
+    pub reason: String,
+}
+
+impl WalFinding {
+    /// True if what was found is a last record that ends where the file
+    /// ends: what a crash or a power cut in the middle of a write leaves,
+    /// and what recovery is for. Anything else is damage: the log holds
+    /// bytes that are not what was written.
+    ///
+    /// A log that was cut short by something else looks the same as one
+    /// cut short by a crash, and a log cut exactly between two records
+    /// looks like a complete one: neither can be told apart from its
+    /// contents, here or by RocksDB.
+    pub fn is_incomplete_last_record(&self) -> bool {
+        self.reason.contains("truncated header") || self.reason.contains("truncated record body")
+    }
+}
+
+impl std::fmt::Display for WalFinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {} ({} bytes dropped)", self.file, self.reason, self.dropped_bytes)
+    }
+}
+
+/// Most of RocksDB's information log that is read after an open. What
+/// recovery reports comes right after the dump of the options, well
+/// within this.
+const INFO_LOG_READ_LIMIT: u64 = 4 * 1024 * 1024;
+
+/// What the open that just returned dropped from the write-ahead log,
+/// read from RocksDB's own information log (`LOG` in the database
+/// directory), which is new for every open and is flushed before the open
+/// returns. RocksDB writes one line of the form
+/// `<file>: dropping <n> bytes; <status>` for each point at which it stops
+/// reading a log file; this crate has no other way to learn of it.
+///
+/// An information log that cannot be read gives no findings: this is a
+/// report, and never a reason not to open.
+fn wal_findings_of_last_open(path: &Path) -> Vec<WalFinding> {
+    use std::io::Read;
+    let Ok(file) = std::fs::File::open(path.join("LOG")) else {
+        return Vec::new();
+    };
+    let mut bytes = Vec::new();
+    if file.take(INFO_LOG_READ_LIMIT).read_to_end(&mut bytes).is_err() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&bytes).lines().filter_map(parse_wal_drop_line).collect()
+}
+
+/// A line of RocksDB's information log that reports bytes dropped from a
+/// write-ahead log file, such as
+/// `2026/01/01-00:00:00.000000 1f8 [WARN] [db/db_impl/db_impl_open.cc:971] /db/000004.log: dropping 11920 bytes; Corruption: checksum mismatch`.
+fn parse_wal_drop_line(line: &str) -> Option<WalFinding> {
+    const DROPPING: &str = ": dropping ";
+    const BYTES: &str = " bytes; ";
+    let at = line.find(DROPPING)?;
+    let rest = &line[at + DROPPING.len()..];
+    let end = rest.find(BYTES)?;
+    let dropped_bytes = rest[..end].parse().ok()?;
+    let reason = rest[end + BYTES.len()..].trim().to_string();
+    // The file name follows the source location in brackets.
+    let before = &line[..at];
+    let file = before.rfind("] ").map_or(before, |start| &before[start + 2..]);
+    let file = file.strip_prefix("(ignoring error) ").unwrap_or(file).trim();
+    if !file.ends_with(".log") {
+        return None;
+    }
+    Some(WalFinding { file: file.to_string(), dropped_bytes, reason })
+}
+
+/// Report what recovery dropped. Damage is an error; a last record cut
+/// off at the end of the file is what recovery after a crash looks like.
+fn log_wal_findings(findings: &[WalFinding]) {
+    for finding in findings {
+        if finding.is_incomplete_last_record() {
+            log::warn!(
+                "The write-ahead log {} ends in an incomplete record ({}; {} bytes dropped). \
+                 That is what a crash or a power cut during a write leaves; the write was dropped.",
+                finding.file,
+                finding.reason,
+                finding.dropped_bytes
+            );
+        } else {
+            log::error!(
+                "WRITE-AHEAD LOG DAMAGED: {}: {} ({} bytes dropped). Recovery stopped at the damage: \
+                 every write recorded after it has been discarded and is lost. The database is open with \
+                 the writes recorded before it. If the lost writes matter, stop and restore a backup. \
+                 To refuse to start on a damaged log instead, set DISKDB_WAL_RECOVERY=strict.",
+                finding.file,
+                finding.reason,
+                finding.dropped_bytes
+            );
+        }
+    }
+}
+
+/// True if the write-ahead log is what kept a strict open of the database
+/// at `path` from succeeding. RocksDB's error does not say (it is
+/// `Corruption: checksum mismatch` for a log as for a table file), so the
+/// database is opened once more, read-only and with point-in-time
+/// recovery: the same open in every respect but the treatment of the log,
+/// and one that writes nothing. If that one succeeds, the log was the
+/// reason.
+fn refused_for_its_log(options: &StorageOptions, path: &Path, as_format2: bool) -> bool {
+    if !path.join("CURRENT").exists() {
+        return false;
+    }
+    let lenient = StorageOptions { wal_recovery: WalRecoveryMode::PointInTime, ..options.clone() };
+    let opts = if as_format2 { format2_database_options(&lenient) } else { database_options(&lenient) };
+    DB::open_for_read_only(&opts, path, false).is_ok()
+}
+
+/// The error of an open that RocksDB refused in [`WalRecoveryMode::Strict`]
+/// because of the write-ahead log, with what to do about it.
+fn strict_open_error(path: &Path, error: rocksdb::Error) -> DiskDBError {
+    DiskDBError::Database(format!(
+        "{}. The database at {} was opened with strict write-ahead log recovery \
+         (DISKDB_WAL_RECOVERY=strict), which refuses to open when the log is damaged or ends in an \
+         incomplete record. Nothing was changed. If this follows a crash or a power cut, the last write \
+         was probably cut off: start once with DISKDB_WAL_RECOVERY=point-in-time to recover everything \
+         recorded before that point. Otherwise the log is damaged, and point-in-time recovery will discard \
+         every write recorded after the damage: consider restoring a backup",
+        error,
+        path.display()
+    ))
 }
 
 /// State shared between the storage and its background WAL flusher.
@@ -227,6 +373,51 @@ struct SyncState {
     syncs: AtomicU64,
     /// True while the flusher thread is alive.
     running: AtomicBool,
+    /// Number of WAL syncs in progress or about to start. See [`SyncGuard`].
+    syncing: AtomicUsize,
+    /// Held by whoever is applying an unsynced write: an async task writing
+    /// on its own thread, or the writer thread working through its queue.
+    /// It is what keeps the number of async worker threads that can be
+    /// stuck in a write at one.
+    write_token: Mutex<()>,
+    /// True while an async task is applying a write on its own thread.
+    inline_write: AtomicBool,
+    /// Number of writes that were handed to the writer thread.
+    queued_writes: AtomicU64,
+}
+
+impl SyncState {
+    /// Announce a WAL sync and wait until no write is being applied on an
+    /// async task's own thread. Until the guard is dropped every write goes
+    /// to the writer thread. Must be called from a thread that may block.
+    ///
+    /// `syncing` and `inline_write` are a Dekker-style handshake: a writer
+    /// raises `inline_write` and then reads `syncing`, the syncer raises
+    /// `syncing` and then reads `inline_write`, so at least one of them sees
+    /// the other and an inline write never overlaps the sync.
+    fn begin_sync(self: &Arc<Self>) -> SyncGuard {
+        self.syncing.fetch_add(1, Ordering::SeqCst);
+        // An inline write that got in first is normally over in microseconds.
+        let mut spins = 0u32;
+        while self.inline_write.load(Ordering::SeqCst) {
+            if spins < 64 {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(Duration::from_micros(50));
+            }
+            spins = spins.saturating_add(1);
+        }
+        SyncGuard(self.clone())
+    }
+}
+
+/// Held for the duration of a WAL sync. See [`SyncState::begin_sync`].
+struct SyncGuard(Arc<SyncState>);
+
+impl Drop for SyncGuard {
+    fn drop(&mut self) {
+        self.0.syncing.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// A view of the background WAL flusher that outlives the storage it came
@@ -243,6 +434,13 @@ impl WalFlusherProbe {
     /// True while the flusher thread is alive.
     pub fn is_running(&self) -> bool {
         self.0.running.load(Ordering::SeqCst)
+    }
+
+    /// Number of unsynced writes that were applied by the writer thread
+    /// instead of on the caller's own thread, because another write or a
+    /// WAL sync was in progress when they arrived.
+    pub fn queued_write_count(&self) -> u64 {
+        self.0.queued_writes.load(Ordering::SeqCst)
     }
 }
 
@@ -273,7 +471,13 @@ impl WalFlusher {
                     // Skip the sync when nothing was written since the last one.
                     if state.dirty.swap(false, Ordering::SeqCst) {
                         match db.upgrade() {
-                            Some(db) => match db.flush_wal(true) {
+                            Some(db) => match {
+                                // Writes that arrive during the sync wait
+                                // for it on the writer thread, not on an
+                                // async worker thread.
+                                let _syncing = state.begin_sync();
+                                db.flush_wal(true)
+                            } {
                                 Ok(()) => {
                                     state.syncs.fetch_add(1, Ordering::SeqCst);
                                 }
@@ -313,6 +517,61 @@ impl Drop for WalFlusher {
     }
 }
 
+/// One unsynced write waiting for the writer thread.
+enum WriteJob {
+    Write(WriteBatch, oneshot::Sender<std::result::Result<(), rocksdb::Error>>),
+    Stop,
+}
+
+/// The thread that applies the unsynced writes that must not run on the
+/// thread of the task that issued them. See [`WritePath::write`].
+struct WriterThread {
+    queue: mpsc::Sender<WriteJob>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl WriterThread {
+    fn start(db: &Arc<DB>, state: Arc<SyncState>) -> Result<Self> {
+        let db = db.clone();
+        let (queue, jobs) = mpsc::channel::<WriteJob>();
+        let thread = std::thread::Builder::new()
+            .name("diskdb-wal-write".to_string())
+            .spawn(move || {
+                while let Ok(first) = jobs.recv() {
+                    // Waits for a write that an async task is applying on
+                    // its own thread, then works through everything queued
+                    // behind it. While the queue is being worked on, new
+                    // writes join it.
+                    let _token = state.write_token.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let mut next = Some(first);
+                    while let Some(job) = next.take().or_else(|| jobs.try_recv().ok()) {
+                        match job {
+                            WriteJob::Write(batch, done) => {
+                                // The issuer may have gone away (its task
+                                // was aborted); the write is applied anyway.
+                                let _ = done.send(db.write(batch));
+                            }
+                            WriteJob::Stop => return,
+                        }
+                    }
+                }
+            })
+            .map_err(DiskDBError::Io)?;
+        Ok(Self { queue, thread: Some(thread) })
+    }
+}
+
+impl Drop for WriterThread {
+    fn drop(&mut self) {
+        // The thread holds a reference to the database: wait for it, so
+        // that none outlives the storage.
+        let _ = self.queue.send(WriteJob::Stop);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// The one way a change reaches the database: a `WriteBatch`, applied
 /// according to the sync policy. Every storage format writes through it.
 #[derive(Clone)]
@@ -320,14 +579,32 @@ pub(crate) struct WritePath {
     db: Arc<DB>,
     sync_mode: SyncMode,
     sync_state: Arc<SyncState>,
+    /// Where unsynced writes go when they cannot be applied inline. `None`
+    /// with [`SyncMode::Always`], which has no unsynced writes.
+    queue: Option<mpsc::Sender<WriteJob>>,
 }
 
 impl WritePath {
-    /// Apply a write according to the sync policy.
+    /// Apply a write according to the sync policy. In every mode the write
+    /// has reached the WAL, and so the operating system, when this returns.
     ///
     /// With [`SyncMode::Always`] the write waits for a disk sync, so it runs
-    /// on the blocking pool instead of an async worker thread. Unsynced
-    /// writes only append to the WAL buffer and the memtable and stay inline.
+    /// on the blocking pool instead of an async worker thread.
+    ///
+    /// An unsynced write appends to the WAL with a `write` system call and
+    /// to the memtable. That normally takes microseconds, so it is done
+    /// inline, on the thread of the task that issued it. But it can block:
+    /// the operating system can hold a `write` back for as long as a sync of
+    /// the same file or of a busy disk takes (seconds have been measured on
+    /// macOS), and RocksDB itself delays writes when flushes fall behind.
+    /// A blocked async worker thread serves no other connection, so:
+    ///
+    /// - only one write at a time is applied inline. A write that arrives
+    ///   while another is in progress is queued for the writer thread and
+    ///   awaited, which blocks nothing. However long a write is held back,
+    ///   at most one async worker thread is stuck in it;
+    /// - while this process is syncing the WAL itself, when a `write` is
+    ///   known to wait, no write is applied inline at all.
     pub(crate) async fn write(&self, batch: WriteBatch) -> Result<()> {
         match self.sync_mode {
             SyncMode::Always => {
@@ -341,23 +618,51 @@ impl WritePath {
                 .map_err(|e| DiskDBError::Database(format!("Write task failed: {}", e)))??;
             }
             SyncMode::EverySec => {
-                self.db.write(batch)?;
+                self.write_unsynced(batch).await?;
                 self.sync_state.dirty.store(true, Ordering::SeqCst);
             }
             SyncMode::No => {
-                self.db.write(batch)?;
+                // Nothing syncs the WAL in this mode except `flush`.
+                self.write_unsynced(batch).await?;
             }
         }
+        Ok(())
+    }
+
+    async fn write_unsynced(&self, batch: WriteBatch) -> Result<()> {
+        let state = &self.sync_state;
+        let Some(queue) = &self.queue else {
+            return Ok(self.db.write(batch)?);
+        };
+        if let Ok(token) = state.write_token.try_lock() {
+            state.inline_write.store(true, Ordering::SeqCst);
+            if state.syncing.load(Ordering::SeqCst) == 0 {
+                let written = self.db.write(batch);
+                state.inline_write.store(false, Ordering::SeqCst);
+                drop(token);
+                return Ok(written?);
+            }
+            state.inline_write.store(false, Ordering::SeqCst);
+        }
+        state.queued_writes.fetch_add(1, Ordering::SeqCst);
+        let (done, written) = oneshot::channel();
+        queue
+            .send(WriteJob::Write(batch, done))
+            .map_err(|_| DiskDBError::Database("The database is closing".to_string()))?;
+        written.await.map_err(|_| DiskDBError::Database("The database is closing".to_string()))??;
         Ok(())
     }
 }
 
 pub struct RocksDBStorage {
-    // Declared before `db` so the flusher is stopped and joined while the
-    // database is still open.
+    // Declared before `db` so the flusher and the writer thread are stopped
+    // and joined while the database is still open.
     _flusher: Option<WalFlusher>,
+    _writer: Option<WriterThread>,
     db: Arc<DB>,
     backup_dir: PathBuf,
+    /// Held while a backup is being written. See [`Storage::backup`].
+    backups: Arc<Mutex<()>>,
     sync_mode: SyncMode,
     sync_state: Arc<SyncState>,
     format: FormatMarker,
@@ -367,6 +672,8 @@ pub struct RocksDBStorage {
     /// The command engine of a format-2 database. `None` for format 1,
     /// whose commands run on `get` and `set` below.
     v2: Option<V2Engine>,
+    /// What recovery dropped from the write-ahead log at this open.
+    wal_findings: Vec<WalFinding>,
 }
 
 impl RocksDBStorage {
@@ -401,9 +708,19 @@ impl RocksDBStorage {
         let tuned = options.format2.changes_database_options();
         let mut as_format2 = tuned && options.new_database_format == 2 && !path.join("CURRENT").exists();
         let mut attempts = 0;
+        let mut wal_findings = Vec::new();
         let (db, format) = loop {
             let opts = if as_format2 { format2_database_options(options) } else { database_options(options) };
-            let db = DB::open(&opts, path)?;
+            let db = DB::open(&opts, path).map_err(|e| {
+                if options.wal_recovery == WalRecoveryMode::Strict && refused_for_its_log(options, path, as_format2) {
+                    strict_open_error(path, e)
+                } else {
+                    DiskDBError::from(e)
+                }
+            })?;
+            // The log is replayed by the first open that finds it; a second
+            // open, for the other format's options, finds it replayed.
+            wal_findings.extend(wal_findings_of_last_open(path));
             // Before anything else touches the data: refuse a format this
             // binary cannot handle, and stamp a new or unmarked database.
             let format = check_or_stamp_format(&db, options.new_database_format)?;
@@ -424,6 +741,8 @@ impl RocksDBStorage {
             as_format2 = is_format2;
         };
 
+        log_wal_findings(&wal_findings);
+
         let backup_dir = options
             .backup_dir
             .clone()
@@ -440,7 +759,16 @@ impl RocksDBStorage {
             SyncMode::Always | SyncMode::No => None,
         };
 
-        let write_path = WritePath { db: db.clone(), sync_mode: options.sync_mode, sync_state: sync_state.clone() };
+        let writer = match options.sync_mode {
+            SyncMode::EverySec | SyncMode::No => Some(WriterThread::start(&db, sync_state.clone())?),
+            SyncMode::Always => None,
+        };
+        let write_path = WritePath {
+            db: db.clone(),
+            sync_mode: options.sync_mode,
+            sync_state: sync_state.clone(),
+            queue: writer.as_ref().map(|writer| writer.queue.clone()),
+        };
         // The marker's minimum reader version names the layout of the data:
         // anything a format-1 reader may use is format-1 data, whatever the
         // format version says. See `uses_format2_layout`.
@@ -461,14 +789,17 @@ impl RocksDBStorage {
 
         Ok(Self {
             _flusher: flusher,
+            _writer: writer,
             db,
             backup_dir,
+            backups: Arc::new(Mutex::new(())),
             sync_mode: options.sync_mode,
             sync_state,
             format,
             format2: options.format2,
             write_path,
             v2,
+            wal_findings,
         })
     }
 
@@ -476,6 +807,18 @@ impl RocksDBStorage {
     /// when it was opened.
     pub fn format(&self) -> FormatMarker {
         self.format
+    }
+
+    /// What RocksDB dropped from the write-ahead log while this database
+    /// was being opened: empty after a clean stop, and after a crash that
+    /// left only complete records. Each finding was logged when the
+    /// database was opened, as an error unless
+    /// [`WalFinding::is_incomplete_last_record`].
+    ///
+    /// With [`WalRecoveryMode::Strict`] this is always empty: such a log
+    /// keeps the database from opening.
+    pub fn wal_findings(&self) -> &[WalFinding] {
+        &self.wal_findings
     }
 
     /// The sync policy this database was opened with.
@@ -568,6 +911,7 @@ pub fn database_options(options: &StorageOptions) -> Options {
     // another codec by an earlier version stay readable.
     opts.set_compression_type(DBCompressionType::Lz4);
     opts.increase_parallelism(options.background_threads.clamp(1, 64) as i32);
+    set_wal_recovery(&mut opts, options.wal_recovery);
 
     let mut table = BlockBasedOptions::default();
     // Most commands are point lookups; a bloom filter lets a lookup for a
@@ -589,6 +933,7 @@ pub fn format2_database_options(options: &StorageOptions) -> Options {
     opts.create_if_missing(true);
     opts.set_compression_type(DBCompressionType::Lz4);
     opts.increase_parallelism(options.background_threads.clamp(1, 64) as i32);
+    set_wal_recovery(&mut opts, options.wal_recovery);
 
     let mut table = BlockBasedOptions::default();
     table.set_bloom_filter(10.0, false);
@@ -603,6 +948,15 @@ pub fn format2_database_options(options: &StorageOptions) -> Options {
         opts.set_memtable_whole_key_filtering(tuning.memtable_whole_key_filter);
     }
     opts
+}
+
+/// How RocksDB replays the write-ahead log when it opens the database.
+fn set_wal_recovery(opts: &mut Options, mode: WalRecoveryMode) {
+    opts.set_wal_recovery_mode(match mode {
+        // RocksDB's default, set anyway so that it does not depend on it.
+        WalRecoveryMode::PointInTime => rocksdb::DBRecoveryMode::PointInTime,
+        WalRecoveryMode::Strict => rocksdb::DBRecoveryMode::AbsoluteConsistency,
+    });
 }
 
 /// What `tuning` changes in how the table files of a format-2 database are
@@ -716,18 +1070,38 @@ fn default_backup_dir(db_path: &Path) -> PathBuf {
 
 /// Backup names become directory names, so they are restricted to characters
 /// that cannot escape the backup directory.
+///
+/// A name may not end in `.tmp` either: RocksDB builds the backup `x` in
+/// the directory `x.tmp`, which it empties first, so taking the backup `x`
+/// would destroy a backup that was named `x.tmp`.
 fn validate_backup_name(name: &str) -> Result<()> {
     let valid = !name.is_empty()
         && name.len() <= 64
         && !name.starts_with('.')
+        && !name.to_ascii_lowercase().ends_with(".tmp")
         && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
     if valid {
         Ok(())
     } else {
         Err(DiskDBError::Command(
-            "Invalid backup name: use 1-64 letters, digits, '-', '_' or '.', not starting with '.'".to_string(),
+            "Invalid backup name: use 1-64 letters, digits, '-', '_' or '.', not starting with '.' and not ending in '.tmp'"
+                .to_string(),
         ))
     }
+}
+
+/// The path for a backup that was given no name: `backup-<milliseconds
+/// since 1970>`, with `-2`, `-3`, ... appended if a backup of that
+/// millisecond exists already.
+fn unused_backup_name(backup_dir: &Path) -> PathBuf {
+    let millis = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let mut target = backup_dir.join(format!("backup-{}", millis));
+    let mut attempt = 2u32;
+    while target.exists() {
+        target = backup_dir.join(format!("backup-{}-{}", millis, attempt));
+        attempt += 1;
+    }
+    target
 }
 
 #[async_trait]
@@ -819,30 +1193,45 @@ impl Storage for RocksDBStorage {
     }
     
     async fn backup(&self, name: Option<&str>) -> Result<String> {
-        let name = match name {
-            Some(name) => name.to_string(),
-            None => {
-                let millis = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0);
-                format!("backup-{}", millis)
-            }
-        };
-        validate_backup_name(&name)?;
-
-        let target = self.backup_dir.join(&name);
+        if let Some(name) = name {
+            validate_backup_name(name)?;
+        }
+        let requested = name.map(str::to_string);
         let backup_dir = self.backup_dir.clone();
+        let backups = self.backups.clone();
         let db = self.db.clone();
 
         // A checkpoint flushes and links or copies files, so keep it off the
         // async worker threads.
         let result = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+            // One backup at a time. RocksDB builds a checkpoint in
+            // `<target>.tmp`, removing what it finds there first, so two
+            // checkpoints to one name destroy each other's files, and a
+            // check for the target followed by the checkpoint is a race.
+            // Taken here and not in the async caller, so that a caller
+            // that is cancelled cannot release it while the checkpoint is
+            // still being written.
+            let _one_at_a_time = backups.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             std::fs::create_dir_all(&backup_dir)?;
-            if target.exists() {
-                return Err(DiskDBError::Command(format!("Backup '{}' already exists", name)));
+            let target = match requested {
+                Some(name) => {
+                    let target = backup_dir.join(&name);
+                    if target.exists() {
+                        return Err(DiskDBError::Command(format!("Backup '{}' already exists", name)));
+                    }
+                    target
+                }
+                None => unused_backup_name(&backup_dir),
+            };
+            // RocksDB's staging directory for this checkpoint.
+            let mut staging = target.clone().into_os_string();
+            staging.push(".tmp");
+            if let Err(e) = Checkpoint::new(&db).and_then(|checkpoint| checkpoint.create_checkpoint(&target)) {
+                // Leave nothing half-written behind. The target itself only
+                // appears, complete, by a rename at the very end.
+                let _ = std::fs::remove_dir_all(PathBuf::from(staging));
+                return Err(e.into());
             }
-            Checkpoint::new(&db)?.create_checkpoint(&target)?;
             Ok(target)
         })
         .await
@@ -859,7 +1248,11 @@ impl Storage for RocksDBStorage {
             // Clear the mark first: a write that lands during the sync sets
             // it again and is picked up by the background flusher.
             state.dirty.store(false, Ordering::SeqCst);
-            let synced = db.flush_wal(true).and_then(|()| db.flush());
+            let synced = {
+                let _syncing = state.begin_sync();
+                db.flush_wal(true)
+            }
+            .and_then(|()| db.flush());
             if synced.is_err() {
                 state.dirty.store(true, Ordering::SeqCst);
             }
@@ -975,6 +1368,144 @@ mod tests {
             db.delete(keys::element_key(3, 0, b"x")).unwrap();
             let marker = check_or_stamp_format(&db, format).unwrap();
             assert_eq!(marker, FormatMarker::for_new_database(format));
+        }
+    }
+
+    fn string(value: &str) -> DataType {
+        DataType::String(value.to_string())
+    }
+
+    fn open_with(dir: &Path, sync_mode: SyncMode) -> RocksDBStorage {
+        // An interval this long keeps the background sync out of the test.
+        let options = StorageOptions { sync_mode, sync_interval: Duration::from_secs(3600), ..StorageOptions::default() };
+        RocksDBStorage::with_options(dir, &options).unwrap()
+    }
+
+    /// While a write is in progress (here: for as long as the test holds
+    /// the token, as a write does that the operating system holds back),
+    /// other writes wait as pending futures and block no thread: a runtime
+    /// with a single thread keeps running everything else. When the write
+    /// ends, the writer thread applies them.
+    #[test]
+    fn writes_behind_a_write_in_progress_wait_without_blocking_a_thread() {
+        for sync_mode in [SyncMode::EverySec, SyncMode::No] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let storage = Arc::new(open_with(dir.path(), sync_mode));
+            let probe = storage.wal_flusher_probe();
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async {
+                storage.set("before", string("1")).await.unwrap();
+                assert_eq!(probe.queued_write_count(), 0, "an uncontended write is applied inline");
+
+                let in_progress = storage.sync_state.write_token.lock().unwrap();
+                let writes: Vec<_> = (0..8)
+                    .map(|i| {
+                        let storage = storage.clone();
+                        tokio::spawn(async move { storage.set(&format!("queued:{}", i), string("v")).await })
+                    })
+                    .collect();
+                // The only thread of the runtime is free: reads and timers
+                // run, and the writes stay pending.
+                for _ in 0..20 {
+                    assert_eq!(storage.get("before").await.unwrap(), Some(string("1")));
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                assert_eq!(probe.queued_write_count(), 8, "{:?}", sync_mode);
+                assert!(writes.iter().all(|write| !write.is_finished()), "a write overtook the one in progress");
+                assert_eq!(storage.get("queued:0").await.unwrap(), None);
+
+                drop(in_progress);
+                for write in writes {
+                    tokio::time::timeout(Duration::from_secs(60), write).await.unwrap().unwrap().unwrap();
+                }
+                for i in 0..8 {
+                    assert_eq!(storage.get(&format!("queued:{}", i)).await.unwrap(), Some(string("v")));
+                }
+                // With nothing in progress, writes are inline again.
+                storage.set("after", string("2")).await.unwrap();
+                assert_eq!(probe.queued_write_count(), 8);
+            });
+        }
+    }
+
+    /// While the WAL is being synced, a `write` system call to it waits for
+    /// the sync, so a write that arrives then is given to the writer thread
+    /// and never applied on the caller's own thread. It does not wait for
+    /// the guard: it is the operating system that decides how long it
+    /// takes.
+    #[tokio::test]
+    async fn writes_during_a_wal_sync_go_to_the_writer_thread() {
+        for sync_mode in [SyncMode::EverySec, SyncMode::No] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let storage = open_with(dir.path(), sync_mode);
+            let probe = storage.wal_flusher_probe();
+
+            let syncing = storage.sync_state.begin_sync();
+            storage.set("during", string("1")).await.unwrap();
+            storage.delete("during").await.unwrap();
+            storage.set("during", string("2")).await.unwrap();
+            assert_eq!(probe.queued_write_count(), 3, "{:?}", sync_mode);
+            assert_eq!(storage.get("during").await.unwrap(), Some(string("2")));
+
+            // Two syncs at once (the background one and `flush`): writes
+            // stay off the caller's thread until both are over.
+            let second = storage.sync_state.begin_sync();
+            drop(syncing);
+            storage.set("during", string("3")).await.unwrap();
+            assert_eq!(probe.queued_write_count(), 4);
+            drop(second);
+
+            storage.set("after", string("4")).await.unwrap();
+            assert_eq!(probe.queued_write_count(), 4, "{:?}: a write after the sync is inline", sync_mode);
+            storage.flush().await.unwrap();
+            storage.set("after-flush", string("5")).await.unwrap();
+            assert_eq!(probe.queued_write_count(), 4);
+        }
+    }
+
+    /// The sync waits for a write that is being applied inline, so the two
+    /// never overlap on an async worker thread.
+    #[test]
+    fn a_wal_sync_waits_for_the_inline_write_in_progress() {
+        let state = Arc::new(SyncState::default());
+        state.inline_write.store(true, Ordering::SeqCst);
+        let (started, has_started) = mpsc::channel();
+        let syncer = {
+            let state = state.clone();
+            std::thread::spawn(move || {
+                started.send(()).unwrap();
+                let guard = state.begin_sync();
+                assert!(!state.inline_write.load(Ordering::SeqCst), "the sync began during an inline write");
+                drop(guard);
+            })
+        };
+        has_started.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!syncer.is_finished(), "the sync did not wait for the inline write");
+        assert_eq!(state.syncing.load(Ordering::SeqCst), 1, "new writes are already kept off the caller's thread");
+        state.inline_write.store(false, Ordering::SeqCst);
+        syncer.join().unwrap();
+        assert_eq!(state.syncing.load(Ordering::SeqCst), 0);
+    }
+
+    /// The writer thread holds a reference to the database; dropping the
+    /// storage joins it, so the directory can be opened again at once, and
+    /// what it wrote is there. `always` has no writer thread.
+    #[tokio::test]
+    async fn the_writer_thread_ends_with_the_storage() {
+        for sync_mode in [SyncMode::EverySec, SyncMode::No, SyncMode::Always] {
+            let dir = tempfile::TempDir::new().unwrap();
+            for round in 0..5 {
+                let storage = open_with(dir.path(), sync_mode);
+                assert_eq!(storage._writer.is_some(), sync_mode != SyncMode::Always);
+                if round > 0 {
+                    assert_eq!(storage.get("k").await.unwrap(), Some(string(&(round - 1).to_string())), "{:?}", sync_mode);
+                }
+                let syncing = storage.sync_state.begin_sync();
+                storage.set("k", string(&round.to_string())).await.unwrap();
+                drop(syncing);
+                drop(storage);
+            }
         }
     }
 }

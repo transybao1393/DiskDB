@@ -1,7 +1,10 @@
 use crate::auth::{ConnectionAuth, Password};
 use crate::commands::CommandExecutor;
 use crate::config::ConnectionLimits;
-use crate::connection::{close_after_error, parse_line, CloseOrder, resp_limits, resp_protocol_error, Incoming, RequestReader};
+use crate::connection::{
+    close_after_error, line_limit, parse_line, read_ahead_limit, resp_limits, resp_protocol_error, write_all_reading,
+    CloseOrder, Incoming, Prefetch, RequestReader,
+};
 use crate::error::{Result, DiskDBError};
 use crate::network::buffer_pool::{BufferPool, GLOBAL_BUFFER_POOL};
 use crate::protocol::Request;
@@ -13,7 +16,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_native_tls::TlsStream;
@@ -177,7 +180,7 @@ impl OptimizedConnection {
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
     {
-        let mut reader = BufReader::with_capacity(64 * 1024, reader);
+        let mut reader = BufReader::with_capacity(64 * 1024, Prefetch::new(reader));
         let mut pipeline: Vec<Queued> = Vec::with_capacity(MAX_PIPELINE_DEPTH);
         let mut response_buffer = buffer_pool.get(4096).await;
         let mut requests = RequestReader::new();
@@ -212,7 +215,7 @@ impl OptimizedConnection {
                     // the rest of the over-long line is unread.
                     pipeline.push(Queued::Line(Err(DiskDBError::Protocol(format!(
                         "line exceeds {} bytes",
-                        limits.max_line_bytes
+                        line_limit(&limits, authenticated)
                     )))));
                     rejected = true;
                     break;
@@ -251,6 +254,8 @@ impl OptimizedConnection {
                     &mut auth,
                     response_buffer.as_mut(),
                     &mut writer,
+                    reader.get_mut(),
+                    &limits,
                 )
                 .await?;
                 if close {
@@ -267,11 +272,19 @@ impl OptimizedConnection {
             };
         }
 
-        // Answer anything still queued (e.g. a final line without a newline).
+        // Answer anything still queued (e.g. the report of an over-long line).
         if !pipeline.is_empty() {
             let close =
-                Self::process_pipeline(&mut pipeline, executor, &mut auth, response_buffer.as_mut(), &mut writer)
-                    .await?;
+                Self::process_pipeline(
+                    &mut pipeline,
+                    executor,
+                    &mut auth,
+                    response_buffer.as_mut(),
+                    &mut writer,
+                    reader.get_mut(),
+                    &limits,
+                )
+                .await?;
             rejected |= close;
         }
 
@@ -287,15 +300,24 @@ impl OptimizedConnection {
     /// Returns `true` when the connection must be closed: a request was
     /// `QUIT` or exhausted the failed `AUTH` attempts. The requests queued
     /// behind it are dropped without being executed or answered.
-    async fn process_pipeline<W>(
+    ///
+    /// While the replies wait for room in the socket, input is taken in
+    /// from `input` (see [`Prefetch`]), so that a client that is still
+    /// sending its pipeline is not left waiting for a server that waits for
+    /// it.
+    #[allow(clippy::too_many_arguments)]
+    async fn process_pipeline<W, R>(
         pipeline: &mut Vec<Queued>,
         executor: &CommandExecutor,
         auth: &mut ConnectionAuth,
         response_buffer: &mut BytesMut,
         writer: &mut W,
+        input: &mut Prefetch<R>,
+        limits: &ConnectionLimits,
     ) -> Result<bool>
     where
         W: AsyncWrite + Unpin,
+        R: AsyncRead + Unpin,
     {
         response_buffer.clear();
         let mut count = 0;
@@ -332,7 +354,8 @@ impl OptimizedConnection {
         pipeline.clear();
 
         // Write all replies at once, with a timeout.
-        match timeout(WRITE_TIMEOUT, writer.write_all(response_buffer)).await {
+        let read_ahead = read_ahead_limit(limits, auth.is_authenticated());
+        match timeout(WRITE_TIMEOUT, write_all_reading(writer, response_buffer, input, read_ahead)).await {
             Ok(Ok(_)) => {
                 trace!("Sent {} responses in batch", count);
                 Ok(close)

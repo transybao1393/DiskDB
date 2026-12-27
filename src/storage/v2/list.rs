@@ -286,6 +286,81 @@ impl V2Engine {
         Ok(changes.into_outcome(reply))
     }
 
+    /// `LPOP key count` and `RPOP key count`: up to `count` items from one
+    /// end, in the order they are popped (`RPOP`: the last item first), as
+    /// an array; nil if there is no list. A count of 0 pops nothing and
+    /// replies with an empty array. A list that becomes empty is deleted.
+    pub(super) fn pop_many(&self, key: &str, end: End, count: usize, now: u64) -> Result<Outcome> {
+        let record = self.read(key)?;
+        let state = State::of(key, record.as_deref(), now)?;
+        let (stored, stale) = state.stored_for_write::<ListBody>(key, ValueType::List)?;
+        let existing = match stored {
+            None => return Ok(write_outcome(key, stale, Response::Null, Change::None)),
+            Some(Stored::PerElement { body, expiry_ms }) => return self.pop_elements(key, body, expiry_ms, end, count),
+            Some(Stored::Inline(existing)) => existing,
+        };
+        let items = inline::decode_list(existing.body).map_err(|e| keys::corrupt(key, e))?;
+        let take = count.min(items.len());
+        let popped: Vec<&[u8]> = match end {
+            End::Head => items[..take].to_vec(),
+            End::Tail => items[items.len() - take..].iter().rev().copied().collect(),
+        };
+        let reply = Response::Array(popped.iter().map(|item| bulk(key, item)).collect::<Result<Vec<Response>>>()?);
+        if take == 0 {
+            return Ok(Outcome::reply(reply));
+        }
+        if take == items.len() {
+            return Ok(write_outcome(key, stale, reply, Change::Delete));
+        }
+        let entries = &existing.body[varint_len(items.len() as u64)..];
+        let popped_len: usize = popped.iter().map(|item| bstr_len(item.len())).sum();
+        let (rest, rest_items) = match end {
+            End::Head => (&entries[popped_len..], &items[take..]),
+            End::Tail => (&entries[..entries.len() - popped_len], &items[..items.len() - take]),
+        };
+        let record = list_record(existing.expiry_ms, rest_items.len(), &[rest]);
+        let mut changes = Changes::new();
+        self.store_list(&mut changes, key, existing.expiry_ms, &record, rest_items.len(), &mut rest_items.iter().copied())?;
+        Ok(changes.into_outcome(reply))
+    }
+
+    /// [`V2Engine::pop_many`] on a per-element list: one point read per
+    /// item popped, then those records deleted and the header moved, or,
+    /// when nothing is left, the header and the directory record deleted.
+    fn pop_elements(&self, key: &str, mut body: ListBody, expiry_ms: Option<u64>, end: End, count: usize) -> Result<Outcome> {
+        let len = list_len(key, &body)?;
+        let take = len.min(count as u64);
+        // The length is a hint for the allocation only.
+        let mut reply = Vec::with_capacity(take.min(1 << 16) as usize);
+        if take == 0 {
+            return Ok(Outcome::reply(Response::Array(reply)));
+        }
+        let mut changes = Changes::new();
+        for index in 0..take {
+            // `take <= tail - head`, so no position leaves `head..tail`.
+            let position = match end {
+                End::Head => body.head + index,
+                End::Tail => body.tail - 1 - index,
+            };
+            let suffix = position.to_be_bytes();
+            match self.element(body.cid, PART_MAIN, &suffix)? {
+                Some(item) => reply.push(bulk(key, &item)?),
+                None => return Err(missing_item(key)),
+            }
+            changes.delete_end_element(body.cid, PART_MAIN, &suffix);
+        }
+        match end {
+            End::Head => body.head += take,
+            End::Tail => body.tail -= take,
+        }
+        if body.head >= body.tail {
+            changes.end_collection(key);
+        } else {
+            changes.put_header(key, &list_header(expiry_ms, body));
+        }
+        Ok(changes.into_outcome(Response::Array(reply)))
+    }
+
     /// The items `start..=stop` of the list at `key` as one snapshot of the
     /// database holds it: the header and the item records are read through
     /// the same snapshot, so the window is that of one moment even while

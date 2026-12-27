@@ -180,8 +180,15 @@ fn size(rng: &mut Rng) -> usize {
     }
 }
 
-fn fields(rng: &mut Rng) -> HashMap<String, String> {
-    (0..rng.below(4)).map(|_| (token(rng), token(rng))).collect()
+/// The fields of a stream entry: in no particular order, and now and then
+/// one of them a second time.
+fn fields(rng: &mut Rng) -> Vec<(String, String)> {
+    let mut fields: Vec<(String, String)> = (0..rng.below(4)).map(|_| (token(rng), token(rng))).collect();
+    if !fields.is_empty() && rng.chance(1, 3) {
+        let repeated = fields[0].0.clone();
+        fields.push((repeated, token(rng)));
+    }
+    fields
 }
 
 fn value(rng: &mut Rng) -> DataType {
@@ -271,7 +278,7 @@ enum Canon {
     Hash(BTreeMap<String, String>),
     ZSet(BTreeMap<String, u64>),
     Json(serde_json::Value),
-    Stream(Vec<(String, BTreeMap<String, String>)>),
+    Stream(Vec<(String, Vec<(String, String)>)>),
 }
 
 fn canon(value: &DataType) -> Canon {
@@ -283,7 +290,7 @@ fn canon(value: &DataType) -> Canon {
         DataType::SortedSet(members) => Canon::ZSet(members.iter().map(|(m, s)| (m.clone(), s.to_bits())).collect()),
         DataType::Json(json) => Canon::Json(json.clone()),
         DataType::Stream(entries) => Canon::Stream(
-            entries.iter().map(|e| (e.id.clone(), e.fields.iter().map(|(f, v)| (f.clone(), v.clone())).collect())).collect(),
+            entries.iter().map(|e| (e.id.clone(), e.fields.clone())).collect(),
         ),
     }
 }
@@ -409,7 +416,7 @@ fn rebuilt(value_type: ValueType, elements: &[Owned]) -> DataType {
 }
 
 /// Feed `value` to `sink` as a reader would, in a fixed order (members and
-/// fields ascending).
+/// hash fields ascending; the fields of a stream entry as they are).
 fn feed(sink: &mut dyn ExportSink, key: &[u8], value: &DataType) -> Result<()> {
     let strict = |entries: &[StreamEntry]| {
         let mut last = None;
@@ -456,8 +463,7 @@ fn feed(sink: &mut dyn ExportSink, key: &[u8], value: &DataType) -> Result<()> {
         }
         DataType::Stream(entries) => {
             for entry in entries {
-                let fields: BTreeMap<&[u8], &[u8]> = entry.fields.iter().map(|(f, v)| (f.as_bytes(), v.as_bytes())).collect();
-                let fields: Vec<(&[u8], &[u8])> = fields.into_iter().collect();
+                let fields: Vec<(&[u8], &[u8])> = entry.fields.iter().map(|(f, v)| (f.as_bytes(), v.as_bytes())).collect();
                 sink.element(&Element::StreamEntry { id: entry.id.as_bytes(), fields: &fields })?;
             }
         }
@@ -522,7 +528,10 @@ fn the_digest_reproduces_the_specified_vectors() {
     assert_eq!(record, hex("45 01 7a 05 00 01 6d 7f ff ff ff ff ff ff ff"));
     let unsorted: Vec<(&[u8], &[u8])> = vec![(b"b", b"2"), (b"a", b"1")];
     digest::element_record(&mut record, b"s", ValueType::Stream, 1, &Element::StreamEntry { id: b"5-0", fields: &unsorted });
-    assert_eq!(record, hex("45 01 73 07 01 03 35 2d 30 02 01 61 01 31 01 62 01 32"), "fields are sorted");
+    assert_eq!(record, hex("45 01 73 07 01 03 35 2d 30 02 01 62 01 32 01 61 01 31"), "fields are in stored order");
+    let repeated: Vec<(&[u8], &[u8])> = vec![(b"a", b"1"), (b"a", b"1")];
+    digest::element_record(&mut record, b"s", ValueType::Stream, 0, &Element::StreamEntry { id: b"5-0", fields: &repeated });
+    assert_eq!(record, hex("45 01 73 07 00 03 35 2d 30 02 01 61 01 31 01 61 01 31"), "a repeated field is there twice");
 }
 
 fn digest_of_value(value: &DataType) -> MigrationDigest {
@@ -586,13 +595,16 @@ fn the_digest_depends_on_order_exactly_where_the_data_does() {
     let stream_moved =
         [Element::StreamEntry { id: b"1-0", fields: &no_fields }, Element::StreamEntry { id: b"2-0", fields: &one_field }];
     assert_ne!(digest_in_order(ValueType::Stream, &stream), digest_in_order(ValueType::Stream, &stream_moved));
-    // The fields of one entry are unordered.
+    // The fields of one entry are a sequence: their order is content,
+    // and so is a field that is there twice.
     let two: [(&[u8], &[u8]); 2] = [(a, b), (c, a)];
     let two_reordered: [(&[u8], &[u8]); 2] = [(c, a), (a, b)];
-    assert_eq!(
-        digest_in_order(ValueType::Stream, &[Element::StreamEntry { id: b"1-0", fields: &two }]),
-        digest_in_order(ValueType::Stream, &[Element::StreamEntry { id: b"1-0", fields: &two_reordered }])
-    );
+    let two_and_a_repeat: [(&[u8], &[u8]); 3] = [(a, b), (c, a), (a, b)];
+    let digest_of_fields =
+        |fields: &[(&[u8], &[u8])]| digest_in_order(ValueType::Stream, &[Element::StreamEntry { id: b"1-0", fields }]);
+    assert_ne!(digest_of_fields(&two), digest_of_fields(&two_reordered));
+    assert_ne!(digest_of_fields(&two), digest_of_fields(&two_and_a_repeat));
+    assert_eq!(digest_of_fields(&two), digest_of_fields(&[(a, b), (c, a)]));
 
     // Everything else that is content changes it: the type, the key, an
     // expiry, an empty collection against no key at all, where a boundary
@@ -808,15 +820,15 @@ fn the_format1_writer_writes_what_bincode_reads() {
         DataType::Json(serde_json::json!({"a": [1, null, "x"], "b": {"c": 2.5}})),
         DataType::Stream(vec![]),
         DataType::Stream(vec![
-            StreamEntry { id: "5-0".to_string(), timestamp: UNIX_EPOCH + Duration::from_millis(5), fields: HashMap::new() },
+            StreamEntry { id: "5-0".to_string(), timestamp: UNIX_EPOCH + Duration::from_millis(5), fields: Vec::new() },
             StreamEntry {
                 id: "1700000000123-7".to_string(),
                 timestamp: UNIX_EPOCH + Duration::from_millis(1_700_000_000_123),
                 fields: [("temp".to_string(), "21".to_string())].into_iter().collect(),
             },
             // Not canonical: its time is the epoch.
-            StreamEntry { id: "abc".to_string(), timestamp: UNIX_EPOCH, fields: HashMap::new() },
-            StreamEntry { id: "007-1".to_string(), timestamp: UNIX_EPOCH, fields: HashMap::new() },
+            StreamEntry { id: "abc".to_string(), timestamp: UNIX_EPOCH, fields: Vec::new() },
+            StreamEntry { id: "007-1".to_string(), timestamp: UNIX_EPOCH, fields: Vec::new() },
         ]),
     ];
     for value in &exact {
@@ -1407,37 +1419,11 @@ fn describe(client: &mut Client, key: &str, value: &DataType) -> Vec<(String, Re
         }
         DataType::Stream(entries) => {
             add("XLEN", client.call(&[b"XLEN", k]));
-            // The reply is flat: ID, fields and values, ID, ... The number
-            // of fields of each entry is the same on both sides, so the
-            // reply is cut up by the IDs' field counts and each entry's
-            // fields are sorted.
-            let cut = |reply: Reply| match reply {
-                Reply::Array(items) => {
-                    let mut by_id: HashMap<&str, Vec<usize>> = HashMap::new();
-                    for entry in entries {
-                        by_id.entry(entry.id.as_str()).or_default().push(entry.fields.len());
-                    }
-                    let mut out = Vec::new();
-                    let mut at = 0;
-                    while at < items.len() {
-                        let id = bulk(&items[at]);
-                        let id_text = String::from_utf8(id).unwrap();
-                        // Entries that share an ID come out in stored order.
-                        let counts = by_id.get_mut(id_text.as_str()).unwrap_or_else(|| panic!("unknown ID {:?}", id_text));
-                        let count = counts.remove(0);
-                        let mut pairs: Vec<Vec<Reply>> =
-                            items[at + 1..at + 1 + 2 * count].chunks(2).map(|pair| pair.to_vec()).collect();
-                        pairs.sort_by_key(|pair| pair.iter().map(bulk).collect::<Vec<_>>());
-                        out.push(items[at].clone());
-                        out.extend(pairs.into_iter().flatten());
-                        at += 1 + 2 * count;
-                    }
-                    Reply::Array(out)
-                }
-                other => other,
-            };
-            add("XRANGE - +", cut(client.call(&[b"XRANGE", k, b"-", b"+"])));
-            add("XRANGE 2 +", cut(client.call(&[b"XRANGE", k, b"2", b"+"])));
+            // The replies are compared as they are: the fields of an entry
+            // come out in stored order in both formats.
+            let _ = entries;
+            add("XRANGE - +", client.call(&[b"XRANGE", k, b"-", b"+"]));
+            add("XRANGE 2 +", client.call(&[b"XRANGE", k, b"2", b"+"]));
         }
     }
     replies

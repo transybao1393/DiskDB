@@ -2,6 +2,60 @@ use crate::auth::Password;
 use crate::error::{DiskDBError, Result};
 use std::fmt;
 
+/// Parse a decimal integer by the rule Redis applies to command arguments
+/// and to the stored value of a counter: an optional `-`, then digits with
+/// no leading zero, the whole of the text, and a value that fits in 64
+/// bits. `0` is the only number that starts with `0`; `-0`, `+1`, `01`, the
+/// empty string and anything with a space are not integers.
+pub fn parse_integer(text: &str) -> Option<i64> {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    let canonical = match digits.as_bytes() {
+        [b'0'] => digits.len() == text.len(),
+        [b'1'..=b'9', rest @ ..] => rest.iter().all(u8::is_ascii_digit),
+        _ => false,
+    };
+    if !canonical {
+        return None;
+    }
+    // What is left is what `i64::from_str` reads; it refuses a value out
+    // of range.
+    text.parse().ok()
+}
+
+/// Parse a sorted-set score as `ZADD` takes it.
+///
+/// `Ok(None)` if the text is not a number at all. `Err` with
+/// [`NOT_A_FLOAT`](crate::data_types::NOT_A_FLOAT) if it is a NaN, or a
+/// number too large or too small for a double (`1e400`, `1e-400`), which
+/// Redis refuses the same way: only a literal infinity (`inf`, `+inf`,
+/// `-inf`, `infinity` in any case) is infinite, and only a literal zero is
+/// zero.
+pub fn parse_score(text: &str) -> std::result::Result<Option<f64>, DiskDBError> {
+    let Ok(score) = text.parse::<f64>() else {
+        return Ok(None);
+    };
+    let not_a_float = || DiskDBError::Command(crate::data_types::NOT_A_FLOAT.to_string());
+    if score.is_nan() {
+        return Err(not_a_float());
+    }
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    if score.is_infinite() && !(unsigned.eq_ignore_ascii_case("inf") || unsigned.eq_ignore_ascii_case("infinity")) {
+        return Err(not_a_float());
+    }
+    if score == 0.0 {
+        // The digits before the exponent decide whether zero was written.
+        let mantissa = unsigned.split(['e', 'E']).next().unwrap_or(unsigned);
+        if mantissa.bytes().any(|byte| (b'1'..=b'9').contains(&byte)) {
+            return Err(not_a_float());
+        }
+    }
+    Ok(Some(score))
+}
+
+/// The text of the error for a `COUNT` of `LPOP` or `RPOP` that is not a
+/// non-negative integer, as Redis words it.
+pub const POP_COUNT_OUT_OF_RANGE: &str = "ERR value is out of range, must be positive";
+
 #[derive(Debug, Clone)]
 pub enum Request {
     // String operations
@@ -16,8 +70,13 @@ pub enum Request {
     // List operations
     LPush { key: String, values: Vec<String> },
     RPush { key: String, values: Vec<String> },
-    LPop { key: String },
-    RPop { key: String },
+    /// `LPOP key [count]`. Without `count`: the head of the list, or nil.
+    /// With it: an array of up to `count` items from the head (empty for a
+    /// count of 0), or nil if the key does not exist.
+    LPop { key: String, count: Option<usize> },
+    /// `RPOP key [count]`: like `LPOP`, from the tail; the items come in
+    /// the order they are popped, the last item of the list first.
+    RPop { key: String, count: Option<usize> },
     LRange { key: String, start: i64, stop: i64 },
     LLen { key: String },
     
@@ -134,6 +193,21 @@ impl Response {
     }
 }
 
+/// The count of `LPOP key count` or `RPOP key count`: an integer that is
+/// not negative.
+pub(crate) fn parse_pop_count(text: &str) -> Result<usize> {
+    parse_integer(text)
+        .and_then(|count| usize::try_from(count).ok())
+        .ok_or_else(|| DiskDBError::Command(POP_COUNT_OUT_OF_RANGE.to_string()))
+}
+
+/// The `COUNT` of `XRANGE`: an integer. As in Redis, a negative count is a
+/// count of 0, and the reply is then empty.
+pub(crate) fn parse_range_count(text: &str) -> Result<usize> {
+    let count = parse_integer(text).ok_or_else(|| DiskDBError::Protocol("Invalid count".to_string()))?;
+    Ok(usize::try_from(count.max(0)).unwrap_or(usize::MAX))
+}
+
 impl Request {
     /// The request as an argument vector, command name first, as a RESP
     /// client sends it. Contains the password of an `AUTH` or `HELLO`
@@ -176,8 +250,10 @@ impl Request {
             Request::Append { key, value } => with(&["APPEND", key, value], &[]),
             Request::LPush { key, values } => with(&["LPUSH", key], values),
             Request::RPush { key, values } => with(&["RPUSH", key], values),
-            Request::LPop { key } => with(&["LPOP", key], &[]),
-            Request::RPop { key } => with(&["RPOP", key], &[]),
+            Request::LPop { key, count: None } => with(&["LPOP", key], &[]),
+            Request::RPop { key, count: None } => with(&["RPOP", key], &[]),
+            Request::LPop { key, count: Some(count) } => with(&["LPOP", key, &count.to_string()], &[]),
+            Request::RPop { key, count: Some(count) } => with(&["RPOP", key, &count.to_string()], &[]),
             Request::LRange { key, start, stop } => {
                 with(&["LRANGE", key, &start.to_string(), &stop.to_string()], &[])
             }
@@ -381,16 +457,16 @@ impl Request {
                 if parts.len() != 3 {
                     return Err(DiskDBError::Protocol("INCRBY requires exactly two arguments".to_string()));
                 }
-                let delta = parts[2].parse::<i64>()
-                    .map_err(|_| DiskDBError::Protocol("Invalid integer".to_string()))?;
+                let delta = parse_integer(&parts[2])
+                    .ok_or_else(|| DiskDBError::Protocol("Invalid integer".to_string()))?;
                 Ok(Request::IncrBy { key: take(&mut parts, 1), delta })
             }
             "DECRBY" => {
                 if parts.len() != 3 {
                     return Err(DiskDBError::Protocol("DECRBY requires exactly two arguments".to_string()));
                 }
-                let delta = parts[2].parse::<i64>()
-                    .map_err(|_| DiskDBError::Protocol("Invalid integer".to_string()))?;
+                let delta = parse_integer(&parts[2])
+                    .ok_or_else(|| DiskDBError::Protocol("Invalid integer".to_string()))?;
                 Ok(Request::DecrBy { key: take(&mut parts, 1), delta })
             }
             "APPEND" => {
@@ -420,26 +496,25 @@ impl Request {
                     values: parts.drain(2..).collect(),
                 })
             }
-            "LPOP" => {
-                if parts.len() != 2 {
-                    return Err(DiskDBError::Protocol("LPOP requires exactly one argument".to_string()));
+            name @ ("LPOP" | "RPOP") => {
+                if parts.len() != 2 && parts.len() != 3 {
+                    return Err(DiskDBError::Protocol(format!("{} requires a key and an optional count", name)));
                 }
-                Ok(Request::LPop { key: take(&mut parts, 1) })
-            }
-            "RPOP" => {
-                if parts.len() != 2 {
-                    return Err(DiskDBError::Protocol("RPOP requires exactly one argument".to_string()));
-                }
-                Ok(Request::RPop { key: take(&mut parts, 1) })
+                let count = match parts.get(2) {
+                    None => None,
+                    Some(count) => Some(parse_pop_count(count)?),
+                };
+                let key = take(&mut parts, 1);
+                Ok(if name == "LPOP" { Request::LPop { key, count } } else { Request::RPop { key, count } })
             }
             "LRANGE" => {
                 if parts.len() != 4 {
                     return Err(DiskDBError::Protocol("LRANGE requires exactly three arguments".to_string()));
                 }
-                let start = parts[2].parse::<i64>()
-                    .map_err(|_| DiskDBError::Protocol("Invalid start index".to_string()))?;
-                let stop = parts[3].parse::<i64>()
-                    .map_err(|_| DiskDBError::Protocol("Invalid stop index".to_string()))?;
+                let start = parse_integer(&parts[2])
+                    .ok_or_else(|| DiskDBError::Protocol("Invalid start index".to_string()))?;
+                let stop = parse_integer(&parts[3])
+                    .ok_or_else(|| DiskDBError::Protocol("Invalid stop index".to_string()))?;
                 Ok(Request::LRange { 
                     key: take(&mut parts, 1), 
                     start, 
@@ -546,11 +621,8 @@ impl Request {
                 }
                 let mut members = Vec::new();
                 for i in (2..parts.len()).step_by(2) {
-                    let score = parts[i].parse::<f64>()
-                        .map_err(|_| DiskDBError::Protocol("Invalid score".to_string()))?;
-                    if score.is_nan() {
-                        return Err(DiskDBError::Command(crate::data_types::NOT_A_FLOAT.to_string()));
-                    }
+                    let score = parse_score(&parts[i])?
+                        .ok_or_else(|| DiskDBError::Protocol("Invalid score".to_string()))?;
                     let member = take(&mut parts, i + 1);
                     members.push((score, member));
                 }
@@ -572,10 +644,10 @@ impl Request {
                 if parts.len() < 4 || parts.len() > 5 {
                     return Err(DiskDBError::Protocol("ZRANGE requires 3-4 arguments".to_string()));
                 }
-                let start = parts[2].parse::<i64>()
-                    .map_err(|_| DiskDBError::Protocol("Invalid start index".to_string()))?;
-                let stop = parts[3].parse::<i64>()
-                    .map_err(|_| DiskDBError::Protocol("Invalid stop index".to_string()))?;
+                let start = parse_integer(&parts[2])
+                    .ok_or_else(|| DiskDBError::Protocol("Invalid start index".to_string()))?;
+                let stop = parse_integer(&parts[3])
+                    .ok_or_else(|| DiskDBError::Protocol("Invalid stop index".to_string()))?;
                 let with_scores = match parts.get(4) {
                     None => false,
                     Some(opt) if opt.eq_ignore_ascii_case("WITHSCORES") => true,
@@ -621,8 +693,9 @@ impl Request {
                     let Some(value) = parts.get(next + 1) else {
                         return Err(DiskDBError::Protocol(format!("{} COUNT requires a number", name)));
                     };
-                    count = Some(value.parse::<usize>()
-                        .map_err(|_| DiskDBError::Protocol(scan::INVALID_COUNT.to_string()))?);
+                    count = Some(parse_integer(value)
+                        .and_then(|count| usize::try_from(count).ok())
+                        .ok_or_else(|| DiskDBError::Protocol(scan::INVALID_COUNT.to_string()))?);
                     next += 2;
                 }
                 scan::arguments(&parts[2], count).map_err(|message| DiskDBError::Protocol(message.to_string()))?;
@@ -688,8 +761,7 @@ impl Request {
                 let count = match parts.len() {
                     4 => None,
                     6 if parts[4].eq_ignore_ascii_case("COUNT") => {
-                        Some(parts[5].parse::<usize>()
-                            .map_err(|_| DiskDBError::Protocol("Invalid count".to_string()))?)
+                        Some(parse_range_count(&parts[5])?)
                     }
                     _ => return Err(DiskDBError::Protocol("XRANGE requires key, start, end and an optional COUNT n".to_string())),
                 };
@@ -767,7 +839,7 @@ impl Request {
             "HELLO" => {
                 let version = match parts.get(1) {
                     None => None,
-                    Some(version) => Some(version.parse::<i64>().map_err(|_| {
+                    Some(version) => Some(parse_integer(version).ok_or_else(|| {
                         DiskDBError::Protocol("HELLO protocol version is not an integer".to_string())
                     })?),
                 };
@@ -791,8 +863,8 @@ impl Request {
                 if parts.len() != 2 {
                     return Err(DiskDBError::Protocol("SELECT requires exactly one argument".to_string()));
                 }
-                let db = parts[1].parse::<i64>()
-                    .map_err(|_| DiskDBError::Protocol("Invalid DB index".to_string()))?;
+                let db = parse_integer(&parts[1])
+                    .ok_or_else(|| DiskDBError::Protocol("Invalid DB index".to_string()))?;
                 Ok(Request::Select { db })
             }
             "CLIENT" => {

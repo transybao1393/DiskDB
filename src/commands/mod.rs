@@ -7,6 +7,7 @@ use crate::storage::engine::EngineContext;
 use crate::storage::Storage;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -27,6 +28,25 @@ pub struct CommandExecutor {
     locks: Vec<Mutex<()>>,
     /// The time source for time-dependent commands (`XADD key *`).
     clock: Arc<dyn Clock>,
+    /// Number of commands being executed. See [`crate::watch`].
+    executing: Arc<AtomicUsize>,
+}
+
+/// Counts a command as executing until dropped, so that a cancelled command
+/// is counted out as well.
+struct Executing<'a>(&'a AtomicUsize);
+
+impl<'a> Executing<'a> {
+    fn new(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(count)
+    }
+}
+
+impl Drop for Executing<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl CommandExecutor {
@@ -43,7 +63,14 @@ impl CommandExecutor {
             storage,
             locks: (0..LOCK_STRIPES).map(|_| Mutex::new(())).collect(),
             clock,
+            executing: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// The number of commands this executor is executing, for the server's
+    /// [`RuntimeWatch`](crate::watch::RuntimeWatch).
+    pub(crate) fn executing(&self) -> Arc<AtomicUsize> {
+        self.executing.clone()
     }
 
     /// The storage this executor reads and writes.
@@ -68,8 +95,8 @@ impl CommandExecutor {
             | Request::Append { key, .. }
             | Request::LPush { key, .. }
             | Request::RPush { key, .. }
-            | Request::LPop { key }
-            | Request::RPop { key }
+            | Request::LPop { key, .. }
+            | Request::RPop { key, .. }
             | Request::SAdd { key, .. }
             | Request::SRem { key, .. }
             | Request::HSet { key, .. }
@@ -88,7 +115,9 @@ impl CommandExecutor {
     /// before any key is looked at and before a storage format's own engine
     /// sees the request, so every engine gets requests that passed them:
     ///
-    /// - `ZADD`: no score is NaN.
+    /// - `ZADD`: no score is NaN, and a score of `-0` is `0`: the two are
+    ///   the same number, and a sorted set must not order one before the
+    ///   other or print the sign.
     /// - `XADD`: the ID is `*`, `<ms>-*`, `<ms>` or `<ms>-<seq>`, and not `0-0`.
     /// - `XRANGE`: both bounds are `-`, `+`, `<ms>` or `<ms>-<seq>`.
     /// - `HSCAN`, `SSCAN`, `ZSCAN`: the cursor is one, and `COUNT` is in
@@ -99,8 +128,15 @@ impl CommandExecutor {
     /// Returns the request to run, or the error reply.
     fn checked(mut request: Request) -> std::result::Result<Request, Response> {
         match &mut request {
-            Request::ZAdd { members, .. } if members.iter().any(|(score, _)| score.is_nan()) => {
-                return Err(Response::Error(NOT_A_FLOAT.to_string()));
+            Request::ZAdd { members, .. } => {
+                if members.iter().any(|(score, _)| score.is_nan()) {
+                    return Err(Response::Error(NOT_A_FLOAT.to_string()));
+                }
+                for (score, _) in members.iter_mut() {
+                    if *score == 0.0 {
+                        *score = 0.0;
+                    }
+                }
             }
             Request::XAdd { id, .. } => {
                 XAddId::parse(id).map_err(Response::Error)?;
@@ -125,6 +161,7 @@ impl CommandExecutor {
     }
 
     pub async fn execute(&self, request: Request) -> Result<Response> {
+        let _executing = Executing::new(&self.executing);
         let request = match Self::checked(request) {
             Ok(request) => request,
             Err(reply) => return Ok(reply),
@@ -213,40 +250,8 @@ impl CommandExecutor {
                 self.storage.set(&key, data).await?;
                 Ok(Response::Integer(count as i64))
             }
-            Request::LPop { key } => {
-                match self.storage.get(&key).await? {
-                    Some(mut data) => match data.lpop() {
-                        Ok(Some(value)) => {
-                            if data.as_list().map(|l| l.is_empty()).unwrap_or(false) {
-                                self.storage.delete(&key).await?;
-                            } else {
-                                self.storage.set(&key, data).await?;
-                            }
-                            Ok(Response::String(Some(value)))
-                        }
-                        Ok(None) => Ok(Response::Null),
-                        Err(e) => Ok(Response::Error(e)),
-                    },
-                    None => Ok(Response::Null),
-                }
-            }
-            Request::RPop { key } => {
-                match self.storage.get(&key).await? {
-                    Some(mut data) => match data.rpop() {
-                        Ok(Some(value)) => {
-                            if data.as_list().map(|l| l.is_empty()).unwrap_or(false) {
-                                self.storage.delete(&key).await?;
-                            } else {
-                                self.storage.set(&key, data).await?;
-                            }
-                            Ok(Response::String(Some(value)))
-                        }
-                        Ok(None) => Ok(Response::Null),
-                        Err(e) => Ok(Response::Error(e)),
-                    },
-                    None => Ok(Response::Null),
-                }
-            }
+            Request::LPop { key, count } => self.pop_format1(&key, count, true).await,
+            Request::RPop { key, count } => self.pop_format1(&key, count, false).await,
             Request::LRange { key, start, stop } => {
                 match self.storage.get(&key).await? {
                     Some(data) => match data.lrange(start, stop) {
@@ -473,8 +478,7 @@ impl CommandExecutor {
             // Stream operations
             Request::XAdd { key, id, fields } => {
                 let mut data = self.storage.get_or_create_stream(&key).await?;
-                let fields_map: std::collections::HashMap<String, String> = fields.into_iter().collect();
-                match data.xadd_at(Some(id), fields_map, self.clock.now_ms()) {
+                match data.xadd_at(Some(id), fields, self.clock.now_ms()) {
                     Ok(entry_id) => {
                         self.storage.set(&key, data).await?;
                         Ok(Response::String(Some(entry_id)))
@@ -641,6 +645,39 @@ impl CommandExecutor {
             }
         }
         Ok(scan::reply(next, reply))
+    }
+
+    /// `LPOP` and `RPOP` on a format-1 database. Without `count` the reply
+    /// is the item or nil; with it, an array of up to `count` items in the
+    /// order they are popped, or nil if the key does not exist. A list
+    /// that becomes empty is deleted.
+    async fn pop_format1(&self, key: &str, count: Option<usize>, from_head: bool) -> Result<Response> {
+        let mut data = match self.storage.get(key).await? {
+            Some(data) => data,
+            None => return Ok(Response::Null),
+        };
+        let DataType::List(list) = &mut data else {
+            return Ok(Response::Error(WRONGTYPE.to_string()));
+        };
+        let take = count.unwrap_or(1).min(list.len());
+        let mut popped: Vec<String> = if from_head {
+            list.drain(..take).collect()
+        } else {
+            let mut tail = list.split_off(list.len() - take);
+            tail.reverse();
+            tail
+        };
+        if !popped.is_empty() {
+            if list.is_empty() {
+                self.storage.delete(key).await?;
+            } else {
+                self.storage.set(key, data).await?;
+            }
+        }
+        Ok(match count {
+            None => popped.pop().map_or(Response::Null, |item| Response::String(Some(item))),
+            Some(_) => Response::Array(popped.into_iter().map(|item| Response::String(Some(item))).collect()),
+        })
     }
 
     async fn execute_incr(&self, key: &str, delta: i64) -> Result<Response> {

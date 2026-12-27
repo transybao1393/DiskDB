@@ -70,9 +70,9 @@ impl V2Engine {
         let (existing, stale) = state.typed_for_write(key, ValueType::String)?;
         let (value, expiry_ms) = match existing {
             Some(existing) => {
-                let current: i64 = text(key, existing.body)?
-                    .parse()
-                    .map_err(|_| DiskDBError::Command(NOT_AN_INTEGER.to_string()))?;
+                // The Redis rule: `+12`, `012` and `-0` are text, not integers.
+                let current: i64 = crate::protocol::parse_integer(&text(key, existing.body)?)
+                    .ok_or_else(|| DiskDBError::Command(NOT_AN_INTEGER.to_string()))?;
                 let value = current.checked_add(delta).ok_or_else(|| DiskDBError::Command(OVERFLOW.to_string()))?;
                 (value, existing.expiry_ms)
             }

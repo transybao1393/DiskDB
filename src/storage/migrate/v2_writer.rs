@@ -132,8 +132,8 @@ impl<'a> V2Writer<'a> {
     }
 
     /// Check an element against the key's type and turn it into its
-    /// stored form: sorted-set scores become `score8`, stream fields are
-    /// put in ascending order.
+    /// stored form: sorted-set scores become `score8`. The fields of a
+    /// stream entry are kept in the order they arrive, repeats included.
     fn hold(&self, element: &Element<'_>) -> Result<Held> {
         Ok(match (self.value_type, element) {
             (ValueType::String | ValueType::Json, Element::Scalar(bytes))
@@ -145,12 +145,8 @@ impl<'a> V2Writer<'a> {
                 Held::Scored(score8, member.to_vec())
             }
             (ValueType::Stream, Element::StreamEntry { id, fields }) => {
-                let mut fields: Vec<(Vec<u8>, Vec<u8>)> =
+                let fields: Vec<(Vec<u8>, Vec<u8>)> =
                     fields.iter().map(|(field, value)| (field.to_vec(), value.to_vec())).collect();
-                fields.sort_unstable();
-                if fields.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-                    return Err(self.error("a stream entry names a field twice"));
-                }
                 Held::Entry { id: id.to_vec(), fields }
             }
             _ => return Err(self.error("an element is not of the key's type")),
@@ -199,7 +195,7 @@ impl<'a> V2Writer<'a> {
                 suffix[..8].copy_from_slice(&parsed.ms.to_be_bytes());
                 suffix[8..].copy_from_slice(&parsed.seq.to_be_bytes());
                 self.scratch.clear();
-                inline::encode_hash(&mut self.scratch, fields.iter().map(|(field, value)| (field.as_slice(), value.as_slice())));
+                inline::encode_fields(&mut self.scratch, fields.iter().map(|(field, value)| (field.as_slice(), value.as_slice())));
                 self.batch.put(keys::element_key(cid, PART_MAIN, &suffix), &self.scratch);
             }
         }

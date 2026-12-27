@@ -9,6 +9,9 @@ const USAGE: &str = "\
 Usage:
   diskdb
       Run the server. It is configured with DISKDB_* environment variables.
+      A database that does not exist yet is created in storage format 2
+      (DISKDB_STORAGE_FORMAT=1 creates it in format 1). An existing
+      database is served in the format it was created in.
 
   diskdb migrate --to <1|2> [--path <dir>] [--check-only]
                  [--max-v1-value-bytes <n>] [--no-space-check] [--quiet]
@@ -143,6 +146,14 @@ fn check_command(arguments: &[String]) -> i32 {
     let path = database_path(path);
     let outcome = match migrate::check_database(&path) {
         Ok(outcome) => outcome,
+        // RocksDB could not open the files because of what is in them: a
+        // table file whose index or footer is damaged, a damaged manifest.
+        // That is a finding about the database, not a failure to check it.
+        Err(e) if e.to_string().contains("Corruption: ") => {
+            println!("the database cannot be opened: {}", e);
+            eprintln!("diskdb: {}: 1 problem(s) found; the database is damaged and could not be read", path.display());
+            return 3;
+        }
         Err(e) => {
             eprintln!("diskdb: check failed: {}", e);
             return 1;
@@ -184,6 +195,7 @@ async fn serve() -> Result<()> {
         }
     };
     info!("Sync mode: {}", config.sync_mode);
+    info!("Write-ahead log recovery: {}", config.wal_recovery);
     // Before the database is opened, and so before an empty one could be
     // created where a half-finished migration moved the real one away.
     if let Some(unfinished) = migrate::unfinished_migration(&config.database_path) {
@@ -206,6 +218,9 @@ async fn serve() -> Result<()> {
         Ok(bound) => bound,
         Err(e) => {
             eprintln!("diskdb: cannot listen: {}", e);
+            // Close the database, and stop its threads, before the exit
+            // handlers run.
+            drop(server);
             std::process::exit(1);
         }
     };
@@ -256,12 +271,32 @@ fn shutdown_on_signal() -> std::io::Result<impl std::future::Future<Output = ()>
             _ = sigint.recv() => "SIGINT",
         };
         eprintln!("diskdb: received {} during shutdown, exiting immediately", name);
-        std::process::exit(1);
+        exit_immediately(1);
     });
 
     Ok(async move {
         let _ = shutdown.await;
     })
+}
+
+/// End the process now, with `status`, while its other threads are running.
+///
+/// `std::process::exit` is not safe for that: it runs the exit handlers of
+/// the C++ runtime, which destroy RocksDB's global objects while the main
+/// thread may be in the middle of closing the database and background
+/// threads are still using it, and the process then dies of a memory fault
+/// instead of exiting with `status`. `_exit` ends the process without
+/// running any of them, as `kill -9` would: what was written to the
+/// write-ahead log is with the operating system already, and nothing else is
+/// flushed.
+#[cfg(unix)]
+fn exit_immediately(status: i32) -> ! {
+    extern "C" {
+        fn _exit(status: i32) -> !;
+    }
+    // SAFETY: `_exit` is async-signal-safe, takes no pointers and does not
+    // return.
+    unsafe { _exit(status) }
 }
 
 #[cfg(not(unix))]
@@ -278,6 +313,8 @@ fn shutdown_on_signal() -> std::io::Result<impl std::future::Future<Output = ()>
 
         if tokio::signal::ctrl_c().await.is_ok() {
             eprintln!("diskdb: received Ctrl-C during shutdown, exiting immediately");
+            // The closest there is without a platform call: see the Unix
+            // `exit_immediately`.
             std::process::exit(1);
         }
     });
