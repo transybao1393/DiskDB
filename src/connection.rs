@@ -3,7 +3,8 @@ use crate::commands::CommandExecutor;
 use crate::config::{ConnectionLimits, UNAUTHENTICATED_MAX_REQUEST_ARGS, UNAUTHENTICATED_MAX_REQUEST_BYTES};
 use crate::error::{DiskDBError, Result};
 use crate::protocol::{Request, Response};
-use crate::resp::{self, ReplyShape};
+use crate::resp;
+use crate::session::Session;
 use crate::shutdown::ShutdownSignal;
 use log::{error, info};
 use std::sync::Arc;
@@ -89,13 +90,16 @@ impl Connection {
         mut writer: W,
         executor: &CommandExecutor,
         limits: ConnectionLimits,
-        mut auth: ConnectionAuth,
+        auth: ConnectionAuth,
         mut shutdown: ShutdownSignal,
         close_order: CloseOrder,
     ) where
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
     {
+        // Dropped when the loop ends: a transaction that was being queued
+        // is never run, and the watched keys are forgotten.
+        let mut auth = Session::new(auth, &limits);
         let mut reader = BufReader::new(Prefetch::new(reader));
         let mut requests = RequestReader::new();
         let mut reply = Vec::new();
@@ -139,19 +143,17 @@ impl Connection {
                 }
                 Ok(Incoming::Line) => match parse_line(requests.line()) {
                     Some(request) => {
-                        let (response, close) = auth.run(request, executor).await;
-                        reply.extend_from_slice(response.to_string().as_bytes());
-                        close
+                        let answer = auth.run(request, executor).await;
+                        reply.extend_from_slice(answer.response.to_string().as_bytes());
+                        answer.close
                     }
                     // A blank line.
                     None => continue,
                 },
                 Ok(Incoming::Resp(args)) => {
-                    let request = Request::from_resp_args(args);
-                    let shape = ReplyShape::of(&request);
-                    let (response, close) = auth.run(request, executor).await;
-                    resp::encode_response(&response, shape, &mut reply);
-                    close
+                    let answer = auth.run(Request::from_resp_args(args), executor).await;
+                    resp::encode_reply(&answer.response, &answer.shapes, &mut reply);
+                    answer.close
                 }
                 // `*0`: nothing to answer.
                 Ok(Incoming::RespEmpty) => continue,

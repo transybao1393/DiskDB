@@ -50,7 +50,7 @@ use diskdb::clock::{Clock, ManualClock};
 use diskdb::commands::CommandExecutor;
 use diskdb::config::SyncMode;
 use diskdb::data_types::{parse_stream_range, DataType, XAddId};
-use diskdb::protocol::{Request, Response, SetCondition, SlowlogAction};
+use diskdb::protocol::{GetExpiry, Request, Response, SetCondition, SetExpiry, SlowlogAction, TtlKind};
 use diskdb::scan::{self, cursor_after, Position};
 use diskdb::storage::engine::{CommandEngine, EngineContext};
 use diskdb::storage::format::{FormatMarker, FORMAT_MARKER_KEY};
@@ -347,6 +347,11 @@ enum Op {
     // The extra operations: see [`EXTRA_WEIGHTS`].
     SetWith, SetNx, StrLen, MGet, MSet,
     HSetMany, HMGet, HLen, DbSize, Slowlog, InfoSection, XRangeEntries,
+    /// The commands of key expiry that answer the same in both formats as
+    /// long as no key has an expiry time, which none here ever has: format
+    /// 1 cannot hold one. The commands that set one are compared with a
+    /// model instead, in `tests/expiry_test.rs`.
+    GetDel, GetEx, Ttl, Persist,
     /// One `HSET` with 130 to 330 fields, which takes a hash across the
     /// thresholds of the per-element encoding in a single command.
     HashBurst,
@@ -399,6 +404,7 @@ const EXTRA_WEIGHTS: &[(u32, Op)] = &[
     (4, Op::SetWith), (2, Op::SetNx), (2, Op::StrLen), (3, Op::MGet), (3, Op::MSet),
     (6, Op::HSetMany), (4, Op::HMGet), (3, Op::HLen), (2, Op::DbSize), (1, Op::Slowlog), (2, Op::InfoSection),
     (5, Op::XRangeEntries), (1, Op::HashBurst),
+    (1, Op::GetDel), (1, Op::GetEx), (2, Op::Ttl), (1, Op::Persist),
 ];
 
 /// Choose one operation by its weight.
@@ -541,6 +547,12 @@ impl Generator {
         } else {
             self.rng.pick(&preferred_keys(kind)).to_string()
         }
+    }
+
+    /// A key that probably holds a value of any one type.
+    fn any_key(&mut self) -> String {
+        let kind = *self.rng.pick(&[Kind::Str, Kind::List, Kind::Set, Kind::Hash, Kind::Zset, Kind::Json, Kind::Stream]);
+        self.key(kind)
     }
 
     fn keys(&mut self) -> Vec<String> {
@@ -841,7 +853,19 @@ impl Generator {
                 value: self.string_value(),
                 condition: *self.rng.pick(&[None, Some(SetCondition::IfAbsent), Some(SetCondition::IfExists)]),
                 get: self.rng.chance(1, 2),
+                // `KEEPTTL` keeps what no key has.
+                expiry: if self.rng.chance(1, 4) { SetExpiry::Keep } else { SetExpiry::Clear },
             },
+            Op::GetDel => Request::GetDel { key: self.own_key(Kind::Str) },
+            Op::GetEx => Request::GetEx {
+                key: self.own_key(Kind::Str),
+                expiry: if self.rng.chance(1, 2) { Some(GetExpiry::Persist) } else { None },
+            },
+            Op::Ttl => Request::Ttl {
+                key: self.any_key(),
+                kind: *self.rng.pick(&[TtlKind::Ttl, TtlKind::PTtl, TtlKind::ExpireTime, TtlKind::PExpireTime]),
+            },
+            Op::Persist => Request::Persist { key: self.any_key() },
             Op::SetNx => Request::SetNx { key: self.own_key(Kind::Str), value: self.string_value() },
             Op::StrLen => Request::StrLen { key: self.key(Kind::Str) },
             Op::MGet => Request::MGet { keys: self.keys() },
@@ -1298,6 +1322,13 @@ fn command_name(request: &Request) -> &'static str {
         Request::Get { .. } => "GET",
         Request::Set { .. } | Request::SetWith { .. } => "SET",
         Request::SetNx { .. } => "SETNX",
+        Request::GetDel { .. } => "GETDEL",
+        Request::GetEx { .. } => "GETEX",
+        Request::Ttl { kind, .. } => kind.command(),
+        Request::Persist { .. } => "PERSIST",
+        // Never generated here: format 1 refuses them.
+        Request::SetEx { .. } => "SETEX",
+        Request::Expire { .. } => "EXPIRE",
         Request::StrLen { .. } => "STRLEN",
         Request::MGet { .. } => "MGET",
         Request::MSet { .. } => "MSET",
@@ -1354,11 +1385,27 @@ fn command_name(request: &Request) -> &'static str {
         Request::Select { .. } => "SELECT",
         Request::Client { .. } => "CLIENT",
         Request::CommandInfo { .. } => "COMMAND",
+        Request::Multi => "MULTI",
+        Request::Exec => "EXEC",
+        Request::Discard => "DISCARD",
+        Request::Watch { .. } => "WATCH",
+        Request::Unwatch => "UNWATCH",
     }
 }
 
 /// Every command the executor implements.
-const ALL_COMMANDS: [&str; 59] = [
+///
+/// Except the commands that give a key an expiry time (`EXPIRE`, `PEXPIRE`,
+/// `EXPIREAT`, `PEXPIREAT`, `SETEX`, `PSETEX` and the options of `SET` and
+/// `GETEX` that do): a format-1 database refuses them, so there is nothing
+/// to compare. `tests/expiry_test.rs` compares them with a model.
+///
+/// And except `MULTI`, `EXEC`, `DISCARD`, `WATCH` and `UNWATCH`: they belong
+/// to a connection, and a format-1 database refuses transactions.
+/// `tests/transaction_test.rs` compares a transaction with the same
+/// commands run alone.
+const ALL_COMMANDS: [&str; 66] = [
+    "GETDEL", "GETEX", "TTL", "PTTL", "EXPIRETIME", "PEXPIRETIME", "PERSIST",
     "SETNX", "STRLEN", "MGET", "MSET", "HMGET", "HLEN", "DBSIZE", "SLOWLOG", "INFO",
     "GET", "SET", "INCR", "DECR", "INCRBY", "DECRBY", "APPEND", "LPUSH", "RPUSH", "LPOP", "RPOP", "LRANGE", "LLEN",
     "SADD", "SREM", "SMEMBERS", "SISMEMBER", "SCARD", "HSET", "HGET", "HDEL", "HGETALL", "HEXISTS", "ZADD", "ZREM",

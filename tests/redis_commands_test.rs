@@ -396,7 +396,7 @@ async fn strlen_and_setnx() {
 }
 
 #[tokio::test]
-async fn set_takes_nx_xx_and_get_and_refuses_expiry() {
+async fn set_takes_nx_xx_get_and_the_expiry_options() {
     for (kind, format) in kinds_and_formats() {
         let context = format!("{:?} format {}", kind, format);
         let server = start(kind, format).await;
@@ -440,21 +440,44 @@ async fn set_takes_nx_xx_and_get_and_refuses_expiry() {
             assert_eq!((report.per_element_collections, report.elements), (0, 0), "{}", context);
         }
 
-        // Key expiry is not implemented, and saying so beats setting a key
-        // that never expires.
-        for args in [
+        // The options that give the key a time to live: taken by a
+        // format-2 database, and refused by a format-1 database, which has
+        // nowhere to store the time. Saying so beats setting a key that
+        // never expires.
+        for (index, args) in [
             &["SET", "e", "v", "EX", "10"][..],
             &["SET", "e", "v", "PX", "10000"],
             &["SET", "e", "v", "EXAT", "1900000000"],
             &["SET", "e", "v", "PXAT", "1900000000000"],
-            &["SET", "e", "v", "KEEPTTL"],
             &["SET", "e", "v", "ex", "10"],
             &["SET", "e", "v", "NX", "EX", "10"],
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let reply = c.call(args).await;
-            let message = reply.error();
-            assert!(message.starts_with("ERR SET option ") && message.contains("key expiry is not implemented"), "{}: {:?}", context, args);
+            if format == 1 {
+                let message = reply.error();
+                assert!(
+                    message.starts_with("ERR SET WITH ") && message.contains("key expiry needs storage format 2"),
+                    "{}: {:?}: {}",
+                    context,
+                    args,
+                    message
+                );
+                assert_eq!(c.call(&["TTL", "e"]).await, Value::Int(-2), "{}: {:?}", context, args);
+            } else {
+                assert_eq!(reply, ok(), "{}: {:?}", context, args);
+                let ttl = c.call(&["TTL", "e"]).await.int();
+                let most = if index >= 2 && index < 4 { i64::MAX } else { 10 };
+                assert!(ttl >= 9 && ttl <= most, "{}: {:?}: TTL {}", context, args, ttl);
+                assert_eq!(c.call(&["DEL", "e"]).await, Value::Int(1), "{}", context);
+            }
         }
+        // KEEPTTL stores no time of its own, so every database takes it.
+        assert_eq!(c.call(&["SET", "e", "v", "KEEPTTL"]).await, ok(), "{}", context);
+        assert_eq!(c.call(&["TTL", "e"]).await, Value::Int(-1), "{}", context);
+        assert_eq!(c.call(&["DEL", "e"]).await, Value::Int(1), "{}", context);
         assert_eq!(c.call(&["EXISTS", "e"]).await, Value::Int(0), "{}: nothing was set", context);
         // Not options at all.
         for args in [&["SET", "e", "v", "NX", "XX"][..], &["SET", "e", "v", "BOGUS"], &["SET", "e", "v", "10"], &["SET", "e", "v", ""]] {

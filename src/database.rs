@@ -76,11 +76,11 @@
 //! the next open. Call [`Database::flush`] to force both. With
 //! [`SyncMode::No`](crate::config::SyncMode::No) nothing is synced on drop.
 
-use crate::commands::CommandExecutor;
+use crate::commands::{CommandExecutor, SweepReport};
 use crate::config::Config;
 use crate::error::{DiskDBError, Result};
 use crate::optimized_server::OptimizedServer;
-use crate::protocol::{Request, Response};
+use crate::protocol::{ExpireFlags, ExpireTime, Request, Response, TtlKind, TTL_NO_KEY};
 use crate::server::Server;
 use crate::storage::format::FormatMarker;
 use crate::storage::rocksdb_storage::{RocksDBStorage, StorageOptions};
@@ -88,6 +88,7 @@ use crate::storage::Storage;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// An open database, used directly from Rust.
 ///
@@ -102,7 +103,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct Database {
     executor: Arc<CommandExecutor>,
-    format: FormatMarker,
+    storage: Arc<RocksDBStorage>,
 }
 
 impl Database {
@@ -134,11 +135,8 @@ impl Database {
             )),
             other => other,
         })?;
-        let format = storage.format();
-        Ok(Self {
-            executor: Arc::new(CommandExecutor::new(Arc::new(storage))),
-            format,
-        })
+        let storage = Arc::new(storage);
+        Ok(Self { executor: Arc::new(CommandExecutor::new(storage.clone())), storage })
     }
 
     /// Run one request. Nothing is parsed.
@@ -190,6 +188,65 @@ impl Database {
     /// bytes.
     pub async fn append(&self, key: &str, value: &str) -> Result<usize> {
         count(self.execute(Request::Append { key: key.to_string(), value: value.to_string() }).await?)
+    }
+
+    // Expiry (storage format 2 only)
+
+    /// `PSETEX`: store a string at `key` that expires `ttl` from now. A
+    /// `ttl` of less than a millisecond is an error, as a time to live of
+    /// zero is in Redis.
+    pub async fn set_with_ttl(&self, key: &str, value: &str, ttl: Duration) -> Result<()> {
+        let millis = i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX);
+        self.execute(Request::SetEx { key: key.to_string(), value: value.to_string(), time: ExpireTime::millis(millis) })
+            .await?;
+        Ok(())
+    }
+
+    /// `PEXPIRE`: make `key`, of any type, expire `ttl` from now. Returns
+    /// whether the key exists. A `ttl` of zero deletes the key.
+    pub async fn expire(&self, key: &str, ttl: Duration) -> Result<bool> {
+        let millis = i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX);
+        let request = Request::Expire { key: key.to_string(), time: ExpireTime::millis(millis), flags: ExpireFlags::NONE };
+        Ok(integer(self.execute(request).await?)? > 0)
+    }
+
+    /// `PEXPIREAT`: make `key` expire at `unix_ms` milliseconds since 1970.
+    /// Returns whether the key exists. A time that has passed deletes the
+    /// key.
+    pub async fn expire_at(&self, key: &str, unix_ms: u64) -> Result<bool> {
+        let at = i64::try_from(unix_ms).unwrap_or(i64::MAX);
+        let request = Request::Expire { key: key.to_string(), time: ExpireTime::at_millis(at), flags: ExpireFlags::NONE };
+        Ok(integer(self.execute(request).await?)? > 0)
+    }
+
+    /// `PTTL`: the time `key` has left. `Ok(None)` if the key does not
+    /// exist, `Ok(Some(None))` if it exists and never expires.
+    pub async fn ttl(&self, key: &str) -> Result<Option<Option<Duration>>> {
+        let left = integer(self.execute(Request::Ttl { key: key.to_string(), kind: TtlKind::PTtl }).await?)?;
+        Ok(match left {
+            TTL_NO_KEY => None,
+            left if left < 0 => Some(None),
+            left => Some(Some(Duration::from_millis(left as u64))),
+        })
+    }
+
+    /// `PERSIST`: take the expiry time of `key` away. Returns whether it
+    /// had one.
+    pub async fn persist(&self, key: &str) -> Result<bool> {
+        Ok(integer(self.execute(Request::Persist { key: key.to_string() }).await?)? > 0)
+    }
+
+    /// Remove expired keys from disk: look at the next `budget` keys of a
+    /// walk over the database and delete those that have expired.
+    ///
+    /// An expired key is invisible to every command whether or not this is
+    /// called; this is what gives its space back. A server does it in the
+    /// background. A program that only embeds the database, and gives keys
+    /// expiry times, calls this now and then: nothing else removes a key
+    /// that has expired and is never written again. See
+    /// [`CommandExecutor::sweep_expired`].
+    pub async fn sweep_expired(&self, budget: usize) -> Result<SweepReport> {
+        self.executor.sweep_expired(budget).await
     }
 
     // Keys
@@ -385,10 +442,11 @@ impl Database {
         self.executor.storage().backup(name).await
     }
 
-    /// The storage format marker of the database, as found (or written)
-    /// when it was opened.
+    /// The storage format marker of the database: as found (or written)
+    /// when it was opened, or format version 3 (minimum reader version 2)
+    /// once a key of a format-2 database has been given an expiry time.
     pub fn format(&self) -> FormatMarker {
-        self.format
+        self.storage.format()
     }
 
     // Sharing
@@ -428,7 +486,7 @@ impl Database {
 
 impl std::fmt::Debug for Database {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Database").field("format", &self.format).finish_non_exhaustive()
+        f.debug_struct("Database").field("format", &self.format()).finish_non_exhaustive()
     }
 }
 

@@ -16,6 +16,7 @@
 //! and a later one wins. [`Changes::replacing`] therefore comes first: it
 //! removes what the command replaces, and the command's own records follow.
 
+use super::header::FLAG_HAS_EXPIRY;
 use super::keys;
 use super::Outcome;
 use crate::protocol::Response;
@@ -45,6 +46,8 @@ pub(crate) struct Effects {
     /// `removed_from`, where a scan would step over what is left of them.
     pub(crate) removed: u64,
     pub(crate) removed_from: u64,
+    /// Header records stored with an expiry time.
+    pub(crate) expiry_writes: u64,
 }
 
 /// The batch of one command, being built.
@@ -73,6 +76,9 @@ impl Changes {
     /// Store `record` as the header at `key`.
     pub(crate) fn put_header(&mut self, key: &str, record: &[u8]) {
         self.batch.put(key.as_bytes(), record);
+        if record.get(1).is_some_and(|flags| flags & FLAG_HAS_EXPIRY != 0) {
+            self.effects.expiry_writes += 1;
+        }
     }
 
     /// Remove the header at `key`.

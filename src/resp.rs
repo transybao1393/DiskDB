@@ -305,16 +305,50 @@ pub(crate) enum ReplyShape {
 impl ReplyShape {
     pub(crate) fn of(request: &crate::error::Result<Request>) -> Self {
         match request {
-            Ok(Request::Ping) | Ok(Request::Type { .. }) => ReplyShape::SimpleString,
-            Ok(Request::LPop { count: Some(_), .. }) | Ok(Request::RPop { count: Some(_), .. }) => ReplyShape::NilArray,
+            Ok(request) => ReplyShape::of_request(request),
+            Err(_) => ReplyShape::Plain,
+        }
+    }
+
+    pub(crate) fn of_request(request: &Request) -> Self {
+        match request {
+            Request::Ping | Request::Type { .. } => ReplyShape::SimpleString,
+            Request::LPop { count: Some(_), .. } | Request::RPop { count: Some(_), .. } => ReplyShape::NilArray,
             _ => ReplyShape::Plain,
         }
     }
 }
 
+/// The shape of the reply to one request of a connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReplyShapes {
+    /// One reply.
+    One(ReplyShape),
+    /// The reply of `EXEC`: an array with the reply of each command of the
+    /// transaction, each in the shape it has outside one.
+    Each(Vec<ReplyShape>),
+}
+
+/// Append the RESP2 encoding of `response`, the reply to a request whose
+/// reply has the shape `shapes`.
+pub(crate) fn encode_reply<B: BufMut>(response: &Response, shapes: &ReplyShapes, out: &mut B) {
+    match (shapes, response) {
+        (ReplyShapes::One(shape), response) => encode_response(response, *shape, out),
+        (ReplyShapes::Each(shapes), Response::Array(items)) => {
+            out.put_u8(b'*');
+            out.put_slice(items.len().to_string().as_bytes());
+            out.put_slice(b"\r\n");
+            for (index, item) in items.iter().enumerate() {
+                encode_response(item, shapes.get(index).copied().unwrap_or(ReplyShape::Plain), out);
+            }
+        }
+        (ReplyShapes::Each(_), response) => encode_response(response, ReplyShape::Plain, out),
+    }
+}
+
 /// Error codes that a message may already start with. Anything else is
 /// sent as `-ERR <message>`.
-const ERROR_CODES: [&str; 5] = ["ERR", "WRONGTYPE", "NOAUTH", "WRONGPASS", "NOPROTO"];
+const ERROR_CODES: [&str; 6] = ["ERR", "WRONGTYPE", "NOAUTH", "WRONGPASS", "NOPROTO", "EXECABORT"];
 
 /// Append the RESP2 encoding of `response` to `out`.
 ///

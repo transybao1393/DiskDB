@@ -182,15 +182,15 @@ async fn unmarked_database_with_data_is_stamped_and_stays_usable() {
 #[test]
 fn database_needing_a_newer_reader_is_refused_and_left_alone() {
     let dir = TempDir::new().unwrap();
-    let newer = marker(4, 3).encode();
+    let newer = marker(5, 4).encode();
     build_database(dir.path(), 50, Some(&newer));
     let before = raw_dump(dir.path());
     assert_eq!(before.len(), 51);
 
     let err = open_error(dir.path());
-    assert!(err.contains("format version 4"), "should name the database's format version: {}", err);
-    assert!(err.contains("at least format version 3"), "should name the minimum reader version: {}", err);
-    assert!(err.contains("supports format version 2"), "should name this binary's version: {}", err);
+    assert!(err.contains("format version 5"), "should name the database's format version: {}", err);
+    assert!(err.contains("at least format version 4"), "should name the minimum reader version: {}", err);
+    assert!(err.contains("supports format version 3"), "should name this binary's version: {}", err);
 
     // A second attempt is refused the same way, and nothing was changed.
     assert_eq!(open_error(dir.path()), err);
@@ -519,7 +519,7 @@ impl Drop for KillOnDrop {
 fn binary_exits_with_an_error_for_a_database_that_needs_a_newer_reader() {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("db");
-    let newer = marker(3, 3).encode();
+    let newer = marker(4, 4).encode();
     build_database(&db_path, 5, Some(&newer));
     let before = raw_dump(&db_path);
 
@@ -538,8 +538,8 @@ fn binary_exits_with_an_error_for_a_database_that_needs_a_newer_reader() {
 
     assert!(!status.success(), "exit status should be non-zero, got {}", status);
     assert!(stderr.contains("Unsupported storage format"), "stderr: {}", stderr);
-    assert!(stderr.contains("format version 3"), "stderr: {}", stderr);
-    assert!(stderr.contains("supports format version 2"), "stderr: {}", stderr);
+    assert!(stderr.contains("format version 4"), "stderr: {}", stderr);
+    assert!(stderr.contains("supports format version 3"), "stderr: {}", stderr);
 
     assert_eq!(raw_dump(&db_path), before);
 }

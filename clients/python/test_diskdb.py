@@ -147,6 +147,64 @@ class TestDiskDBStrings:
         length = self.db.append("msg", "World")
         assert length == 10
         assert self.db.get("msg") == "HelloWorld"
+    
+    def test_expiry(self):
+        # Needs a server on a database in storage format 2, the default.
+        self.db.delete("test_key")
+        assert self.db.ttl("test_key") == -2
+        assert self.db.set("test_key", "v") is True
+        assert self.db.ttl("test_key") == -1
+        assert self.db.expire("test_key", 100) is True
+        assert 90 <= self.db.ttl("test_key") <= 100
+        assert 90000 <= self.db.pttl("test_key") <= 100000
+        assert self.db.expire("test_key", 50, gt=True) is False
+        assert self.db.pexpire("test_key", 50000, lt=True) is True
+        assert self.db.expire("test_key", 100, nx=True) is False
+        assert self.db.persist("test_key") is True
+        assert self.db.persist("test_key") is False
+        assert self.db.expire("missing_key_for_expiry", 100) is False
+        
+        assert self.db.set("test_key", "v", ex=100) is True
+        assert self.db.set("test_key", "w", keepttl=True) is True
+        assert 90 <= self.db.ttl("test_key") <= 100
+        assert self.db.set("test_key", "x", px=100000, get=True) == "w"
+        assert self.db.set("test_key", "y", nx=True) is False
+        assert self.db.set("test_key", "y", xx=True) is True
+        assert self.db.ttl("test_key") == -1
+        
+        at = self.db.pexpiretime("test_key")
+        assert at == -1
+        assert self.db.expireat("test_key", 4102444800) is True
+        assert self.db.expiretime("test_key") == 4102444800
+        assert self.db.pexpireat("test_key", 4102444800123) is True
+        assert self.db.pexpiretime("test_key") == 4102444800123
+        
+        assert self.db.setex("test_key", 100, "a value") is True
+        assert self.db.getex("test_key") == "a value"
+        assert 90 <= self.db.ttl("test_key") <= 100
+        assert self.db.getex("test_key", persist=True) == "a value"
+        assert self.db.ttl("test_key") == -1
+        assert self.db.getex("test_key", px=100000) == "a value"
+        assert 0 < self.db.pttl("test_key") <= 100000
+        assert self.db.psetex("test_key", 100000, "b") is True
+        assert self.db.getdel("test_key") == "b"
+        assert self.db.getdel("test_key") is None
+        
+        # A time that has passed deletes the key.
+        self.db.set("test_key", "v")
+        assert self.db.expire("test_key", 0) is True
+        assert self.db.exists("test_key") == 0
+        with pytest.raises(CommandError):
+            self.db.set("test_key", "v", ex=0)
+    
+    def test_a_key_expires(self):
+        import time
+        assert self.db.set("test_key", "v", px=100) is True
+        deadline = time.time() + 30
+        while self.db.get("test_key") is not None:
+            assert time.time() < deadline, "the key did not expire"
+            time.sleep(0.02)
+        assert self.db.ttl("test_key") == -2
 
 
 class TestDiskDBExactValues:
@@ -638,6 +696,74 @@ class TestDiskDBErrors:
         self.db.set("mykey", "not_a_number")
         with pytest.raises(DiskDBError):
             self.db.incr("mykey")
+
+
+class TestDiskDBTransactions:
+    """MULTI/EXEC through transaction(), and WATCH."""
+
+    KEYS = ("txn:stock", "txn:orders", "txn:text", "txn:other")
+
+    def setup_method(self):
+        self.db = DiskDB()
+        self.db.delete(*self.KEYS)
+
+    def teardown_method(self):
+        self.db.delete(*self.KEYS)
+        self.db.close()
+
+    def test_replies_come_back_in_order(self):
+        self.db.set("txn:stock", "5")
+        replies = self.db.transaction([
+            ("DECRBY", "txn:stock", 1),
+            ("RPUSH", "txn:orders", "order 17", "order 18"),
+            ("LRANGE", "txn:orders", 0, -1),
+            ("GET", "txn:stock"),
+            ("GET", "txn:other"),
+        ])
+        assert replies == [4, 2, ["order 17", "order 18"], "4", None]
+        assert self.db.transaction([]) == []
+
+    def test_a_command_that_fails_while_it_runs_leaves_the_others(self):
+        self.db.set("txn:text", "abc")
+        replies = self.db.transaction([
+            ("SET", "txn:stock", "1"),
+            ("LPUSH", "txn:text", "x"),
+            ("INCR", "txn:stock"),
+        ])
+        assert replies[0] == "OK"
+        assert isinstance(replies[1], TypeMismatchError)
+        assert replies[2] == 2
+        assert self.db.get("txn:text") == "abc"
+
+    def test_a_command_refused_when_queued_runs_nothing(self):
+        with pytest.raises(CommandError):
+            self.db.transaction([("SET", "txn:stock", "1"), ("NOSUCHCOMMAND",), ("SET", "txn:other", "1")])
+        assert self.db.exists("txn:stock", "txn:other") == 0
+        # The connection is out of the transaction and usable.
+        assert self.db.set("txn:stock", "2")
+        assert self.db.get("txn:stock") == "2"
+
+    def test_watch_makes_the_transaction_run_nothing_after_another_write(self):
+        self.db.set("txn:stock", "5")
+        other = DiskDB()
+        try:
+            assert self.db.watch("txn:stock", "txn:other")
+            stock = int(self.db.get("txn:stock"))
+            other.incr("txn:stock")
+            assert self.db.transaction([("SET", "txn:stock", stock - 1)]) is None
+            assert self.db.get("txn:stock") == "6"
+            # The watch is over: read again and retry.
+            assert self.db.watch("txn:stock")
+            stock = int(self.db.get("txn:stock"))
+            assert self.db.transaction([("SET", "txn:stock", stock - 1)]) == ["OK"]
+            assert self.db.get("txn:stock") == "5"
+            # unwatch() forgets the keys.
+            assert self.db.watch("txn:stock")
+            other.incr("txn:stock")
+            assert self.db.unwatch()
+            assert self.db.transaction([("GET", "txn:stock")]) == ["6"]
+        finally:
+            other.close()
 
 
 def test_context_manager():

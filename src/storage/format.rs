@@ -14,7 +14,15 @@ use std::fmt;
 
 /// The newest format this binary can read and write. A database whose
 /// `min_reader_version` is above this is refused.
-pub const MAX_SUPPORTED_FORMAT_VERSION: u32 = 2;
+///
+/// Version 3 is version 2 with key expiry in use
+/// ([`FormatMarker::FORMAT2_WITH_EXPIRY`]): the same layout, readable by
+/// every binary that supports version 2.
+pub const MAX_SUPPORTED_FORMAT_VERSION: u32 = 3;
+
+/// The newest storage layout `diskdb migrate` converts to and from, and
+/// the newest one a new database can be created in.
+pub const NEWEST_LAYOUT: u32 = 2;
 
 /// The format a new, empty database is created in, unless format 1 is
 /// asked for (`DISKDB_STORAGE_FORMAT=1`, or
@@ -65,6 +73,31 @@ impl FormatMarker {
         format_version: CURRENT_FORMAT_VERSION,
         min_reader_version: CURRENT_FORMAT_VERSION,
     };
+
+    /// The marker of a format-2 database in which a command has given a key
+    /// an expiry time: format version 3, still readable by a binary that
+    /// supports version 2.
+    ///
+    /// The change is additive. The layout of every record is that of
+    /// format 2, which has had room for an expiry time in each header from
+    /// the start, and every format-2 binary hides an expired key and
+    /// removes it when a write finds it. What a version-2 binary lacks is
+    /// the commands that set, read and clear the time, and its `SET` clears
+    /// one as `SET` should.
+    ///
+    /// A database is marked `(2, 2)` when it is created and re-marked
+    /// `(3, 2)` by the first write that stores an expiry time, in the same
+    /// batch as that write, so a database that never uses expiry stays
+    /// exactly what the first format-2 release wrote.
+    pub const FORMAT2_WITH_EXPIRY: FormatMarker = FormatMarker { format_version: 3, min_reader_version: 2 };
+
+    /// True for a marker that the first write of an expiry time re-marks as
+    /// [`FormatMarker::FORMAT2_WITH_EXPIRY`]: format-2 data that does not
+    /// yet say that it may hold expiry times. A marker that already names
+    /// version 3 or later is left as it is.
+    pub fn needs_expiry_mark(&self) -> bool {
+        self.min_reader_version == 2 && self.format_version < Self::FORMAT2_WITH_EXPIRY.format_version
+    }
 
     /// The marker a new, empty database gets when it is created in format
     /// `version`. Each format so far is a breaking change from the one
@@ -136,7 +169,8 @@ mod tests {
     fn unmarked_data_is_format_1_and_a_new_database_is_format_2() {
         assert_eq!(CURRENT_FORMAT_VERSION, 1);
         assert_eq!(DEFAULT_NEW_FORMAT_VERSION, 2);
-        assert_eq!(MAX_SUPPORTED_FORMAT_VERSION, 2);
+        assert_eq!(MAX_SUPPORTED_FORMAT_VERSION, 3);
+        assert_eq!(NEWEST_LAYOUT, 2);
         assert_eq!(FormatMarker::CURRENT, FormatMarker { format_version: 1, min_reader_version: 1 });
         assert_eq!(FormatMarker::for_new_database(1), FormatMarker::CURRENT);
         assert_eq!(FormatMarker::for_new_database(2), FormatMarker { format_version: 2, min_reader_version: 2 });
@@ -192,13 +226,32 @@ mod tests {
         assert!(FormatMarker { format_version: 2, min_reader_version: 2 }.check_supported().is_ok());
         assert!(FormatMarker { format_version: 3, min_reader_version: 2 }.check_supported().is_ok());
 
-        let err = FormatMarker { format_version: 4, min_reader_version: 3 }
+        assert!(FormatMarker { format_version: 4, min_reader_version: 3 }.check_supported().is_ok());
+
+        let err = FormatMarker { format_version: 5, min_reader_version: 4 }
             .check_supported()
             .unwrap_err()
             .to_string();
-        assert!(err.contains("format version 4"), "{}", err);
-        assert!(err.contains("at least format version 3"), "{}", err);
-        assert!(err.contains("supports format version 2"), "{}", err);
+        assert!(err.contains("format version 5"), "{}", err);
+        assert!(err.contains("at least format version 4"), "{}", err);
+        assert!(err.contains("supports format version 3"), "{}", err);
+    }
+
+    #[test]
+    fn the_first_expiry_time_marks_a_format_2_database_as_version_3() {
+        let marked = FormatMarker::FORMAT2_WITH_EXPIRY;
+        assert_eq!(marked, FormatMarker { format_version: 3, min_reader_version: 2 });
+        assert_eq!(marked.encode(), *b"DKDB\x03\x00\x00\x00\x02\x00\x00\x00");
+        // A binary that supports version 2 still opens it.
+        assert!(marked.readable_by(2));
+        assert!(FormatMarker::for_new_database(2).needs_expiry_mark());
+        assert!(!marked.needs_expiry_mark());
+        // Format-1 data has nowhere to keep an expiry time, and a marker
+        // from a later version is not taken back to 3.
+        assert!(!FormatMarker::for_new_database(1).needs_expiry_mark());
+        assert!(!FormatMarker { format_version: 2, min_reader_version: 1 }.needs_expiry_mark());
+        assert!(!FormatMarker { format_version: 4, min_reader_version: 2 }.needs_expiry_mark());
+        assert!(!FormatMarker { format_version: 4, min_reader_version: 3 }.needs_expiry_mark());
     }
 
     #[test]

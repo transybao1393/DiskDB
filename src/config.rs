@@ -13,6 +13,14 @@ pub const DEFAULT_MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
 /// Most arguments one RESP request may have, counting the command name.
 pub const MAX_REQUEST_ARGS: usize = 1024 * 1024;
 
+/// Default for [`Config::max_transaction_commands`].
+pub const DEFAULT_MAX_TRANSACTION_COMMANDS: usize = 1024 * 1024;
+
+/// What each command queued between `MULTI` and `EXEC` counts for, on top
+/// of the bytes of its arguments, against the size a connection's queue
+/// may have (`max_request_bytes`).
+pub const QUEUED_COMMAND_OVERHEAD_BYTES: usize = 64;
+
 /// Cap on the size of one RESP request on a connection that has not
 /// authenticated yet, when the server has a password.
 pub const UNAUTHENTICATED_MAX_REQUEST_BYTES: usize = 16 * 1024;
@@ -36,6 +44,10 @@ pub struct ConnectionLimits {
     pub max_request_bytes: usize,
     /// Most arguments in one RESP request, counting the command name.
     pub max_request_args: usize,
+    /// Most commands one connection may queue between `MULTI` and `EXEC`.
+    /// The queued commands may also hold at most `max_request_bytes` bytes
+    /// together, counting [`QUEUED_COMMAND_OVERHEAD_BYTES`] for each.
+    pub max_transaction_commands: usize,
     /// Close a connection that sends nothing for this long. `None` waits forever.
     pub idle_timeout: Option<Duration>,
 }
@@ -63,6 +75,7 @@ impl Default for ConnectionLimits {
             max_line_bytes: DEFAULT_MAX_LINE_BYTES,
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
             max_request_args: MAX_REQUEST_ARGS,
+            max_transaction_commands: DEFAULT_MAX_TRANSACTION_COMMANDS,
             idle_timeout: None,
         }
     }
@@ -196,6 +209,10 @@ pub struct Config {
     /// and line terminators. Before a connection has authenticated the
     /// limit is [`UNAUTHENTICATED_MAX_REQUEST_BYTES`] if that is smaller.
     pub max_request_bytes: usize,
+    /// Most commands one connection may queue between `MULTI` and `EXEC`.
+    /// A command past the limit is refused and the transaction's `EXEC`
+    /// answers `EXECABORT`.
+    pub max_transaction_commands: usize,
     /// Seconds a connection may stay silent before it is closed. 0 uses the
     /// server's default (no timeout for `Server`, 30 seconds for `OptimizedServer`).
     pub idle_timeout_secs: u64,
@@ -241,6 +258,21 @@ pub struct Config {
     /// `BoundServer::metrics_addr` reports. The endpoint asks for no
     /// password and serves numbers and command names only.
     pub metrics_port: Option<u16>,
+    /// Milliseconds between two runs of the background sweeper that removes
+    /// expired keys. 0 turns the sweeper off: expired keys stay hidden, and
+    /// stay on disk until a write to the same key replaces them. Defaults
+    /// to [`DEFAULT_SWEEP_INTERVAL_MS`](crate::sweeper::DEFAULT_SWEEP_INTERVAL_MS).
+    pub expire_sweep_interval_ms: u64,
+    /// How many keys one run of the sweeper looks at. 0 turns the sweeper
+    /// off. Defaults to [`DEFAULT_SWEEP_BUDGET`](crate::sweeper::DEFAULT_SWEEP_BUDGET).
+    pub expire_sweep_budget: usize,
+    /// The sweeper removes nothing while the system clock is more than this
+    /// many milliseconds ahead of where the time that has really passed
+    /// puts it. See [`crate::sweeper`]. At least 1.
+    pub expire_clock_jump_ms: u64,
+    /// Seconds the system clock must stay ahead before the sweeper accepts
+    /// its time and removes expired keys again.
+    pub expire_clock_hold_secs: u64,
 }
 
 impl Config {
@@ -254,7 +286,9 @@ impl Config {
     /// numeric variable (`DISKDB_PORT`, `DISKDB_MAX_CONNECTIONS`,
     /// `DISKDB_MAX_LINE_BYTES`, `DISKDB_MAX_REQUEST_BYTES`,
     /// `DISKDB_IDLE_TIMEOUT`, `DISKDB_SHUTDOWN_TIMEOUT`, `DISKDB_CACHE_MB`,
-    /// `DISKDB_SLOWLOG_MS`, `DISKDB_METRICS_PORT`)
+    /// `DISKDB_SLOWLOG_MS`, `DISKDB_METRICS_PORT`,
+    /// `DISKDB_EXPIRE_SWEEP_INTERVAL_MS`, `DISKDB_EXPIRE_SWEEP_BUDGET`,
+    /// `DISKDB_EXPIRE_CLOCK_JUMP_MS`, `DISKDB_EXPIRE_CLOCK_HOLD_SECS`)
     /// is not a number in its range, if `DISKDB_USE_TLS` is not a true/false
     /// value, if `DISKDB_SYNC` is set to a value that is not a sync mode, if
     /// `DISKDB_WAL_RECOVERY` is not `point-in-time` or `strict`, if
@@ -373,6 +407,13 @@ impl Config {
             config.max_request_bytes = at_least_one("DISKDB_MAX_REQUEST_BYTES", bytes, "a number of bytes of at least 1")?;
         }
 
+        if let Some(commands) =
+            env_number::<usize>("DISKDB_MAX_TRANSACTION_COMMANDS", "a number of commands of at least 1")?
+        {
+            config.max_transaction_commands =
+                at_least_one("DISKDB_MAX_TRANSACTION_COMMANDS", commands, "a number of commands of at least 1")?;
+        }
+
         if let Some(secs) = env_number("DISKDB_IDLE_TIMEOUT", "a whole number of seconds, 0 for no timeout")? {
             config.idle_timeout_secs = secs;
         }
@@ -426,6 +467,32 @@ impl Config {
 
         if let Some(port) = env_number("DISKDB_METRICS_PORT", "a port number from 0 to 65535")? {
             config.metrics_port = Some(port);
+        }
+
+        if let Some(ms) = env_number(
+            "DISKDB_EXPIRE_SWEEP_INTERVAL_MS",
+            "a whole number of milliseconds, 0 to turn the removal of expired keys in the background off",
+        )? {
+            config.expire_sweep_interval_ms = ms;
+        }
+
+        if let Some(keys) = env_number(
+            "DISKDB_EXPIRE_SWEEP_BUDGET",
+            "a whole number of keys, 0 to turn the removal of expired keys in the background off",
+        )? {
+            config.expire_sweep_budget = keys;
+        }
+
+        let expected = "a number of milliseconds of at least 1";
+        if let Some(ms) = env_number::<u64>("DISKDB_EXPIRE_CLOCK_JUMP_MS", expected)? {
+            if ms == 0 {
+                return Err(invalid_number("DISKDB_EXPIRE_CLOCK_JUMP_MS", "0", expected));
+            }
+            config.expire_clock_jump_ms = ms;
+        }
+
+        if let Some(secs) = env_number("DISKDB_EXPIRE_CLOCK_HOLD_SECS", "a whole number of seconds")? {
+            config.expire_clock_hold_secs = secs;
         }
 
         config.password = password_from_env()?;
@@ -557,6 +624,7 @@ impl Config {
             max_line_bytes: self.max_line_bytes,
             max_request_bytes: self.max_request_bytes,
             max_request_args: MAX_REQUEST_ARGS,
+            max_transaction_commands: self.max_transaction_commands,
             idle_timeout: match self.idle_timeout_secs {
                 0 => None,
                 secs => Some(Duration::from_secs(secs)),
@@ -577,6 +645,7 @@ impl Default for Config {
             backup_path: None,
             max_line_bytes: DEFAULT_MAX_LINE_BYTES,
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
+            max_transaction_commands: DEFAULT_MAX_TRANSACTION_COMMANDS,
             idle_timeout_secs: 0,
             block_cache_mb: 64,
             sync_mode: SyncMode::default(),
@@ -593,6 +662,10 @@ impl Default for Config {
             thread_pool_size: num_cpus::get(),
             slowlog_ms: crate::metrics::DEFAULT_SLOWLOG_MS,
             metrics_port: None,
+            expire_sweep_interval_ms: crate::sweeper::DEFAULT_SWEEP_INTERVAL_MS,
+            expire_sweep_budget: crate::sweeper::DEFAULT_SWEEP_BUDGET,
+            expire_clock_jump_ms: crate::sweeper::DEFAULT_MAX_CLOCK_JUMP_MS,
+            expire_clock_hold_secs: crate::sweeper::DEFAULT_CLOCK_HOLD_SECS,
         }
     }
 }

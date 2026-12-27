@@ -876,3 +876,39 @@ fn binary_rejects_bad_listener_settings_at_startup() {
         assert!(!Path::new(socket).exists(), "{:?}: a socket was created", env);
     }
 }
+
+/// `MULTI`/`EXEC` and `WATCH` over the Unix socket, with the other
+/// connection on TCP, on both servers.
+#[tokio::test(flavor = "multi_thread")]
+async fn transactions_work_over_the_socket() {
+    for kind in KINDS {
+        let server = start(kind, |_| {}).await;
+        let mut unix = Client::unix(&server.socket).await;
+        let mut tcp = Client::tcp(server.port.expect("TCP is on by default")).await;
+
+        assert_eq!(unix.command("MULTI").await, "OK", "{:?}", kind);
+        assert_eq!(unix.command("RPUSH jobs a b").await, "QUEUED", "{:?}", kind);
+        assert_eq!(unix.command("LLEN jobs").await, "QUEUED", "{:?}", kind);
+        assert_eq!(tcp.command("EXISTS jobs").await, "0", "{:?}", kind);
+        unix.send(b"EXEC\n").await;
+        assert_eq!(unix.read_line().await.as_deref(), Some("2"), "{:?}", kind);
+        assert_eq!(unix.read_line().await.as_deref(), Some("2"), "{:?}", kind);
+        assert_eq!(tcp.command("LLEN jobs").await, "2", "{:?}", kind);
+
+        // RESP, written at once.
+        unix.send(b"*1\r\n$5\r\nMULTI\r\n*2\r\n$4\r\nLPOP\r\n$4\r\njobs\r\n*1\r\n$4\r\nPING\r\n*1\r\n$4\r\nEXEC\r\n").await;
+        for expected in ["+OK", "+QUEUED", "+QUEUED", "*2", "$1", "a", "+PONG"] {
+            assert_eq!(unix.read_line().await.as_deref(), Some(expected), "{:?}", kind);
+        }
+
+        // Watched over the socket, written over TCP.
+        assert_eq!(unix.command("WATCH jobs").await, "OK", "{:?}", kind);
+        assert_eq!(tcp.command("RPUSH jobs c").await, "2", "{:?}", kind);
+        assert_eq!(unix.command("MULTI").await, "OK", "{:?}", kind);
+        assert_eq!(unix.command("DEL jobs").await, "QUEUED", "{:?}", kind);
+        assert_eq!(unix.command("EXEC").await, "(nil)", "{:?}", kind);
+        assert_eq!(tcp.command("LLEN jobs").await, "2", "{:?}", kind);
+
+        server.shut_down().await;
+    }
+}

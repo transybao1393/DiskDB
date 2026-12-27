@@ -104,7 +104,10 @@ impl TestDb {
     fn reopen(&mut self) {
         self.close();
         let storage = Arc::new(RocksDBStorage::with_options(&self.path, &format2_options()).unwrap());
-        assert_eq!(storage.format(), marker(2, 2));
+        // Format version 3 once a key has had an expiry time; the layout,
+        // and so the minimum reader, is the same.
+        assert_eq!(storage.format().min_reader_version, 2);
+        assert!(storage.format().format_version <= 3);
         let executor = CommandExecutor::with_clock(storage.clone(), self.clock.clone());
         self.open = Some((storage, executor));
     }
@@ -1841,9 +1844,9 @@ async fn the_engine_follows_the_minimum_reader_version() {
 
     // A reader version above what this build supports is refused.
     let dir = TempDir::new().unwrap();
-    raw_open(dir.path()).put(FORMAT_MARKER_KEY, marker(3, 3).encode()).unwrap();
+    raw_open(dir.path()).put(FORMAT_MARKER_KEY, marker(4, 4).encode()).unwrap();
     let message = RocksDBStorage::new(dir.path()).err().expect("refused").to_string();
-    assert!(message.contains("supports format version 2"), "{}", message);
+    assert!(message.contains("supports format version 3"), "{}", message);
 }
 
 // ---------------------------------------------------------------------------

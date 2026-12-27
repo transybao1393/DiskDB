@@ -77,7 +77,7 @@ async fn info_has_real_sections_in_the_redis_format() {
             let all = info(&mut c, None).await;
             assert_eq!(
                 all.keys().map(String::as_str).collect::<Vec<_>>(),
-                ["Clients", "Commandstats", "Memory", "Persistence", "Server", "Stats", "Storage"],
+                ["Clients", "Commandstats", "Expiry", "Memory", "Persistence", "Server", "Stats", "Storage", "Transactions"],
                 "{}",
                 context
             );
@@ -144,14 +144,14 @@ async fn info_has_real_sections_in_the_redis_format() {
             assert_eq!(number(storage, "rocksdb_background_errors"), 0, "{}", context);
 
             // One section at a time, in any case; Redis's names for "all".
-            for (asked, title) in [("server", "Server"), ("CLIENTS", "Clients"), ("Stats", "Stats"), ("storage", "Storage")] {
+            for (asked, title) in [("server", "Server"), ("CLIENTS", "Clients"), ("Stats", "Stats"), ("storage", "Storage"), ("EXPIRY", "Expiry"), ("Transactions", "Transactions")] {
                 let one = info(&mut c, Some(asked)).await;
                 assert_eq!(one.keys().collect::<Vec<_>>(), [title], "{}", context);
                 assert_eq!(one[title].keys().collect::<Vec<_>>(), all[title].keys().collect::<Vec<_>>(), "{}", context);
             }
             assert_eq!(info(&mut c, Some("keyspace")).await.keys().collect::<Vec<_>>(), ["Storage"], "{}", context);
             for everything in ["all", "default", "everything", "ALL"] {
-                assert_eq!(info(&mut c, Some(everything)).await.len(), 7, "{}", context);
+                assert_eq!(info(&mut c, Some(everything)).await.len(), 9, "{}", context);
             }
             assert_eq!(c.call(&["INFO", "no-such-section"]).await, bulk(""), "{}", context);
             assert!(matches!(c.call(&["INFO", "server", "stats"]).await, Value::Error(_)), "{}", context);

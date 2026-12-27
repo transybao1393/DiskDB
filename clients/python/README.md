@@ -64,6 +64,22 @@ db.append('message', ' World')  # Returns new length
 value = db.get('nonexistent')  # None
 ```
 
+### Expiry
+A key of any type can be given a time to live (the server's database must be in storage format 2, the default).
+
+```python
+db.set('session:1', 'data', ex=3600)        # also px=, exat=, pxat=, keepttl=True, nx=True, xx=True, get=True
+db.setex('session:2', 3600, 'data')         # psetex() takes milliseconds
+db.expire('user:1', 60)                     # any type; True if the time was set
+db.expire('user:1', 120, gt=True)           # nx=, xx=, gt=, lt= as in Redis
+db.pexpire('user:1', 1500)                  # expireat() and pexpireat() take a Unix time
+db.ttl('user:1')                            # seconds left; -1 no expiry time, -2 no key
+db.pttl('user:1')                           # milliseconds; expiretime() and pexpiretime() give the Unix time
+db.persist('user:1')                        # remove the expiry time
+db.getex('session:1', ex=60)                # read and set the time; persist=True removes it
+db.getdel('session:2')                      # read and delete
+```
+
 ### Lists
 Ordered collections with fast head/tail operations.
 
@@ -170,6 +186,30 @@ recent = db.xrange('events', '-', '+', count=10)  # Last 10
 length = db.xlen('events')
 ```
 
+## Transactions
+
+`transaction()` sends `MULTI`, the commands and `EXEC` in one round trip. Either every command runs or none does, no other client's command runs in between, and all their writes reach the disk together. The server needs storage format 2, the default.
+
+```python
+replies = db.transaction([
+    ('DECRBY', 'stock', 1),
+    ('RPUSH', 'orders', 'order-17'),
+])
+# [4, 1]: the raw reply of each command (str, int, None or list).
+# A command that failed while it ran has a CommandError in its place; the others ran.
+# A command refused when it was queued (unknown, wrong arguments) raises CommandError: nothing ran.
+
+# Read, decide, write, and retry if another client wrote in between:
+while True:
+    db.watch('stock')
+    stock = int(db.get('stock') or 0)
+    if stock == 0:
+        db.unwatch()
+        break
+    if db.transaction([('SET', 'stock', stock - 1)]) is not None:
+        break                                # None: 'stock' was written since watch()
+```
+
 ## Utility Operations
 
 ```python
@@ -206,7 +246,7 @@ except DiskDBError as e:
 
 1. **Reuse Connections**: Create one client and reuse it
 2. **Use Context Managers**: Ensures proper cleanup
-3. **Batch Operations**: Use pipelines for multiple commands (coming soon)
+3. **Batch Operations**: `transaction()` sends several commands in one round trip
 4. **Choose Right Data Type**: Each type is optimized for specific use cases
 
 ## Requirements

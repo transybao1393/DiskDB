@@ -1080,7 +1080,7 @@ fn empty_and_unmarked_databases_migrate() {
     // unfinished destination of a migration, are not sources.
     let newer = dir.path().join("newer");
     close(open(&newer, 2));
-    plant(&newer, &[(b"\x00diskdb\x00format", FormatMarker { format_version: 3, min_reader_version: 2 }.encode().to_vec())]);
+    plant(&newer, &[(b"\x00diskdb\x00format", FormatMarker { format_version: 4, min_reader_version: 2 }.encode().to_vec())]);
     let error = migrate(&newer, &quiet(1)).unwrap_err().to_string();
     assert!(error.contains("written by a newer DiskDB"), "{}", error);
     plant(&newer, &[(b"\x00diskdb\x00format", swap::in_progress_marker(2).encode().to_vec())]);

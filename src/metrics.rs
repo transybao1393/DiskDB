@@ -113,6 +113,87 @@ pub struct Metrics {
     slowlog: Mutex<SlowLog>,
     ops: Mutex<OpsSample>,
     server: RwLock<Option<ServerInfo>>,
+    /// What the removal of expired keys has done. See [`ExpiryStats`].
+    expiry: ExpiryCounters,
+    /// What transactions have done. See [`TransactionStats`].
+    transactions: TransactionCounters,
+}
+
+/// The counters behind [`TransactionStats`].
+#[derive(Default)]
+struct TransactionCounters {
+    executed: AtomicU64,
+    commands: AtomicU64,
+    aborted_by_watch: AtomicU64,
+    discarded_by_errors: AtomicU64,
+    discarded: AtomicU64,
+    failed: AtomicU64,
+    watched_keys: AtomicU64,
+    watching_clients: AtomicU64,
+}
+
+/// What `MULTI`/`EXEC` and `WATCH` have done since the executor was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TransactionStats {
+    /// `EXEC`s that ran their commands and wrote their changes.
+    pub executed: u64,
+    /// Commands those transactions ran.
+    pub commands: u64,
+    /// `EXEC`s that ran nothing because a watched key had been written.
+    pub aborted_by_watch: u64,
+    /// `EXEC`s answered `EXECABORT` because a command could not be queued.
+    pub discarded_by_errors: u64,
+    /// Transactions dropped by `DISCARD` or by the connection closing.
+    pub discarded: u64,
+    /// `EXEC`s that failed as a whole (an I/O error) and wrote nothing.
+    pub failed: u64,
+    /// Keys watched by at least one connection now.
+    pub watched_keys: u64,
+    /// Connections that watch at least one key now.
+    pub watching_clients: u64,
+}
+
+/// The counters behind [`ExpiryStats`].
+#[derive(Default)]
+struct ExpiryCounters {
+    sweeper_interval_ms: AtomicU64,
+    sweeper_budget: AtomicU64,
+    expired_keys: AtomicU64,
+    runs: AtomicU64,
+    scanned: AtomicU64,
+    passes: AtomicU64,
+    clock_skips: AtomicU64,
+    errors: AtomicU64,
+    /// `u64::MAX` until a walk has reached the last key.
+    keys_with_expiry: AtomicU64,
+}
+
+/// What the removal of expired keys has done since the executor was made:
+/// the `expiry` section of `INFO`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ExpiryStats {
+    /// How often the background sweeper runs, in milliseconds; 0 when no
+    /// sweeper is running on this executor.
+    pub sweeper_interval_ms: u64,
+    /// How many keys the sweeper looks at each time it runs.
+    pub sweeper_budget: u64,
+    /// Expired keys removed by a sweep. A key that a write command found
+    /// expired and removed or replaced itself is not counted.
+    pub expired_keys: u64,
+    /// Sweeps that looked at the keys (those skipped are not counted).
+    pub sweep_runs: u64,
+    /// Keys those sweeps looked at.
+    pub keys_scanned: u64,
+    /// Times a walk over the keys reached the last key.
+    pub passes: u64,
+    /// Sweeps skipped because the system clock had jumped forward.
+    pub clock_skips: u64,
+    /// Sweeps that failed, and keys a sweep could not remove.
+    pub errors: u64,
+    /// The number of keys with an expiry time that the last complete walk
+    /// left behind; `None` until a walk has reached the last key. Not the
+    /// number there is now: keys given a time since are not in it.
+    pub keys_with_expiry: Option<u64>,
 }
 
 impl Default for Metrics {
@@ -137,6 +218,110 @@ impl Metrics {
             slowlog: Mutex::new(SlowLog::default()),
             ops: Mutex::new(OpsSample { at: now, total: 0, per_second: 0 }),
             server: RwLock::new(None),
+            expiry: ExpiryCounters { keys_with_expiry: AtomicU64::new(u64::MAX), ..ExpiryCounters::default() },
+            transactions: TransactionCounters::default(),
+        }
+    }
+
+    // -- key expiry ----------------------------------------------------------
+
+    /// Called when a sweeper starts on this executor (with what it was
+    /// told) and when it stops (with zeros).
+    pub(crate) fn set_sweeper(&self, interval: Duration, budget: usize) {
+        self.expiry.sweeper_interval_ms.store(u64::try_from(interval.as_millis()).unwrap_or(u64::MAX), Ordering::Relaxed);
+        self.expiry.sweeper_budget.store(budget as u64, Ordering::Relaxed);
+    }
+
+    /// One sweep looked at `scanned` keys and removed `removed` of them.
+    pub(crate) fn sweep_ran(&self, scanned: u64, removed: u64) {
+        self.expiry.runs.fetch_add(1, Ordering::Relaxed);
+        self.expiry.scanned.fetch_add(scanned, Ordering::Relaxed);
+        self.expiry.expired_keys.fetch_add(removed, Ordering::Relaxed);
+    }
+
+    /// A walk over the keys reached the last key and left `keys_with_expiry`
+    /// keys with an expiry time behind.
+    pub(crate) fn sweep_pass_finished(&self, keys_with_expiry: u64) {
+        self.expiry.passes.fetch_add(1, Ordering::Relaxed);
+        self.expiry.keys_with_expiry.store(keys_with_expiry.min(u64::MAX - 1), Ordering::Relaxed);
+    }
+
+    /// A sweep was skipped because the system clock had jumped forward.
+    pub(crate) fn sweep_skipped_for_the_clock(&self) {
+        self.expiry.clock_skips.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A sweep failed, or could not remove a key.
+    pub(crate) fn sweep_failed(&self) {
+        self.expiry.errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// What the removal of expired keys has done.
+    // -- transactions --------------------------------------------------------
+
+    /// What transactions have done since the executor was made.
+    pub fn transaction_stats(&self) -> TransactionStats {
+        let counters = &self.transactions;
+        TransactionStats {
+            executed: counters.executed.load(Ordering::Relaxed),
+            commands: counters.commands.load(Ordering::Relaxed),
+            aborted_by_watch: counters.aborted_by_watch.load(Ordering::Relaxed),
+            discarded_by_errors: counters.discarded_by_errors.load(Ordering::Relaxed),
+            discarded: counters.discarded.load(Ordering::Relaxed),
+            failed: counters.failed.load(Ordering::Relaxed),
+            watched_keys: counters.watched_keys.load(Ordering::Relaxed),
+            watching_clients: counters.watching_clients.load(Ordering::Relaxed),
+        }
+    }
+
+    /// An `EXEC` ran `commands` commands and wrote their changes.
+    pub(crate) fn transaction_executed(&self, commands: usize) {
+        self.transactions.executed.fetch_add(1, Ordering::Relaxed);
+        self.transactions.commands.fetch_add(commands as u64, Ordering::Relaxed);
+    }
+
+    /// An `EXEC` ran nothing because a watched key had been written.
+    pub(crate) fn transaction_aborted_by_watch(&self) {
+        self.transactions.aborted_by_watch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// An `EXEC` was answered `EXECABORT`.
+    pub(crate) fn transaction_discarded_by_errors(&self) {
+        self.transactions.discarded_by_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A transaction was dropped by `DISCARD` or by its connection closing.
+    pub(crate) fn transaction_discarded(&self) {
+        self.transactions.discarded.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// An `EXEC` failed as a whole.
+    pub(crate) fn transaction_failed(&self) {
+        self.transactions.failed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many keys are watched, and by how many connections.
+    pub(crate) fn set_watch_counts(&self, keys: usize, clients: usize) {
+        self.transactions.watched_keys.store(keys as u64, Ordering::Relaxed);
+        self.transactions.watching_clients.store(clients as u64, Ordering::Relaxed);
+    }
+
+    /// What the removal of expired keys has done.
+    pub fn expiry_stats(&self) -> ExpiryStats {
+        let expiry = &self.expiry;
+        ExpiryStats {
+            sweeper_interval_ms: expiry.sweeper_interval_ms.load(Ordering::Relaxed),
+            sweeper_budget: expiry.sweeper_budget.load(Ordering::Relaxed),
+            expired_keys: expiry.expired_keys.load(Ordering::Relaxed),
+            sweep_runs: expiry.runs.load(Ordering::Relaxed),
+            keys_scanned: expiry.scanned.load(Ordering::Relaxed),
+            passes: expiry.passes.load(Ordering::Relaxed),
+            clock_skips: expiry.clock_skips.load(Ordering::Relaxed),
+            errors: expiry.errors.load(Ordering::Relaxed),
+            keys_with_expiry: match expiry.keys_with_expiry.load(Ordering::Relaxed) {
+                u64::MAX => None,
+                count => Some(count),
+            },
         }
     }
 
@@ -498,6 +683,33 @@ impl Metrics {
             line!(out, "slowlog_threshold_ms", self.slowlog_threshold_us.load(Ordering::Relaxed) / 1000);
             line!(out, "slowlog_len", self.slowlog_len());
             line!(out, "slow_commands", self.slow_commands());
+            line!(out, "expired_keys", self.expiry_stats().expired_keys);
+        }
+        if wanted("expiry") {
+            let expiry = self.expiry_stats();
+            begin(&mut out, "Expiry");
+            line!(out, "expire_sweeper", if expiry.sweeper_interval_ms > 0 { "on" } else { "off" });
+            line!(out, "expire_sweep_interval_ms", expiry.sweeper_interval_ms);
+            line!(out, "expire_sweep_budget", expiry.sweeper_budget);
+            line!(out, "expired_keys", expiry.expired_keys);
+            line!(out, "expire_sweep_runs", expiry.sweep_runs);
+            line!(out, "expire_sweep_keys_scanned", expiry.keys_scanned);
+            line!(out, "expire_sweep_passes", expiry.passes);
+            line!(out, "expire_sweep_skipped_clock_jumps", expiry.clock_skips);
+            line!(out, "expire_sweep_errors", expiry.errors);
+            line!(out, "keys_with_expiry_at_last_pass", expiry.keys_with_expiry.map_or(-1, |count| i64::try_from(count).unwrap_or(i64::MAX)));
+        }
+        if wanted("transactions") {
+            let transactions = self.transaction_stats();
+            begin(&mut out, "Transactions");
+            line!(out, "transactions_executed", transactions.executed);
+            line!(out, "transaction_commands_executed", transactions.commands);
+            line!(out, "transactions_aborted_by_watch", transactions.aborted_by_watch);
+            line!(out, "transactions_discarded_by_errors", transactions.discarded_by_errors);
+            line!(out, "transactions_discarded", transactions.discarded);
+            line!(out, "transactions_failed", transactions.failed);
+            line!(out, "watched_keys", transactions.watched_keys);
+            line!(out, "watching_clients", transactions.watching_clients);
         }
         if wanted("commandstats") {
             begin(&mut out, "Commandstats");
@@ -643,6 +855,111 @@ impl Metrics {
             "Resident set size of the server process.",
             resident_memory_bytes().unwrap_or(0),
         );
+
+        let expiry = self.expiry_stats();
+        metric(
+            &mut out,
+            "diskdb_expire_sweeper_enabled",
+            "gauge",
+            "1 while the background sweeper that removes expired keys is running, else 0.",
+            u8::from(expiry.sweeper_interval_ms > 0),
+        );
+        metric(
+            &mut out,
+            "diskdb_expired_keys_total",
+            "counter",
+            "Expired keys removed by the sweeper. Keys that a write command found expired and replaced are not counted.",
+            expiry.expired_keys,
+        );
+        metric(&mut out, "diskdb_expire_sweep_runs_total", "counter", "Times the sweeper looked at keys.", expiry.sweep_runs);
+        metric(
+            &mut out,
+            "diskdb_expire_sweep_keys_scanned_total",
+            "counter",
+            "Keys the sweeper looked at.",
+            expiry.keys_scanned,
+        );
+        metric(
+            &mut out,
+            "diskdb_expire_sweep_passes_total",
+            "counter",
+            "Times the sweeper's walk over the keys reached the last key.",
+            expiry.passes,
+        );
+        metric(
+            &mut out,
+            "diskdb_expire_sweep_clock_skips_total",
+            "counter",
+            "Sweeps skipped because the system clock had jumped forward. While this rises no expired key is removed.",
+            expiry.clock_skips,
+        );
+        metric(
+            &mut out,
+            "diskdb_expire_sweep_errors_total",
+            "counter",
+            "Sweeps that failed, and keys a sweep could not remove.",
+            expiry.errors,
+        );
+        let transactions = self.transaction_stats();
+        metric(
+            &mut out,
+            "diskdb_transactions_executed_total",
+            "counter",
+            "EXECs that ran their commands and wrote their changes.",
+            transactions.executed,
+        );
+        metric(
+            &mut out,
+            "diskdb_transaction_commands_executed_total",
+            "counter",
+            "Commands run inside transactions.",
+            transactions.commands,
+        );
+        metric(
+            &mut out,
+            "diskdb_transactions_aborted_by_watch_total",
+            "counter",
+            "EXECs that ran nothing because a watched key had been written.",
+            transactions.aborted_by_watch,
+        );
+        metric(
+            &mut out,
+            "diskdb_transactions_discarded_by_errors_total",
+            "counter",
+            "EXECs answered EXECABORT because a command could not be queued.",
+            transactions.discarded_by_errors,
+        );
+        metric(
+            &mut out,
+            "diskdb_transactions_discarded_total",
+            "counter",
+            "Transactions dropped by DISCARD or by their connection closing.",
+            transactions.discarded,
+        );
+        metric(
+            &mut out,
+            "diskdb_transactions_failed_total",
+            "counter",
+            "EXECs that failed as a whole and wrote nothing.",
+            transactions.failed,
+        );
+        metric(&mut out, "diskdb_watched_keys", "gauge", "Keys watched by at least one connection.", transactions.watched_keys);
+        metric(
+            &mut out,
+            "diskdb_watching_clients",
+            "gauge",
+            "Connections that watch at least one key.",
+            transactions.watching_clients,
+        );
+        if let Some(keys) = expiry.keys_with_expiry {
+            metric(
+                &mut out,
+                "diskdb_keys_with_expiry_at_last_pass",
+                "gauge",
+                "Keys with an expiry time that the sweeper's last complete walk left behind. Absent until a walk has completed.",
+                keys,
+            );
+        }
 
         if let Some(wal) = &storage.wal_sync {
             metric(
@@ -1015,7 +1332,42 @@ mod tests {
         let key = || "k".to_string();
         let requests = [
             Request::Get { key: key() },
-            Request::SetWith { key: key(), value: key(), condition: None, get: true },
+            Request::SetWith {
+                key: key(),
+                value: key(),
+                condition: None,
+                get: true,
+                expiry: crate::protocol::SetExpiry::At(crate::protocol::ExpireTime::seconds(5)),
+            },
+            Request::SetEx { key: key(), value: key(), time: crate::protocol::ExpireTime::seconds(5) },
+            Request::SetEx { key: key(), value: key(), time: crate::protocol::ExpireTime::millis(5) },
+            Request::GetEx { key: key(), expiry: Some(crate::protocol::GetExpiry::Persist) },
+            Request::GetDel { key: key() },
+            Request::Expire {
+                key: key(),
+                time: crate::protocol::ExpireTime::seconds(5),
+                flags: crate::protocol::ExpireFlags::NONE,
+            },
+            Request::Expire {
+                key: key(),
+                time: crate::protocol::ExpireTime::millis(5),
+                flags: crate::protocol::ExpireFlags::NONE,
+            },
+            Request::Expire {
+                key: key(),
+                time: crate::protocol::ExpireTime::at_seconds(5),
+                flags: crate::protocol::ExpireFlags::NONE,
+            },
+            Request::Expire {
+                key: key(),
+                time: crate::protocol::ExpireTime::at_millis(5),
+                flags: crate::protocol::ExpireFlags { xx: true, gt: true, ..crate::protocol::ExpireFlags::NONE },
+            },
+            Request::Ttl { key: key(), kind: crate::protocol::TtlKind::Ttl },
+            Request::Ttl { key: key(), kind: crate::protocol::TtlKind::PTtl },
+            Request::Ttl { key: key(), kind: crate::protocol::TtlKind::ExpireTime },
+            Request::Ttl { key: key(), kind: crate::protocol::TtlKind::PExpireTime },
+            Request::Persist { key: key() },
             Request::SetNx { key: key(), value: key() },
             Request::MSet { pairs: vec![(key(), key())] },
             Request::HSetMany { key: key(), pairs: vec![(key(), key())] },
@@ -1026,13 +1378,19 @@ mod tests {
             Request::InfoSection { section: key() },
             Request::Slowlog { action: SlowlogAction::Get { count: Some(3) } },
             Request::CommandInfo { args: vec![] },
+            Request::Multi,
+            Request::Exec,
+            Request::Discard,
+            Request::Watch { keys: vec![key()] },
+            Request::Unwatch,
         ];
         for request in requests {
             let mut args: Vec<String> = Vec::new();
             request.visit_args(false, &mut args);
             assert_eq!(args[0].to_ascii_lowercase(), request.command_name(), "{:?}", request);
         }
-        assert_eq!(COMMAND_NAMES[COMMAND_COUNT - 1], "command");
+        assert_eq!(COMMAND_NAMES[COMMAND_COUNT - 1], "unwatch");
+        assert_eq!(COMMAND_NAMES[crate::protocol::EXEC_COMMAND_ID], "exec");
         let mut names = COMMAND_NAMES.to_vec();
         names.sort_unstable();
         names.dedup();

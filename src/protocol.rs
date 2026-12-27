@@ -74,12 +74,253 @@ pub enum SlowlogAction {
     Reset,
 }
 
-/// The text of the error for a `SET` option that needs key expiry.
-pub(crate) fn expiry_option_refused(option: &str) -> String {
+/// The unit of a time given to an expiry command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeUnit {
+    Seconds,
+    Milliseconds,
+}
+
+/// A time as an expiry command or option gives it: `EXPIRE key 10` is ten
+/// seconds from now, `PEXPIREAT key 1700000000000` a time since 1970.
+///
+/// It becomes an absolute time in milliseconds only when the command runs,
+/// because a relative time counts from the clock of the executor that runs
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpireTime {
+    pub value: i64,
+    pub unit: TimeUnit,
+    /// True for a time since 1970 (`EXAT`, `PXAT`, `EXPIREAT`,
+    /// `PEXPIREAT`), false for a time from now.
+    pub absolute: bool,
+}
+
+impl ExpireTime {
+    /// `value` seconds from now.
+    pub const fn seconds(value: i64) -> ExpireTime {
+        ExpireTime { value, unit: TimeUnit::Seconds, absolute: false }
+    }
+
+    /// `value` milliseconds from now.
+    pub const fn millis(value: i64) -> ExpireTime {
+        ExpireTime { value, unit: TimeUnit::Milliseconds, absolute: false }
+    }
+
+    /// `value` seconds since 1970.
+    pub const fn at_seconds(value: i64) -> ExpireTime {
+        ExpireTime { value, unit: TimeUnit::Seconds, absolute: true }
+    }
+
+    /// `value` milliseconds since 1970.
+    pub const fn at_millis(value: i64) -> ExpireTime {
+        ExpireTime { value, unit: TimeUnit::Milliseconds, absolute: true }
+    }
+
+    /// The option of `SET` and `GETEX` that gives this time.
+    pub fn option_name(&self) -> &'static str {
+        match (self.unit, self.absolute) {
+            (TimeUnit::Seconds, false) => "EX",
+            (TimeUnit::Milliseconds, false) => "PX",
+            (TimeUnit::Seconds, true) => "EXAT",
+            (TimeUnit::Milliseconds, true) => "PXAT",
+        }
+    }
+
+    /// The command of the `EXPIRE` family that takes this time, in lower
+    /// case.
+    pub fn expire_command(&self) -> &'static str {
+        match (self.unit, self.absolute) {
+            (TimeUnit::Seconds, false) => "expire",
+            (TimeUnit::Milliseconds, false) => "pexpire",
+            (TimeUnit::Seconds, true) => "expireat",
+            (TimeUnit::Milliseconds, true) => "pexpireat",
+        }
+    }
+
+    /// True if the time is one `SET`, `SETEX`, `PSETEX` and `GETEX` take
+    /// whatever the clock shows: above zero, and not too many seconds to
+    /// count in milliseconds. The parsers refuse the others.
+    pub fn is_positive_and_in_range(&self) -> bool {
+        self.value > 0 && !(self.unit == TimeUnit::Seconds && self.value > i64::MAX / 1000)
+    }
+
+    /// The absolute time in milliseconds since 1970 that the `EXPIRE`
+    /// family means by this time at `now_ms`, by Redis's rule: any time is
+    /// taken, a negative one and one in the past included (the key is then
+    /// deleted), and `None` only for a time too large to count in
+    /// milliseconds.
+    pub fn resolve(&self, now_ms: u64) -> Option<i64> {
+        let millis = match self.unit {
+            TimeUnit::Seconds => self.value.checked_mul(1000)?,
+            TimeUnit::Milliseconds => self.value,
+        };
+        if self.absolute {
+            Some(millis)
+        } else {
+            millis.checked_add(i64::try_from(now_ms).unwrap_or(i64::MAX))
+        }
+    }
+
+    /// The absolute time that `SET`, `SETEX`, `PSETEX` and `GETEX` mean by
+    /// this time at `now_ms`: [`ExpireTime::resolve`], and `None` as well
+    /// for a time that is not above zero.
+    pub fn resolve_positive(&self, now_ms: u64) -> Option<i64> {
+        if !self.is_positive_and_in_range() {
+            return None;
+        }
+        self.resolve(now_ms).filter(|at| *at > 0)
+    }
+}
+
+/// The conditions of the `EXPIRE` family. `NX` goes with no other; `GT`
+/// and `LT` do not go together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ExpireFlags {
+    /// `NX`: only if the key has no expiry time.
+    pub nx: bool,
+    /// `XX`: only if the key has an expiry time.
+    pub xx: bool,
+    /// `GT`: only if the new time is later than the current one. A key
+    /// without an expiry time lives for ever, so nothing is later.
+    pub gt: bool,
+    /// `LT`: only if the new time is earlier than the current one. Any
+    /// time is earlier than none.
+    pub lt: bool,
+}
+
+impl ExpireFlags {
+    /// No condition.
+    pub const NONE: ExpireFlags = ExpireFlags { nx: false, xx: false, gt: false, lt: false };
+
+    /// True if a key whose expiry time is `current` (milliseconds since
+    /// 1970, `None` for a key that lives for ever) may be given the time
+    /// `wanted`.
+    pub fn allow(&self, current: Option<u64>, wanted: i64) -> bool {
+        let current = current.map(|at| i64::try_from(at).unwrap_or(i64::MAX));
+        if self.nx && current.is_some() {
+            return false;
+        }
+        if self.xx && current.is_none() {
+            return false;
+        }
+        if self.gt && !matches!(current, Some(current) if wanted > current) {
+            return false;
+        }
+        if self.lt && matches!(current, Some(current) if wanted >= current) {
+            return false;
+        }
+        true
+    }
+}
+
+/// What `SET` does to the expiry time of its key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SetExpiry {
+    /// No option: the key lives for ever, whatever it had before.
+    #[default]
+    Clear,
+    /// `KEEPTTL`: the key keeps the expiry time it has.
+    Keep,
+    /// `EX`, `PX`, `EXAT` or `PXAT`.
+    At(ExpireTime),
+}
+
+/// The option of `GETEX`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GetExpiry {
+    /// `PERSIST`: the key lives for ever.
+    Persist,
+    /// `EX`, `PX`, `EXAT` or `PXAT`.
+    At(ExpireTime),
+}
+
+/// Which of `TTL`, `PTTL`, `EXPIRETIME` and `PEXPIRETIME` a request is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TtlKind {
+    /// `TTL`: seconds left.
+    Ttl,
+    /// `PTTL`: milliseconds left.
+    PTtl,
+    /// `EXPIRETIME`: the expiry time in seconds since 1970.
+    ExpireTime,
+    /// `PEXPIRETIME`: the expiry time in milliseconds since 1970.
+    PExpireTime,
+}
+
+impl TtlKind {
+    /// The command, in upper case.
+    pub fn command(&self) -> &'static str {
+        match self {
+            TtlKind::Ttl => "TTL",
+            TtlKind::PTtl => "PTTL",
+            TtlKind::ExpireTime => "EXPIRETIME",
+            TtlKind::PExpireTime => "PEXPIRETIME",
+        }
+    }
+
+    /// The reply for a live key whose expiry time is `expiry_ms`, at
+    /// `now_ms`: `-1` for a key without one, else the time left or the
+    /// time itself, in the command's unit. Seconds are rounded to the
+    /// nearest, as Redis rounds them.
+    pub fn reply(&self, expiry_ms: Option<u64>, now_ms: u64) -> i64 {
+        let Some(expiry_ms) = expiry_ms else {
+            return -1;
+        };
+        let clamp = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
+        let left = expiry_ms.saturating_sub(now_ms);
+        match self {
+            TtlKind::Ttl => clamp(left.saturating_add(500) / 1000),
+            TtlKind::PTtl => clamp(left),
+            TtlKind::ExpireTime => clamp(expiry_ms.saturating_add(500) / 1000),
+            TtlKind::PExpireTime => clamp(expiry_ms),
+        }
+    }
+}
+
+/// The reply of the `TTL` family for a key that does not exist.
+pub const TTL_NO_KEY: i64 = -2;
+
+/// The error for a time that an expiry command or option cannot take, as
+/// Redis words it. `command` is the command's name in lower case.
+pub fn invalid_expire_time(command: &str) -> DiskDBError {
+    DiskDBError::Command(format!("ERR invalid expire time in '{}' command", command))
+}
+
+/// The error for an argument that should be an integer, as Redis words it.
+pub(crate) const NOT_AN_INTEGER_ARGUMENT: &str = "ERR value is not an integer or out of range";
+
+/// The error for a command given too few or too many arguments, as Redis
+/// words it.
+fn wrong_arity(command: &str) -> DiskDBError {
+    DiskDBError::Command(format!("ERR wrong number of arguments for '{}' command", command.to_ascii_lowercase()))
+}
+
+fn syntax_error() -> DiskDBError {
+    DiskDBError::Command("ERR syntax error".to_string())
+}
+
+/// The error of a command that would give a key an expiry time on a
+/// database in storage format 1, which has nowhere to keep one.
+pub(crate) fn expiry_needs_format2(command: &str) -> String {
     format!(
-        "ERR SET option {} is not supported: key expiry is not implemented, so a key cannot be given a time to live",
-        option.to_ascii_uppercase()
+        "ERR {} is not supported by this database: key expiry needs storage format 2 and this database is in storage \
+         format 1 (`diskdb migrate --to 2` converts it)",
+        command.to_ascii_uppercase()
     )
+}
+
+/// The time an option of `SET` or `GETEX` carries (`EX 10`), from the
+/// option's name and the argument that follows it.
+fn option_time(option: &str, value: Option<&String>) -> Result<ExpireTime> {
+    let value = value.ok_or_else(syntax_error)?;
+    let value = parse_integer(value).ok_or_else(|| DiskDBError::Command(NOT_AN_INTEGER_ARGUMENT.to_string()))?;
+    Ok(match option {
+        "EX" => ExpireTime::seconds(value),
+        "PX" => ExpireTime::millis(value),
+        "EXAT" => ExpireTime::at_seconds(value),
+        _ => ExpireTime::at_millis(value),
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -87,11 +328,20 @@ pub enum Request {
     // String operations
     Get { key: String },
     Set { key: String, value: String },
-    /// `SET key value` with `NX` or `XX` and/or `GET` (RESP only; a line's
-    /// value is the rest of the line). The reply is `OK`, or nil when the
-    /// condition kept the value from being set; with `get`, the string the
-    /// key held before, or nil.
-    SetWith { key: String, value: String, condition: Option<SetCondition>, get: bool },
+    /// `SET key value` with options: `NX` or `XX`, `GET`, and `EX`, `PX`,
+    /// `EXAT`, `PXAT` or `KEEPTTL` (RESP only; a line's value is the rest
+    /// of the line). The reply is `OK`, or nil when the condition kept the
+    /// value from being set; with `get`, the string the key held before,
+    /// or nil.
+    SetWith { key: String, value: String, condition: Option<SetCondition>, get: bool, expiry: SetExpiry },
+    /// `SETEX key seconds value` and `PSETEX key milliseconds value`: set
+    /// the key to a string that expires after `time`, which is relative.
+    SetEx { key: String, value: String, time: ExpireTime },
+    /// `GETEX key [EX s | PX ms | EXAT s | PXAT ms | PERSIST]`: `GET`, and
+    /// set or remove the expiry time of the key.
+    GetEx { key: String, expiry: Option<GetExpiry> },
+    /// `GETDEL key`: `GET`, and delete the key.
+    GetDel { key: String },
     /// `SETNX key value`: set only if the key does not exist. 1 or 0.
     SetNx { key: String, value: String },
     /// `STRLEN key`: the length of the string in bytes, 0 for a missing key.
@@ -175,6 +425,18 @@ pub enum Request {
     XRangeEntries { key: String, start: String, end: String, count: Option<usize> },
     XLen { key: String },
     
+    // Key expiry
+    /// `EXPIRE`, `PEXPIRE`, `EXPIREAT` or `PEXPIREAT key time [NX | XX |
+    /// GT | LT]`: give the key an expiry time. 1 if it was set (a time
+    /// that has passed deletes the key), 0 if the key does not exist or a
+    /// condition did not hold.
+    Expire { key: String, time: ExpireTime, flags: ExpireFlags },
+    /// `TTL`, `PTTL`, `EXPIRETIME` or `PEXPIRETIME key`: the time left or
+    /// the expiry time; -1 for a key without one, -2 for no key.
+    Ttl { key: String, kind: TtlKind },
+    /// `PERSIST key`: remove the expiry time. 1 if there was one.
+    Persist { key: String },
+
     // Utility operations
     Type { key: String },
     Del { keys: Vec<String> },
@@ -210,6 +472,20 @@ pub enum Request {
     Client { subcommand: String, args: Vec<String> },
     /// `COMMAND ...`. Answers with an empty command table.
     CommandInfo { args: Vec<String> },
+
+    // Transactions. These belong to a connection: the serve loops handle
+    // them (see `crate::session`), and the executor refuses them.
+    /// `MULTI`: queue the commands that follow instead of running them.
+    Multi,
+    /// `EXEC`: run the queued commands as one transaction.
+    Exec,
+    /// `DISCARD`: drop the queued commands.
+    Discard,
+    /// `WATCH key [key ...]`: make the next `EXEC` of the connection run
+    /// nothing if one of the keys is written before it.
+    Watch { keys: Vec<String> },
+    /// `UNWATCH`: forget the watched keys.
+    Unwatch,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -309,10 +585,16 @@ pub(crate) const COMMAND_NAMES: [&str; COMMAND_COUNT] = [
     "xadd", "xrange", "xlen",
     "type", "del", "exists", "dbsize", "ping", "echo", "flushdb", "info", "slowlog", "backup", "auth",
     "quit", "hello", "select", "client", "command",
+    "setex", "psetex", "getex", "getdel",
+    "expire", "pexpire", "expireat", "pexpireat", "ttl", "pttl", "expiretime", "pexpiretime", "persist",
+    "multi", "exec", "discard", "watch", "unwatch",
 ];
 
 /// The number of commands in [`COMMAND_NAMES`].
-pub(crate) const COMMAND_COUNT: usize = 59;
+pub(crate) const COMMAND_COUNT: usize = 77;
+
+/// The index of `exec` in [`COMMAND_NAMES`].
+pub(crate) const EXEC_COMMAND_ID: usize = 73;
 
 impl Request {
     /// The request as an argument vector, command name first, as a RESP
@@ -403,6 +685,30 @@ impl Request {
             Request::Select { .. } => 56,
             Request::Client { .. } => 57,
             Request::CommandInfo { .. } => 58,
+            Request::SetEx { time, .. } => match time.unit {
+                TimeUnit::Seconds => 59,
+                TimeUnit::Milliseconds => 60,
+            },
+            Request::GetEx { .. } => 61,
+            Request::GetDel { .. } => 62,
+            Request::Expire { time, .. } => match (time.unit, time.absolute) {
+                (TimeUnit::Seconds, false) => 63,
+                (TimeUnit::Milliseconds, false) => 64,
+                (TimeUnit::Seconds, true) => 65,
+                (TimeUnit::Milliseconds, true) => 66,
+            },
+            Request::Ttl { kind, .. } => match kind {
+                TtlKind::Ttl => 67,
+                TtlKind::PTtl => 68,
+                TtlKind::ExpireTime => 69,
+                TtlKind::PExpireTime => 70,
+            },
+            Request::Persist { .. } => 71,
+            Request::Multi => 72,
+            Request::Exec => EXEC_COMMAND_ID,
+            Request::Discard => 74,
+            Request::Watch { .. } => 75,
+            Request::Unwatch => 76,
         }
     }
 
@@ -446,8 +752,16 @@ impl Request {
         match self {
             Request::Get { key } => put(sink, &["GET", key]),
             Request::Set { key, value } => put(sink, &["SET", key, value]),
-            Request::SetWith { key, value, condition, get } => {
+            Request::SetWith { key, value, condition, get, expiry } => {
                 put(sink, &["SET", key, value]);
+                match expiry {
+                    SetExpiry::Clear => {}
+                    SetExpiry::Keep => sink.text("KEEPTTL"),
+                    SetExpiry::At(time) => {
+                        sink.text(time.option_name());
+                        sink.display(&time.value);
+                    }
+                }
                 match condition {
                     Some(SetCondition::IfAbsent) => sink.text("NX"),
                     Some(SetCondition::IfExists) => sink.text("XX"),
@@ -458,6 +772,35 @@ impl Request {
                 }
             }
             Request::SetNx { key, value } => put(sink, &["SETNX", key, value]),
+            Request::SetEx { key, value, time } => {
+                put(sink, &[if time.unit == TimeUnit::Seconds { "SETEX" } else { "PSETEX" }, key]);
+                sink.display(&time.value);
+                sink.text(value);
+            }
+            Request::GetEx { key, expiry } => {
+                put(sink, &["GETEX", key]);
+                match expiry {
+                    None => {}
+                    Some(GetExpiry::Persist) => sink.text("PERSIST"),
+                    Some(GetExpiry::At(time)) => {
+                        sink.text(time.option_name());
+                        sink.display(&time.value);
+                    }
+                }
+            }
+            Request::GetDel { key } => put(sink, &["GETDEL", key]),
+            Request::Expire { key, time, flags } => {
+                sink.text(&time.expire_command().to_ascii_uppercase());
+                sink.text(key);
+                sink.display(&time.value);
+                for (set, name) in [(flags.nx, "NX"), (flags.xx, "XX"), (flags.gt, "GT"), (flags.lt, "LT")] {
+                    if set {
+                        sink.text(name);
+                    }
+                }
+            }
+            Request::Ttl { key, kind } => put(sink, &[kind.command(), key]),
+            Request::Persist { key } => put(sink, &["PERSIST", key]),
             Request::StrLen { key } => put(sink, &["STRLEN", key]),
             Request::MGet { keys } => {
                 sink.text("MGET");
@@ -645,6 +988,14 @@ impl Request {
                 sink.text("COMMAND");
                 all(sink, args);
             }
+            Request::Multi => sink.text("MULTI"),
+            Request::Exec => sink.text("EXEC"),
+            Request::Discard => sink.text("DISCARD"),
+            Request::Watch { keys } => {
+                sink.text("WATCH");
+                all(sink, keys);
+            }
+            Request::Unwatch => sink.text("UNWATCH"),
         }
     }
 }
@@ -656,7 +1007,12 @@ impl Request {
         {
             // The C parser does not know the connection set-up commands.
             let name = input.split_whitespace().next().unwrap_or("");
-            if ["QUIT", "HELLO", "SELECT", "CLIENT", "COMMAND"].iter().any(|known| name.eq_ignore_ascii_case(known)) {
+            const RUST_ONLY: [&str; 23] = [
+                "QUIT", "HELLO", "SELECT", "CLIENT", "COMMAND", "SETEX", "PSETEX", "GETEX", "GETDEL", "EXPIRE",
+                "PEXPIRE", "EXPIREAT", "PEXPIREAT", "TTL", "PTTL", "EXPIRETIME", "PEXPIRETIME", "PERSIST",
+                "MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH",
+            ];
+            if RUST_ONLY.iter().any(|known| name.eq_ignore_ascii_case(known)) {
                 return Self::parse_rust(input);
             }
             return crate::ffi::parser::parse_request_fast(input);
@@ -687,7 +1043,7 @@ impl Request {
         let separate = match name.as_str() {
             "SET" | "SETNX" | "APPEND" => 2,
             "ECHO" => 1,
-            "JSON.SET" => 3,
+            "JSON.SET" | "SETEX" | "PSETEX" => 3,
             // The line protocol has always ignored what follows PING.
             "PING" => return Ok(Request::Ping),
             _ => usize::MAX,
@@ -764,28 +1120,143 @@ impl Request {
                     return Ok(Request::Set { key: take(&mut parts, 1), value: take(&mut parts, 2) });
                 }
                 // Options. Only a RESP request gets here with any: the
-                // value of a line is the rest of the line.
+                // value of a line is the rest of the line. As in Redis, the
+                // syntax of all of them is checked before the value of any.
                 let mut condition = None;
                 let mut get = false;
-                for option in &parts[3..] {
-                    let wanted = match option.to_ascii_uppercase().as_str() {
+                let mut keep = false;
+                let mut time: Option<(String, Option<String>)> = None;
+                let mut next = 3;
+                while next < parts.len() {
+                    let option = parts[next].to_ascii_uppercase();
+                    next += 1;
+                    let wanted = match option.as_str() {
                         "NX" => SetCondition::IfAbsent,
                         "XX" => SetCondition::IfExists,
                         "GET" => {
                             get = true;
                             continue;
                         }
-                        "EX" | "PX" | "EXAT" | "PXAT" | "KEEPTTL" => {
-                            return Err(DiskDBError::Command(expiry_option_refused(option)));
+                        "KEEPTTL" => {
+                            keep = true;
+                            continue;
                         }
-                        _ => return Err(DiskDBError::Command("ERR syntax error".to_string())),
+                        "EX" | "PX" | "EXAT" | "PXAT" => {
+                            if time.as_ref().is_some_and(|(chosen, _)| *chosen != option) {
+                                return Err(syntax_error());
+                            }
+                            time = Some((option, parts.get(next).cloned()));
+                            next += 1;
+                            continue;
+                        }
+                        _ => return Err(syntax_error()),
                     };
                     if condition.is_some_and(|chosen| chosen != wanted) {
-                        return Err(DiskDBError::Command("ERR syntax error".to_string()));
+                        return Err(syntax_error());
                     }
                     condition = Some(wanted);
                 }
-                Ok(Request::SetWith { key: take(&mut parts, 1), value: take(&mut parts, 2), condition, get })
+                let expiry = match (time, keep) {
+                    (Some(_), true) => return Err(syntax_error()),
+                    (Some((option, value)), false) => {
+                        let time = option_time(&option, value.as_ref())?;
+                        if !time.is_positive_and_in_range() {
+                            return Err(invalid_expire_time("set"));
+                        }
+                        SetExpiry::At(time)
+                    }
+                    (None, true) => SetExpiry::Keep,
+                    (None, false) => SetExpiry::Clear,
+                };
+                Ok(Request::SetWith { key: take(&mut parts, 1), value: take(&mut parts, 2), condition, get, expiry })
+            }
+            name @ ("SETEX" | "PSETEX") => {
+                if parts.len() != 4 {
+                    return Err(wrong_arity(name));
+                }
+                let value = parse_integer(&parts[2])
+                    .ok_or_else(|| DiskDBError::Command(NOT_AN_INTEGER_ARGUMENT.to_string()))?;
+                let time = if name == "SETEX" { ExpireTime::seconds(value) } else { ExpireTime::millis(value) };
+                if !time.is_positive_and_in_range() {
+                    return Err(invalid_expire_time(&name.to_ascii_lowercase()));
+                }
+                Ok(Request::SetEx { key: take(&mut parts, 1), value: take(&mut parts, 3), time })
+            }
+            "GETEX" => {
+                if parts.len() < 2 {
+                    return Err(wrong_arity("getex"));
+                }
+                let expiry = match parts.get(2).map(|option| option.to_ascii_uppercase()).as_deref() {
+                    None => None,
+                    Some("PERSIST") if parts.len() == 3 => Some(GetExpiry::Persist),
+                    Some(option @ ("EX" | "PX" | "EXAT" | "PXAT")) if parts.len() <= 4 => {
+                        let time = option_time(option, parts.get(3))?;
+                        if !time.is_positive_and_in_range() {
+                            return Err(invalid_expire_time("getex"));
+                        }
+                        Some(GetExpiry::At(time))
+                    }
+                    Some(_) => return Err(syntax_error()),
+                };
+                Ok(Request::GetEx { key: take(&mut parts, 1), expiry })
+            }
+            "GETDEL" => {
+                if parts.len() != 2 {
+                    return Err(wrong_arity("getdel"));
+                }
+                Ok(Request::GetDel { key: take(&mut parts, 1) })
+            }
+            name @ ("EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT") => {
+                if parts.len() < 3 {
+                    return Err(wrong_arity(name));
+                }
+                let mut flags = ExpireFlags::NONE;
+                for option in &parts[3..] {
+                    match option.to_ascii_uppercase().as_str() {
+                        "NX" => flags.nx = true,
+                        "XX" => flags.xx = true,
+                        "GT" => flags.gt = true,
+                        "LT" => flags.lt = true,
+                        _ => return Err(DiskDBError::Command(format!("ERR Unsupported option {}", option))),
+                    }
+                }
+                if flags.nx && (flags.xx || flags.gt || flags.lt) {
+                    return Err(DiskDBError::Command(
+                        "ERR NX and XX, GT or LT options at the same time are not compatible".to_string(),
+                    ));
+                }
+                if flags.gt && flags.lt {
+                    return Err(DiskDBError::Command(
+                        "ERR GT and LT options at the same time are not compatible".to_string(),
+                    ));
+                }
+                let value = parse_integer(&parts[2])
+                    .ok_or_else(|| DiskDBError::Command(NOT_AN_INTEGER_ARGUMENT.to_string()))?;
+                let time = match name {
+                    "EXPIRE" => ExpireTime::seconds(value),
+                    "PEXPIRE" => ExpireTime::millis(value),
+                    "EXPIREAT" => ExpireTime::at_seconds(value),
+                    _ => ExpireTime::at_millis(value),
+                };
+                Ok(Request::Expire { key: take(&mut parts, 1), time, flags })
+            }
+            name @ ("TTL" | "PTTL" | "EXPIRETIME" | "PEXPIRETIME") => {
+                if parts.len() != 2 {
+                    return Err(wrong_arity(name));
+                }
+                let kind = match name {
+                    "TTL" => TtlKind::Ttl,
+                    "PTTL" => TtlKind::PTtl,
+                    "EXPIRETIME" => TtlKind::ExpireTime,
+                    _ => TtlKind::PExpireTime,
+                };
+                Ok(Request::Ttl { key: take(&mut parts, 1), kind })
+            }
+            "PERSIST" => {
+                if parts.len() != 2 {
+                    return Err(wrong_arity("persist"));
+                }
+                Ok(Request::Persist { key: take(&mut parts, 1) })
             }
             "SETNX" => {
                 if parts.len() < 3 {
@@ -1305,6 +1776,25 @@ impl Request {
                 })
             }
             "COMMAND" => Ok(Request::CommandInfo { args: parts.drain(1..).collect() }),
+
+            // Transactions
+            "MULTI" | "EXEC" | "DISCARD" | "UNWATCH" => {
+                if parts.len() != 1 {
+                    return Err(wrong_arity(&parts[0]));
+                }
+                Ok(match parts[0].to_ascii_uppercase().as_str() {
+                    "MULTI" => Request::Multi,
+                    "EXEC" => Request::Exec,
+                    "DISCARD" => Request::Discard,
+                    _ => Request::Unwatch,
+                })
+            }
+            "WATCH" => {
+                if parts.len() < 2 {
+                    return Err(wrong_arity("watch"));
+                }
+                Ok(Request::Watch { keys: parts.drain(1..).collect() })
+            }
 
             cmd => Err(DiskDBError::InvalidCommand(cmd.to_string())),
         }

@@ -57,7 +57,7 @@ pub mod v2_reader;
 pub mod v2_writer;
 
 use crate::error::{DiskDBError, Result};
-use crate::storage::format::{FormatMarker, FORMAT_MARKER_KEY, MAX_SUPPORTED_FORMAT_VERSION};
+use crate::storage::format::{FormatMarker, FORMAT_MARKER_KEY, MAX_SUPPORTED_FORMAT_VERSION, NEWEST_LAYOUT};
 use crate::storage::rocksdb_storage::{format2_prefix_extractor, format2_table_settings, Format2Tuning};
 use crate::storage::v2::check;
 use crate::storage::v2::{V2Options, DEFAULT_INLINE_MAX_BYTES, DEFAULT_INLINE_MAX_ENTRIES};
@@ -634,7 +634,7 @@ fn open_source(path: &Path, warnings: &mut Vec<String>) -> Result<Source> {
                     "The database at {} is at {}, written by a newer DiskDB; this binary migrates only between storage formats 1 and {}",
                     path.display(),
                     marker,
-                    MAX_SUPPORTED_FORMAT_VERSION
+                    NEWEST_LAYOUT
                 )));
             }
             if marker.min_reader_version >= 2 {

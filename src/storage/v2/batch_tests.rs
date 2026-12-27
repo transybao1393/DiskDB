@@ -117,10 +117,16 @@ impl Fixture {
         let ops = outcome.batch.as_ref().map(operations).unwrap_or_default();
         if let Some(batch) = outcome.batch {
             let before = self.sequence();
+            // The first batch that stores an expiry time also carries the
+            // storage format marker, in the same batch.
+            let marker_before = self.engine().marker();
+            let stores_expiry = outcome.effects.expiry_writes > 0;
             self.engine().apply(batch, outcome.effects).await.unwrap();
+            let marked = u64::from(self.engine().marker() != marker_before);
+            assert_eq!(marked == 1, stores_expiry && marker_before.needs_expiry_mark(), "{:?}", line);
             // Every operation of a batch takes one sequence number, and
             // nothing else was written.
-            assert_eq!(self.sequence(), before + ops.len() as u64, "{:?}", line);
+            assert_eq!(self.sequence(), before + ops.len() as u64 + marked, "{:?}", line);
         }
         (outcome.reply, ops)
     }

@@ -238,19 +238,98 @@ class DiskDB:
 
     # String Operations
     
-    def set(self, key: str, value: str) -> bool:
+    def set(self, key: str, value: str, ex: Optional[int] = None, px: Optional[int] = None,
+            exat: Optional[int] = None, pxat: Optional[int] = None, keepttl: bool = False,
+            nx: bool = False, xx: bool = False, get: bool = False) -> Union[bool, Optional[str]]:
         """
         Set key to hold the string value.
         
         Args:
             key: The key
             value: The value to set
+            ex: Time to live in seconds
+            px: Time to live in milliseconds
+            exat: Time of expiry in Unix seconds
+            pxat: Time of expiry in Unix milliseconds
+            keepttl: Keep the expiry time the key has (without it, and
+                without a time, SET removes the expiry time)
+            nx: Set only if the key does not exist
+            xx: Set only if the key exists
+            get: Return the old value instead of True or False
             
+        Returns:
+            True if the key was set, False if nx or xx kept it from being
+            set. With get=True: the old value, or None if there was none.
+            
+        The expiry options need a database in storage format 2.
+        """
+        args = ["SET", key, value]
+        for name, option in (("EX", ex), ("PX", px), ("EXAT", exat), ("PXAT", pxat)):
+            if option is not None:
+                args.extend([name, int(option)])
+        if keepttl:
+            args.append("KEEPTTL")
+        if nx:
+            args.append("NX")
+        if xx:
+            args.append("XX")
+        if get:
+            args.append("GET")
+        response = self._execute(*args)
+        if get:
+            return response
+        return response == "OK"
+    
+    def setex(self, key: str, seconds: int, value: str) -> bool:
+        """
+        Set key to value with a time to live in seconds.
+        
         Returns:
             True if successful
         """
-        response = self._execute("SET", key, value)
-        return response == "OK"
+        return self._execute("SETEX", key, int(seconds), value) == "OK"
+    
+    def psetex(self, key: str, milliseconds: int, value: str) -> bool:
+        """
+        Set key to value with a time to live in milliseconds.
+        
+        Returns:
+            True if successful
+        """
+        return self._execute("PSETEX", key, int(milliseconds), value) == "OK"
+    
+    def getex(self, key: str, ex: Optional[int] = None, px: Optional[int] = None,
+              exat: Optional[int] = None, pxat: Optional[int] = None, persist: bool = False) -> Optional[str]:
+        """
+        Get the value of key and set or remove its expiry time.
+        
+        Args:
+            key: The key
+            ex: Time to live in seconds
+            px: Time to live in milliseconds
+            exat: Time of expiry in Unix seconds
+            pxat: Time of expiry in Unix milliseconds
+            persist: Remove the expiry time
+            
+        Returns:
+            The value or None if key doesn't exist
+        """
+        args = ["GETEX", key]
+        for name, option in (("EX", ex), ("PX", px), ("EXAT", exat), ("PXAT", pxat)):
+            if option is not None:
+                args.extend([name, int(option)])
+        if persist:
+            args.append("PERSIST")
+        return self._execute(*args)
+    
+    def getdel(self, key: str) -> Optional[str]:
+        """
+        Get the value of key and delete the key.
+        
+        Returns:
+            The value or None if key doesn't exist
+        """
+        return self._execute("GETDEL", key)
     
     def get(self, key: str) -> Optional[str]:
         """
@@ -856,8 +935,162 @@ class DiskDB:
         response = self._execute("DEL", *keys)
         return int(response)
     
+    # Expiry Operations (storage format 2)
+    
+    def _expire(self, command: str, key: str, when: int, nx: bool, xx: bool, gt: bool, lt: bool) -> bool:
+        args = [command, key, int(when)]
+        for name, option in (("NX", nx), ("XX", xx), ("GT", gt), ("LT", lt)):
+            if option:
+                args.append(name)
+        return int(self._execute(*args)) == 1
+    
+    def expire(self, key: str, seconds: int, nx: bool = False, xx: bool = False,
+               gt: bool = False, lt: bool = False) -> bool:
+        """
+        Set the time to live of key, in seconds.
+        
+        Args:
+            key: The key
+            seconds: Time to live; zero or less deletes the key
+            nx: Only if the key has no expiry time
+            xx: Only if the key has an expiry time
+            gt: Only if the new expiry time is later than the current one
+            lt: Only if the new expiry time is earlier than the current one
+            
+        Returns:
+            True if the time was set, False if the key doesn't exist or
+            the condition did not hold
+        """
+        return self._expire("EXPIRE", key, seconds, nx, xx, gt, lt)
+    
+    def pexpire(self, key: str, milliseconds: int, nx: bool = False, xx: bool = False,
+                gt: bool = False, lt: bool = False) -> bool:
+        """Set the time to live of key, in milliseconds. See expire()."""
+        return self._expire("PEXPIRE", key, milliseconds, nx, xx, gt, lt)
+    
+    def expireat(self, key: str, when: int, nx: bool = False, xx: bool = False,
+                 gt: bool = False, lt: bool = False) -> bool:
+        """Set the time at which key expires, in Unix seconds. See expire()."""
+        return self._expire("EXPIREAT", key, when, nx, xx, gt, lt)
+    
+    def pexpireat(self, key: str, when: int, nx: bool = False, xx: bool = False,
+                  gt: bool = False, lt: bool = False) -> bool:
+        """Set the time at which key expires, in Unix milliseconds. See expire()."""
+        return self._expire("PEXPIREAT", key, when, nx, xx, gt, lt)
+    
+    def ttl(self, key: str) -> int:
+        """
+        Time to live of key in seconds.
+        
+        Returns:
+            The seconds left, -1 if the key has no expiry time, -2 if the
+            key doesn't exist
+        """
+        return int(self._execute("TTL", key))
+    
+    def pttl(self, key: str) -> int:
+        """Time to live of key in milliseconds; -1 and -2 as ttl()."""
+        return int(self._execute("PTTL", key))
+    
+    def expiretime(self, key: str) -> int:
+        """Time at which key expires, in Unix seconds; -1 and -2 as ttl()."""
+        return int(self._execute("EXPIRETIME", key))
+    
+    def pexpiretime(self, key: str) -> int:
+        """Time at which key expires, in Unix milliseconds; -1 and -2 as ttl()."""
+        return int(self._execute("PEXPIRETIME", key))
+    
+    def persist(self, key: str) -> bool:
+        """
+        Remove the expiry time of key.
+        
+        Returns:
+            True if the key had one
+        """
+        return int(self._execute("PERSIST", key)) == 1
+    
+    # Transactions
+
+    def watch(self, *keys: str) -> bool:
+        """
+        Watch keys until the next transaction() on this connection.
+
+        If any of them is written (by anyone, this connection included)
+        before that transaction, the transaction runs nothing and
+        transaction() returns None. Needs storage format 2.
+
+        Raises:
+            CommandError: with no keys, or in a format-1 database
+        """
+        return self._execute("WATCH", *keys) == "OK"
+
+    def unwatch(self) -> bool:
+        """Forget every key this connection watches."""
+        return self._execute("UNWATCH") == "OK"
+
+    def transaction(self, commands: Iterable[Iterable[Any]]) -> Optional[List[Any]]:
+        """
+        Run several commands as one transaction (MULTI ... EXEC).
+
+        Either every command runs or none does, no other client's command
+        runs in between, and all their writes reach the disk in one write.
+        The commands are given as argument lists and sent in one round
+        trip:
+
+            replies = db.transaction([
+                ("DECRBY", "stock", 1),
+                ("RPUSH", "orders", "order-17"),
+            ])
+
+        Returns:
+            The raw reply of each command, in order: str, int, None or
+            list, as the server sent it (not converted as the typed
+            methods convert theirs). A command that failed while it ran,
+            such as one against a key of the wrong type, has a
+            CommandError instance in its place; the other commands ran.
+            None if a key this connection watches was written since
+            watch(): nothing ran, and the caller would read again and
+            retry.
+
+        Raises:
+            CommandError: a command was refused when it was queued (an
+                unknown command, a wrong number of arguments, a command
+                not allowed in a transaction). Nothing ran.
+        """
+        commands = [tuple(command) for command in commands]
+        for command in commands:
+            if not command:
+                raise CommandError("a command of a transaction has no name")
+        self._ensure_connected()
+        request = [self._encode(("MULTI",))]
+        request.extend(self._encode(command) for command in commands)
+        request.append(self._encode(("EXEC",)))
+        try:
+            self.socket.sendall(b"".join(request))
+            # Every reply is read, so that the connection stays usable
+            # whatever was refused.
+            started = self._read_reply()
+            queued = [self._read_reply() for _ in commands]
+            result = self._read_reply()
+        except socket.timeout:
+            self.close()
+            raise TimeoutError("Operation timed out")
+        except socket.error as e:
+            self.close()
+            raise ConnectionError(f"Connection error: {e}")
+
+        if isinstance(started, CommandError):
+            # MULTI was refused: the commands ran one by one, which is
+            # not what was asked for. Say so.
+            raise started
+        for reply in queued:
+            if isinstance(reply, CommandError):
+                raise reply
+        if isinstance(result, CommandError):
+            raise result
+        return result
+
     # Aliases for common operations
-    setex = set  # For compatibility
     setnx = set  # For compatibility
     
     # Context manager support

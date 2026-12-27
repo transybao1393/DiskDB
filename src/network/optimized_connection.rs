@@ -8,7 +8,8 @@ use crate::connection::{
 use crate::error::{Result, DiskDBError};
 use crate::network::buffer_pool::{BufferPool, GLOBAL_BUFFER_POOL};
 use crate::protocol::Request;
-use crate::resp::{self, ReplyShape};
+use crate::resp;
+use crate::session::Session;
 use crate::shutdown::ShutdownSignal;
 use bytes::{BufMut, BytesMut};
 use log::{error, info, trace};
@@ -172,7 +173,7 @@ impl OptimizedConnection {
         addr: &str,
         buffer_pool: &BufferPool,
         limits: ConnectionLimits,
-        mut auth: ConnectionAuth,
+        auth: ConnectionAuth,
         mut shutdown: ShutdownSignal,
         close_order: CloseOrder,
     ) -> Result<()>
@@ -180,6 +181,9 @@ impl OptimizedConnection {
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
     {
+        // Dropped when this returns: a transaction that was being queued
+        // is never run, and the watched keys are forgotten.
+        let mut auth = Session::new(auth, &limits);
         let mut reader = BufReader::with_capacity(64 * 1024, Prefetch::new(reader));
         let mut pipeline: Vec<Queued> = Vec::with_capacity(MAX_PIPELINE_DEPTH);
         let mut response_buffer = buffer_pool.get(4096).await;
@@ -309,7 +313,7 @@ impl OptimizedConnection {
     async fn process_pipeline<W, R>(
         pipeline: &mut Vec<Queued>,
         executor: &CommandExecutor,
-        auth: &mut ConnectionAuth,
+        auth: &mut Session,
         response_buffer: &mut BytesMut,
         writer: &mut W,
         input: &mut Prefetch<R>,
@@ -329,15 +333,14 @@ impl OptimizedConnection {
         for queued in pipeline.drain(..) {
             let close_after = match queued {
                 Queued::Line(request) => {
-                    let (response, close_after) = auth.run(request, executor).await;
-                    response_buffer.put(response.to_string().as_bytes());
-                    close_after
+                    let answer = auth.run(request, executor).await;
+                    response_buffer.put(answer.response.to_string().as_bytes());
+                    answer.close
                 }
                 Queued::Resp(request) => {
-                    let shape = ReplyShape::of(&request);
-                    let (response, close_after) = auth.run(request, executor).await;
-                    resp::encode_response(&response, shape, response_buffer);
-                    close_after
+                    let answer = auth.run(request, executor).await;
+                    resp::encode_reply(&answer.response, &answer.shapes, response_buffer);
+                    answer.close
                 }
                 Queued::RespProtocolError(message) => {
                     resp::encode_error(&resp_protocol_error(&message), response_buffer);

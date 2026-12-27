@@ -367,14 +367,14 @@ impl V2Engine {
     /// pushes and pops run. A key that holds no list in the snapshot has no
     /// items. The snapshot is taken and released here.
     fn window_in_snapshot(&self, key: &str, start: i64, stop: i64, now: u64) -> Result<Vec<String>> {
-        let snapshot = self.db.snapshot();
-        let record = snapshot.get_pinned(key.as_bytes())?;
+        let view = self.view();
+        let record = self.read_in(&view, key)?;
         let state = State::of(key, record.as_deref(), now)?;
         match state.stored::<ListBody>(key, ValueType::List)? {
             None => Ok(Vec::new()),
             Some(Stored::Inline(existing)) => inline_window(key, existing.body, start, stop),
             Some(Stored::PerElement { body, .. }) => {
-                element_window(self.scan_in(&snapshot, body.cid, PART_MAIN), key, &body, start, stop)
+                element_window(self.scan_in(&view, body.cid, PART_MAIN), key, &body, start, stop)
             }
         }
     }

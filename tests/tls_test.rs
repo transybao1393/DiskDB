@@ -526,3 +526,39 @@ async fn a_tls_pipeline_written_in_full_before_reading_completes() {
             .unwrap_or_else(|_| panic!("{} server: the pipelining client failed", kind));
     }
 }
+
+/// `MULTI`/`EXEC` and `WATCH` over TLS, on both servers, in both protocols.
+#[tokio::test]
+async fn transactions_work_over_tls() {
+    for kind in ["basic", "optimized"] {
+        let (_dir, cert, port) = start_tls_server_with(kind, |_| {}).await;
+        let mut client = Client::connect(port, &cert).await;
+        let mut other = Client::connect(port, &cert).await;
+
+        // The line protocol, one request at a time.
+        assert_eq!(client.command("MULTI").await, "OK", "{}", kind);
+        assert_eq!(client.command("SET a 1").await, "QUEUED", "{}", kind);
+        assert_eq!(client.command("INCR a").await, "QUEUED", "{}", kind);
+        assert_eq!(other.command("GET a").await, "(nil)", "{}", kind);
+        client.send("EXEC\n").await;
+        assert_eq!(client.read_line().await, "OK", "{}", kind);
+        assert_eq!(client.read_line().await, "2", "{}", kind);
+        assert_eq!(other.command("GET a").await, "2", "{}", kind);
+
+        // RESP, written at once, as a client's pipeline is.
+        client
+            .send("*1\r\n$5\r\nMULTI\r\n*2\r\n$4\r\nINCR\r\n$1\r\na\r\n*2\r\n$3\r\nGET\r\n$1\r\na\r\n*1\r\n$4\r\nEXEC\r\n")
+            .await;
+        for expected in ["+OK", "+QUEUED", "+QUEUED", "*2", ":3", "$1", "3"] {
+            assert_eq!(client.read_line().await, expected, "{}", kind);
+        }
+
+        // A watched key written by another connection.
+        assert_eq!(client.command("WATCH a").await, "OK", "{}", kind);
+        assert_eq!(other.command("SET a 10").await, "OK", "{}", kind);
+        assert_eq!(client.command("MULTI").await, "OK", "{}", kind);
+        assert_eq!(client.command("INCR a").await, "QUEUED", "{}", kind);
+        assert_eq!(client.command("EXEC").await, "(nil)", "{}", kind);
+        assert_eq!(other.command("GET a").await, "10", "{}", kind);
+    }
+}

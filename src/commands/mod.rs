@@ -2,7 +2,7 @@ use crate::clock::{Clock, SystemClock};
 use crate::data_types::{parse_stream_range, DataType, XAddId, NOT_A_FLOAT, WRONGTYPE};
 use crate::error::{DiskDBError, Result};
 use crate::metrics::Metrics;
-use crate::protocol::{Request, Response, SetCondition};
+use crate::protocol::{expiry_needs_format2, GetExpiry, Request, Response, SetCondition, SetExpiry, TTL_NO_KEY};
 use crate::scan;
 use crate::storage::engine::EngineContext;
 use crate::storage::Storage;
@@ -11,7 +11,12 @@ use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
+
+mod transaction;
+
+pub use transaction::{TransactionOutcome, Watch};
+pub(crate) use transaction::{NOT_IN_A_TRANSACTION, TRANSACTIONS_NEED_FORMAT2};
 
 /// Number of lock stripes guarding read-modify-write commands.
 const LOCK_STRIPES: usize = 256;
@@ -34,6 +39,57 @@ pub struct CommandExecutor {
     executing: Arc<AtomicUsize>,
     /// What `INFO`, `SLOWLOG` and the metrics endpoint report.
     metrics: Arc<Metrics>,
+    /// Where the walk of [`CommandExecutor::sweep_expired`] is. Held for
+    /// the whole of a sweep, so sweeps run one at a time.
+    sweep: Mutex<SweepState>,
+    /// True while a background sweeper runs on this executor.
+    sweeper_running: std::sync::atomic::AtomicBool,
+    /// The world lock. Every command holds it shared while it runs, taken
+    /// before its key locks, and so does the sweeper for each key it
+    /// removes; a transaction holds it exclusively, so that nothing else
+    /// runs while it does. See [`transaction`].
+    ///
+    /// Tokio's lock is fair: once a transaction waits for it, commands
+    /// that arrive wait behind the transaction, so a stream of commands
+    /// cannot keep a transaction waiting for ever.
+    world: RwLock<()>,
+    /// Which connection watches which key.
+    watches: Arc<transaction::WatchRegistry>,
+}
+
+/// Where the walk over the keys that removes expired ones has got to.
+#[derive(Default)]
+struct SweepState {
+    /// The last key the walk looked at; `None` before the first key.
+    after: Option<Vec<u8>>,
+    /// Keys with an expiry time seen, and expired keys removed, since the
+    /// walk was last at the first key.
+    pass_with_expiry: u64,
+    pass_removed: u64,
+    /// [`CommandEngine::expiry_generation`](crate::storage::engine::CommandEngine::expiry_generation)
+    /// when the walk was last at the first key.
+    pass_generation: u64,
+    /// Set when a whole walk found no key with an expiry time, to the
+    /// generation it found that at: until the generation changes there is
+    /// nothing for a sweep to find.
+    nothing_since: Option<u64>,
+}
+
+/// What one call of [`CommandExecutor::sweep_expired`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SweepReport {
+    /// Keys looked at.
+    pub scanned: u64,
+    /// Expired keys removed.
+    pub removed: u64,
+    /// Expired keys that could not be removed; each is logged.
+    pub failed: u64,
+    /// True if the walk reached the last key: the next sweep begins at the
+    /// first one.
+    pub finished_pass: bool,
+    /// True if nothing was looked at because the last whole walk found no
+    /// key with an expiry time and none has been written since.
+    pub idle: bool,
 }
 
 /// Counts a command as executing until dropped, so that a cancelled command
@@ -63,13 +119,110 @@ impl CommandExecutor {
     /// [`ManualClock`](crate::clock::ManualClock) to make time-dependent
     /// replies repeatable.
     pub fn with_clock(storage: Arc<dyn Storage>, clock: Arc<dyn Clock>) -> Self {
+        let metrics = Arc::new(Metrics::new());
         Self {
             storage,
             locks: (0..LOCK_STRIPES).map(|_| Mutex::new(())).collect(),
             clock,
             executing: Arc::new(AtomicUsize::new(0)),
-            metrics: Arc::new(Metrics::new()),
+            watches: Arc::new(transaction::WatchRegistry::new(metrics.clone())),
+            metrics,
+            sweep: Mutex::new(SweepState::default()),
+            sweeper_running: std::sync::atomic::AtomicBool::new(false),
+            world: RwLock::new(()),
         }
+    }
+
+    /// The clock this executor takes the time from.
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
+    }
+
+    /// Claim the one background sweeper this executor may have. False if
+    /// it has one already. See [`crate::sweeper`].
+    pub(crate) fn claim_sweeper(&self) -> bool {
+        !self.sweeper_running.swap(true, Ordering::AcqRel)
+    }
+
+    /// Give the claim of [`CommandExecutor::claim_sweeper`] back.
+    pub(crate) fn release_sweeper(&self) {
+        self.sweeper_running.store(false, Ordering::Release);
+    }
+
+    /// Remove expired keys: look at the next `budget` keys of a walk over
+    /// the whole database and delete those whose expiry time has been
+    /// reached on this executor's clock.
+    ///
+    /// Expired keys are invisible to every command whether or not this is
+    /// ever called; what it gives back is their disk space. Each call goes
+    /// on where the last one stopped, and after the last key the walk
+    /// begins again at the first. A key is removed the way `DEL` removes
+    /// it: under its lock, after its header has been read again and found
+    /// still expired, in one batch that also tears down a per-element
+    /// collection. A key that a command has written again in the meantime
+    /// is therefore left alone.
+    ///
+    /// A server runs this in the background (see [`crate::sweeper`]). A
+    /// program that embeds a [`Database`](crate::Database) and gives keys
+    /// expiry times calls it now and then. On a database in storage format
+    /// 1, which has no expiry, it does nothing.
+    pub async fn sweep_expired(&self, budget: usize) -> Result<SweepReport> {
+        let mut report = SweepReport::default();
+        let Some(engine) = self.storage.command_engine() else {
+            return Ok(report);
+        };
+        if budget == 0 {
+            return Ok(report);
+        }
+        let _executing = Executing::new(&self.executing);
+        let mut state = self.sweep.lock().await;
+        if state.nothing_since == Some(engine.expiry_generation()) {
+            report.idle = true;
+            return Ok(report);
+        }
+        state.nothing_since = None;
+        if state.after.is_none() {
+            state.pass_with_expiry = 0;
+            state.pass_removed = 0;
+            state.pass_generation = engine.expiry_generation();
+        }
+        let scan = engine.expired_keys(state.after.clone(), budget, self.clock.now_ms()).await?;
+        report.scanned = scan.scanned;
+        for key in &scan.expired {
+            // Like a command: never while a transaction runs. Taken for
+            // each key, so that a transaction waits for one removal at
+            // most.
+            let _world = self.world.read().await;
+            let _guard = self.locks[Self::stripe(key)].lock().await;
+            // The clock is read again under the lock: the time a command
+            // on this key would see.
+            match engine.remove_if_expired(key, self.clock.now_ms()).await {
+                Ok(true) => {
+                    report.removed += 1;
+                    // The removal of a watched key is a change to it.
+                    self.watches.touch(std::slice::from_ref(key));
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    report.failed += 1;
+                    self.metrics.sweep_failed();
+                    log::error!("The expired key {:?} could not be removed: {}", key, error);
+                }
+            }
+        }
+        state.pass_with_expiry += scan.with_expiry;
+        state.pass_removed += report.removed;
+        state.after = scan.next;
+        self.metrics.sweep_ran(report.scanned, report.removed);
+        if state.after.is_none() {
+            report.finished_pass = true;
+            let left = state.pass_with_expiry.saturating_sub(state.pass_removed);
+            self.metrics.sweep_pass_finished(left);
+            if state.pass_with_expiry == 0 && engine.expiry_generation() == state.pass_generation {
+                state.nothing_since = Some(state.pass_generation);
+            }
+        }
+        Ok(report)
     }
 
     /// The counters of this executor: every command it has executed, the
@@ -101,6 +254,11 @@ impl CommandExecutor {
             Request::Set { key, .. }
             | Request::SetWith { key, .. }
             | Request::SetNx { key, .. }
+            | Request::SetEx { key, .. }
+            | Request::GetEx { key, .. }
+            | Request::GetDel { key }
+            | Request::Expire { key, .. }
+            | Request::Persist { key }
             | Request::HSetMany { key, .. }
             | Request::Incr { key }
             | Request::Decr { key }
@@ -207,9 +365,16 @@ impl CommandExecutor {
             Request::Info => return Ok(self.info(None)),
             Request::InfoSection { section } => return Ok(self.info(Some(&section))),
             Request::Slowlog { action } => return Ok(self.metrics.slowlog_reply(action)),
+            // The count is taken from one iterator, which sees the
+            // database as of one moment: a transaction is in it whole or
+            // not at all. So the walk, which can be long, does not hold
+            // the world lock and keeps no transaction waiting.
             Request::DbSize => {
                 let keys = self.storage.key_count(self.clock.now_ms()).await?;
                 return Ok(Response::Integer(i64::try_from(keys).unwrap_or(i64::MAX)));
+            }
+            Request::Multi | Request::Exec | Request::Discard | Request::Watch { .. } | Request::Unwatch => {
+                return Ok(Self::transaction_command_outside_a_connection());
             }
             other => other,
         };
@@ -218,20 +383,43 @@ impl CommandExecutor {
             Err(reply) => return Ok(reply),
         };
 
+        // A backup is a checkpoint, which RocksDB takes as of one moment
+        // by itself, and it can take long: it does not hold the world
+        // lock either.
+        let _world = match request {
+            Request::Backup { .. } => None,
+            _ => Some(self.world.read().await),
+        };
+
         // Take stripes in ascending order so multi-key commands cannot deadlock.
-        let mut stripes: Vec<usize> = Self::write_keys(&request)
-            .into_iter()
-            .map(Self::stripe)
-            .collect();
+        let keys = Self::write_keys(&request);
+        let writes = !keys.is_empty();
+        let mut stripes: Vec<usize> = keys.iter().copied().map(Self::stripe).collect();
         stripes.sort_unstable();
         stripes.dedup();
+        // Once a key has been watched, the keys a command writes are kept
+        // to mark their watches afterwards.
+        let written: Option<Vec<String>> =
+            self.watches.ever_used().then(|| keys.into_iter().map(str::to_string).collect());
 
         let mut guards = Vec::with_capacity(stripes.len());
         for stripe in stripes {
             guards.push(self.locks[stripe].lock().await);
         }
 
-        self.execute_locked(request).await
+        let result = self.execute_locked(request).await;
+        // Still under the world lock: a transaction that arrives sees the
+        // mark of every write that ran before it. A command that answered
+        // with an error changed nothing.
+        if writes && matches!(&result, Ok(reply) if !matches!(reply, Response::Error(_))) {
+            match &written {
+                Some(keys) => self.watches.touch(keys),
+                // The first `WATCH` ever arrived while this command ran,
+                // and its keys were not kept: every watch is marked.
+                None => self.watches.touch_all(),
+            }
+        }
+        result
     }
 
     async fn execute_locked(&self, request: Request) -> Result<Response> {
@@ -255,8 +443,43 @@ impl CommandExecutor {
                 self.storage.set(&key, DataType::String(value)).await?;
                 Ok(Response::Ok)
             }
-            Request::SetWith { key, value, condition, get } => {
+            // Format 1 has nowhere to keep an expiry time. What would set
+            // one is refused; what asks about one or removes one is
+            // answered, since no key has one.
+            Request::SetWith { expiry: SetExpiry::At(time), .. } => {
+                Ok(Response::Error(expiry_needs_format2(&format!("SET with {}", time.option_name()))))
+            }
+            Request::SetWith { key, value, condition, get, expiry: SetExpiry::Clear | SetExpiry::Keep } => {
                 self.set_with_format1(&key, value, condition, get, (Response::Ok, Response::Null)).await
+            }
+            Request::SetEx { time, .. } => Ok(Response::Error(expiry_needs_format2(
+                if time.unit == crate::protocol::TimeUnit::Seconds { "SETEX" } else { "PSETEX" },
+            ))),
+            Request::GetEx { expiry: Some(GetExpiry::At(time)), .. } => {
+                Ok(Response::Error(expiry_needs_format2(&format!("GETEX with {}", time.option_name()))))
+            }
+            Request::GetEx { key, expiry: None | Some(GetExpiry::Persist) } => match self.storage.get(&key).await? {
+                Some(DataType::String(value)) => Ok(Response::String(Some(value))),
+                Some(_) => Ok(Response::Error(WRONGTYPE.to_string())),
+                None => Ok(Response::Null),
+            },
+            Request::GetDel { key } => match self.storage.get(&key).await? {
+                Some(DataType::String(value)) => {
+                    self.storage.delete(&key).await?;
+                    Ok(Response::String(Some(value)))
+                }
+                Some(_) => Ok(Response::Error(WRONGTYPE.to_string())),
+                None => Ok(Response::Null),
+            },
+            Request::Expire { time, .. } => Ok(Response::Error(expiry_needs_format2(time.expire_command()))),
+            Request::Ttl { key, .. } => {
+                Ok(Response::Integer(if self.storage.exists(&key).await? { -1 } else { TTL_NO_KEY }))
+            }
+            Request::Persist { key } => {
+                // Checks the key as every command does; no key has an
+                // expiry time to remove.
+                self.storage.exists(&key).await?;
+                Ok(Response::Integer(0))
             }
             Request::SetNx { key, value } => {
                 let replies = (Response::Integer(1), Response::Integer(0));
@@ -670,6 +893,9 @@ impl CommandExecutor {
             Request::Info | Request::InfoSection { .. } | Request::DbSize | Request::Slowlog { .. } => Err(
                 DiskDBError::Database("INFO, DBSIZE and SLOWLOG are answered before the storage format is looked at".to_string()),
             ),
+            Request::Multi | Request::Exec | Request::Discard | Request::Watch { .. } | Request::Unwatch => {
+                Ok(Self::transaction_command_outside_a_connection())
+            }
         }
     }
 

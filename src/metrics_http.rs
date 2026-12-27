@@ -11,6 +11,7 @@ use crate::commands::CommandExecutor;
 use crate::config::Config;
 use crate::listener::Listeners;
 use crate::metrics::ServerInfo;
+use crate::sweeper::{Sweeper, SweeperSettings};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -29,10 +30,12 @@ const MAX_CONCURRENT_REQUESTS: usize = 16;
 const LINGER_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_DISCARDED_BYTES: usize = 64 * 1024;
 
-/// What a serving server reports and runs beside its client connections.
-/// Dropping it stops the metrics endpoint.
+/// What a serving server reports and runs beside its client connections:
+/// the metrics endpoint, and the sweeper that removes expired keys.
+/// Dropping it stops both.
 pub(crate) struct Observation {
     endpoint: Option<JoinHandle<()>>,
+    sweeper: Option<Sweeper>,
 }
 
 impl Observation {
@@ -50,12 +53,22 @@ impl Observation {
             metrics_addr: listeners.metrics_addr(),
         });
         let endpoint = listeners.take_metrics().map(|listener| tokio::spawn(serve(listener, executor.clone())));
-        Observation { endpoint }
+        // Only a database that can hold expiry times has anything to sweep.
+        let sweeper = match executor.storage().command_engine() {
+            Some(_) => Sweeper::start(executor.clone(), SweeperSettings::from(config)),
+            None => None,
+        };
+        Observation { endpoint, sweeper }
     }
 
     /// Stop the metrics endpoint and wait until it has let go of the
     /// executor, and with it of the storage.
     pub(crate) async fn stop(mut self) {
+        // Before the storage is flushed and closed: the sweep in progress
+        // finishes, and no other begins.
+        if let Some(sweeper) = self.sweeper.take() {
+            sweeper.stop().await;
+        }
         if let Some(endpoint) = self.endpoint.take() {
             endpoint.abort();
             let _ = endpoint.await;

@@ -6,6 +6,53 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Rel
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **Nothing is converted, and a database that does not use expiry is not changed at all.** The layout of storage format 2 is the same. The first write that stores an expiry time changes the database's format record from `(2, 2)` to `(3, 2)` (format version 3, readable by version 2), in the same atomic write.
+- **Going back to 3.0.0** with a database marked `(3, 2)`: 3.0.0 opens it, hides expired keys and keeps expiry times on writes, but it has no expiry commands and no sweeper, so expired keys stay on disk; its `diskdb migrate` refuses the database as written by a newer version. A database in which no expiry time was ever stored goes back without any difference.
+- **A background task now reads the database.** On a format-2 database the server starts a sweeper that looks at up to 1,000 keys every 100 ms once any key has an expiry time, and nothing while none has. `DISKDB_EXPIRE_SWEEP_INTERVAL_MS=0` turns it off.
+- **The `SET` options `EX`, `PX`, `EXAT`, `PXAT` and `KEEPTTL` now work** in a format-2 database, where 3.0.0 refused them. A program that relied on the refusal now sets keys that expire.
+- **The system clock matters** once keys have expiry times: they are absolute Unix times. Keep the clock synchronised. See "Key expiry" in the README for what the sweeper does when the clock jumps.
+- **Every command now takes a shared lock** that `EXEC` takes exclusively, so that a transaction runs alone. Commands run concurrently as before; a pipelined `GET`/`SET` benchmark showed no difference. While an `EXEC` runs, and while one waits to start, other commands wait: a long transaction is a pause for every client.
+- **`redis-py`'s `pipeline()` now runs as a transaction** against a format-2 database, since `MULTI` and `EXEC` exist; with 3.0.0 it failed with `unknown command` unless called with `transaction=False`.
+- **`INFO` has a ninth section, `transactions`.**
+- **Programs that use DiskDB's Rust types** need changes to compile: `Request` has new variants (`SetEx`, `GetEx`, `GetDel`, `Expire`, `Ttl`, `Persist`) and `Request::SetWith` a new field `expiry`; `Config` has four new fields; `CommandEngine` has three new methods with default bodies; `FormatMarker`'s constant `MAX_SUPPORTED_FORMAT_VERSION` is 3. For transactions: `Request` has the variants `Multi`, `Exec`, `Discard`, `Watch` and `Unwatch`; `Config` and `ConnectionLimits` have the field `max_transaction_commands`; `CommandEngine` has the methods `holds_expired` and `begin_transaction`, with default bodies.
+
+### Added
+
+- **Key expiry**, in storage format 2: `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT` with `NX`, `XX`, `GT` and `LT`; `TTL`, `PTTL`, `EXPIRETIME`, `PEXPIRETIME`; `PERSIST`; `SET` with `EX`, `PX`, `EXAT`, `PXAT` and `KEEPTTL` (over RESP, combined with `NX`, `XX` and `GET`); `SETEX`, `PSETEX`; `GETEX` with `EX`, `PX`, `EXAT`, `PXAT` and `PERSIST`. Replies and error texts are those of Redis 8. A key is gone for every command from the millisecond it expires; `SET` without `KEEPTTL` and `MSET` clear the expiry time and every other write to a live value keeps it; a time that has already passed deletes the key at once. All but the `SET` options work in the line protocol too.
+- **`GETDEL`**, in both storage formats.
+- **A sweeper that removes expired keys in the background**, started by both servers on a format-2 database and stopped on shutdown. It walks the keys in order with a budget per run, deletes each expired key under its per-key lock in one write, and rests while no key has an expiry time. It removes nothing while the system clock is more than 10 seconds ahead of the time that really passed, until the clock is back or five minutes have gone by. Settings: `DISKDB_EXPIRE_SWEEP_INTERVAL_MS` (default 100, `0` is off), `DISKDB_EXPIRE_SWEEP_BUDGET` (1000, `0` is off), `DISKDB_EXPIRE_CLOCK_JUMP_MS` (10000), `DISKDB_EXPIRE_CLOCK_HOLD_SECS` (300); an invalid value stops the server with exit status 2. `diskdb check` and `diskdb migrate` start no sweeper.
+- **`INFO expiry`**, a new section: `expire_sweeper`, `expire_sweep_interval_ms`, `expire_sweep_budget`, `expired_keys`, `expire_sweep_runs`, `expire_sweep_keys_scanned`, `expire_sweep_passes`, `expire_sweep_skipped_clock_jumps`, `expire_sweep_errors`, `keys_with_expiry_at_last_pass`. `expired_keys` is also in `INFO stats`. The metrics endpoint has the same numbers as `diskdb_expire_sweeper_enabled`, `diskdb_expired_keys_total`, `diskdb_expire_sweep_runs_total`, `diskdb_expire_sweep_keys_scanned_total`, `diskdb_expire_sweep_passes_total`, `diskdb_expire_sweep_clock_skips_total`, `diskdb_expire_sweep_errors_total` and `diskdb_keys_with_expiry_at_last_pass`. The new commands have `cmdstat_` lines of their own.
+- **Transactions**, in storage format 2: `MULTI`, `EXEC`, `DISCARD`, `WATCH` and `UNWATCH`, in both servers, over TCP, TLS and the Unix socket, in RESP and in the line protocol. Everything the commands of a transaction write goes to disk as one RocksDB write batch, so after a crash a transaction is there whole or not at all; no other command runs while `EXEC` does; each command sees what the ones before it did and replies what it would reply alone; the clock is read once per `EXEC`. A command that cannot be queued makes `EXEC` reply `EXECABORT` and run nothing; a command that fails while it runs has its error in its place in the reply and the others apply; a storage error fails the whole `EXEC` with nothing written. `WATCH` makes `EXEC` reply a nil array and run nothing when a watched key was written by any connection or transaction, expired, or was removed by the sweeper. A connection that closes inside `MULTI` runs nothing. See "Transactions" in the README.
+- **`DISKDB_MAX_TRANSACTION_COMMANDS`** (default 1048576, at least 1): the most commands a connection may queue between `MULTI` and `EXEC`. The queue is also bounded by `DISKDB_MAX_REQUEST_BYTES`. An invalid value stops the server with exit status 2.
+- **`INFO transactions`**, a new section: `transactions_executed`, `transaction_commands_executed`, `transactions_aborted_by_watch`, `transactions_discarded_by_errors`, `transactions_discarded`, `transactions_failed`, `watched_keys`, `watching_clients`. The metrics endpoint has them as `diskdb_transactions_executed_total`, `diskdb_transaction_commands_executed_total`, `diskdb_transactions_aborted_by_watch_total`, `diskdb_transactions_discarded_by_errors_total`, `diskdb_transactions_discarded_total`, `diskdb_transactions_failed_total`, `diskdb_watched_keys` and `diskdb_watching_clients`. The five commands have `cmdstat_` lines, the commands of a transaction are counted as themselves, and a slow `EXEC` is in the slow log.
+- **Embedded API for transactions**: `CommandExecutor::transaction(requests, watch)` and `CommandExecutor::watch`, with `TransactionOutcome` and `Watch`.
+- **Python client**: `transaction(commands)`, `watch(*keys)` and `unwatch()`.
+- **Embedded API**: `Database::set_with_ttl`, `expire`, `expire_at`, `ttl`, `persist` and `sweep_expired`; `diskdb::sweeper::Sweeper` for a program that wants the background task without a server.
+- **Python client**: `set(..., ex=, px=, exat=, pxat=, keepttl=, nx=, xx=, get=)`, `setex`, `psetex`, `getex`, `getdel`, `expire`, `pexpire`, `expireat`, `pexpireat`, `ttl`, `pttl`, `expiretime`, `pexpiretime` and `persist`.
+
+### Changed
+
+- **`MULTI`, `EXEC`, `DISCARD`, `WATCH` and `UNWATCH`** were `ERR unknown command`.
+- **`SET` with `EX`, `PX`, `EXAT`, `PXAT` or `KEEPTTL`** sets the key, where 3.0.0 replied `ERR SET option <name> is not supported: key expiry is not implemented ...`. In a format-1 database the options that store a time are refused with `ERR SET WITH EX is not supported by this database: key expiry needs storage format 2 ...`, and `KEEPTTL` is accepted.
+- **`EXPIRE`, `TTL`, `SETEX` and the other new commands** were `ERR unknown command`. In a format-1 database those that would store an expiry time are refused with an error that names `diskdb migrate --to 2`; `TTL` and its siblings reply `-1` or `-2`, and `PERSIST` replies `0`.
+- **`INFO`** has the new section `expiry`, and `INFO stats` the new line `expired_keys`.
+- **`storage_format` in `INFO server`** is the layout of the database, 1 or 2, as before; the format record of a database with expiry times says format version 3.
+- **A database that needs a reader of format version 3** is opened (as a format-2 layout) where 3.0.0 refused it; one that needs version 4 or later is refused as before, and the error now says `this binary supports format version 3`.
+
+### Known differences from Redis
+
+- `EXEC` stops every other command while it runs; keep transactions short.
+- A watched key counts as written when a write command named it and did not fail, also when nothing changed: some transactions are retried that Redis would run.
+- A command whose arguments cannot be read is refused when queued and discards the transaction; Redis reports it from `EXEC` and runs the rest. `AUTH`, `HELLO` and `BACKUP` cannot be queued.
+- No transactions in a format-1 database: `MULTI` and `WATCH` are refused with an error that names `diskdb migrate --to 2`.
+- In the line protocol `EXEC` prints the replies one after another without delimiting them.
+- `expired_keys` counts keys removed by the sweeper only, not those removed by a command that found them expired.
+- Expired keys are found by a walk over all keys, not by an index or by sampling: disk space comes back within one walk.
+- The options of `SET` do not exist in the line protocol.
+- No `RENAME`, `COPY`, `OBJECT`, `TOUCH`, `EXPIRE` on a format-1 database, or keyspace notifications.
+
 ## [3.0.0] - 2026-12-27
 
 Everything since `v2.0` (June 2025, Cargo version 0.1.0), the only earlier release. The server was reworked in this period: it is not a drop-in replacement for the `v2.0` build, so read the upgrade notes. Where a note below says "earlier builds", it means `v2.0` and the builds of `main` between it and this release.

@@ -8,7 +8,7 @@ use super::changes::Changes;
 use super::keys;
 use super::{bulk, text, write_outcome, Change, Outcome, State, V2Engine};
 use crate::error::{DiskDBError, Result};
-use crate::protocol::{Response, SetCondition};
+use crate::protocol::{invalid_expire_time, Response, SetCondition, SetExpiry};
 
 pub(super) const NOT_AN_INTEGER: &str = "Value is not an integer";
 pub(super) const OVERFLOW: &str = "Increment or decrement would overflow";
@@ -51,7 +51,7 @@ impl V2Engine {
     pub(super) fn set(&self, key: &str, value: &str, now: u64) -> Result<Outcome> {
         if self.tuning.blind_set {
             keys::check_user_key(key)?;
-            if !self.db.key_may_exist(keys::directory_key(key.as_bytes())) {
+            if self.certainly_no_directory_record(key) {
                 self.counters.blind_sets.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let mut changes = Changes::new();
                 changes.put_header(key, &string_record(value.as_bytes(), None));
@@ -65,21 +65,35 @@ impl V2Engine {
         Ok(changes.into_outcome(Response::Ok))
     }
 
-    /// `SET` with `NX` or `XX` and/or `GET`, and `SETNX`.
+    /// `SET` with options, `SETNX`, `SETEX` and `PSETEX`.
     ///
     /// `on_set` and `on_kept` are the replies when the value was and was
     /// not set; with `get` the reply is instead the string the key held
     /// before, or nil, and a key that holds another type is the
     /// `WRONGTYPE` error and is left as it is.
+    ///
+    /// `expiry` says what becomes of the key's expiry time: cleared, kept
+    /// (`KEEPTTL`; the time of a live value of any type), or set. A time
+    /// that cannot be counted is the error Redis gives, naming `command`,
+    /// before the key is looked at. A time that has passed (possible with
+    /// `EXAT` and `PXAT` only) leaves the key deleted: the value would
+    /// have expired the moment it was set.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn set_with(
         &self,
         key: &str,
         value: &str,
         condition: Option<SetCondition>,
         get: bool,
+        expiry: SetExpiry,
+        command: &str,
         (on_set, on_kept): (Response, Response),
         now: u64,
     ) -> Result<Outcome> {
+        let at = match expiry {
+            SetExpiry::At(time) => Some(time.resolve_positive(now).ok_or_else(|| invalid_expire_time(command))?),
+            SetExpiry::Clear | SetExpiry::Keep => None,
+        };
         let record = self.read(key)?;
         let state = State::of(key, record.as_deref(), now)?;
         let old = match get {
@@ -99,8 +113,19 @@ impl V2Engine {
             // Nothing is set; an expired record goes.
             return Ok(write_outcome(key, state.stale(key)?, old.unwrap_or(on_kept), Change::None));
         }
-        let mut changes = Changes::replacing(key, state.replaced(key)?);
-        changes.put_header(key, &string_record(value.as_bytes(), None));
+        let replaced = state.replaced(key)?;
+        let mut changes = Changes::replacing(key, replaced);
+        let expiry_ms = match (expiry, state) {
+            (SetExpiry::Keep, State::Live(header)) => header.expiry_ms,
+            _ => at.map(|at| at as u64),
+        };
+        if at.is_some_and(|at| at <= i64::try_from(now).unwrap_or(i64::MAX)) {
+            if replaced != super::changes::Leftover::None {
+                changes.delete_header(key);
+            }
+        } else {
+            changes.put_header(key, &string_record(value.as_bytes(), expiry_ms));
+        }
         Ok(changes.into_outcome(old.unwrap_or(on_set)))
     }
 

@@ -169,6 +169,39 @@ fn a_metrics_port_equal_to_the_port_is_refused() {
 
 /// Send `request` to `addr` and return all the server sends before it
 /// closes the connection.
+#[test]
+fn invalid_sweeper_settings_are_refused() {
+    for name in [
+        "DISKDB_EXPIRE_SWEEP_INTERVAL_MS",
+        "DISKDB_EXPIRE_SWEEP_BUDGET",
+        "DISKDB_EXPIRE_CLOCK_JUMP_MS",
+        "DISKDB_EXPIRE_CLOCK_HOLD_SECS",
+    ] {
+        for value in ["soon", "-1", "1.5", "10ms", "99999999999999999999999"] {
+            assert_refused(name, value);
+        }
+    }
+    // A clock guard that allows no difference at all would refuse every tick.
+    assert_refused("DISKDB_EXPIRE_CLOCK_JUMP_MS", "0");
+}
+
+#[test]
+fn valid_sweeper_settings_are_accepted() {
+    assert_accepted(&[
+        ("DISKDB_EXPIRE_SWEEP_INTERVAL_MS", "0"),
+        ("DISKDB_EXPIRE_SWEEP_BUDGET", "0"),
+        ("DISKDB_EXPIRE_CLOCK_JUMP_MS", "1"),
+        ("DISKDB_EXPIRE_CLOCK_HOLD_SECS", "0"),
+    ]);
+    assert_accepted(&[
+        ("DISKDB_EXPIRE_SWEEP_INTERVAL_MS", " 250 "),
+        ("DISKDB_EXPIRE_SWEEP_BUDGET", "5000"),
+        ("DISKDB_EXPIRE_CLOCK_JUMP_MS", "60000"),
+        ("DISKDB_EXPIRE_CLOCK_HOLD_SECS", "3600"),
+    ]);
+    assert_accepted(&[("DISKDB_EXPIRE_SWEEP_INTERVAL_MS", ""), ("DISKDB_EXPIRE_SWEEP_BUDGET", "")]);
+}
+
 fn exchange(addr: std::net::SocketAddr, request: &str, read_until_close: bool) -> String {
     use std::io::Write;
     let mut stream = std::net::TcpStream::connect(addr).unwrap();
@@ -226,6 +259,13 @@ fn there_is_no_metrics_endpoint_unless_asked_for() {
 }
 
 #[test]
+fn an_invalid_transaction_limit_is_refused() {
+    for value in ["0", "-1", "1k", "none"] {
+        assert_refused("DISKDB_MAX_TRANSACTION_COMMANDS", value);
+    }
+}
+
+#[test]
 fn empty_values_count_as_unset() {
     assert_accepted(&[
         ("DISKDB_MAX_CONNECTIONS", ""),
@@ -234,6 +274,7 @@ fn empty_values_count_as_unset() {
         ("DISKDB_CACHE_MB", ""),
         ("DISKDB_MAX_LINE_BYTES", ""),
         ("DISKDB_MAX_REQUEST_BYTES", ""),
+        ("DISKDB_MAX_TRANSACTION_COMMANDS", ""),
         ("DISKDB_USE_TLS", ""),
         ("DISKDB_BACKUP_PATH", ""),
         ("DISKDB_CERT_PATH", ""),
@@ -250,6 +291,7 @@ fn valid_values_are_accepted() {
         ("DISKDB_CACHE_MB", "8"),
         ("DISKDB_MAX_LINE_BYTES", " 1024 "),
         ("DISKDB_MAX_REQUEST_BYTES", "4096"),
+        ("DISKDB_MAX_TRANSACTION_COMMANDS", "1"),
         ("DISKDB_USE_TLS", "false"),
     ]);
     assert_accepted(&[("DISKDB_USE_TLS", "off"), ("DISKDB_IDLE_TIMEOUT", "30")]);

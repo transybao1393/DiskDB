@@ -1,7 +1,7 @@
 use crate::data_types::DataType;
 use crate::error::{DiskDBError, Result};
 use crate::protocol::{Request, Response};
-use crate::storage::engine::{CommandEngine, EngineContext};
+use crate::storage::engine::{CommandEngine, EngineContext, EngineTransaction, ExpiredScan};
 use crate::storage::format::{
     self, FormatMarker, DEFAULT_NEW_FORMAT_VERSION, FORMAT_MARKER_KEY, MAX_SUPPORTED_FORMAT_VERSION,
 };
@@ -807,7 +807,7 @@ impl RocksDBStorage {
             } else {
                 EngineTuning { seek_mode: SeekMode::TotalOrder, ..options.format2.engine() }
             };
-            Some(V2Engine::open(db.clone(), write_path.clone(), v2_options, tuning)?)
+            Some(V2Engine::open(db.clone(), write_path.clone(), v2_options, tuning, format)?)
         } else {
             None
         };
@@ -829,10 +829,15 @@ impl RocksDBStorage {
         })
     }
 
-    /// The storage format marker of the open database, as found (or written)
-    /// when it was opened.
+    /// The storage format marker of the open database: as found (or
+    /// written) when it was opened, or
+    /// [`FormatMarker::FORMAT2_WITH_EXPIRY`] once a command has given a key
+    /// of a format-2 database its first expiry time.
     pub fn format(&self) -> FormatMarker {
-        self.format
+        match &self.v2 {
+            Some(v2) => v2.marker(),
+            None => self.format,
+        }
     }
 
     /// What RocksDB dropped from the write-ahead log while this database
@@ -1128,7 +1133,7 @@ const STORAGE_GAUGES: [(&str, &str, &str); 13] = [
 /// whose key is not in the reserved namespace and, in format 2, whose
 /// header has not expired at `now_ms`. Reads every such record once,
 /// through one iterator, which is a consistent view of the database.
-fn count_user_keys(db: &DB, format2: bool, now_ms: u64) -> Result<u64> {
+pub(crate) fn count_user_keys(db: &DB, format2: bool, now_ms: u64) -> Result<u64> {
     // Keys of every prefix are wanted: the database may be open with a
     // prefix extractor.
     let mut options = ReadOptions::default();
@@ -1408,7 +1413,10 @@ impl Storage for RocksDBStorage {
             .collect();
         StorageStats {
             engine: "rocksdb",
-            storage_format: Some(if self.v2.is_some() { self.format.format_version } else { 1 }),
+            // The layout, which is what "storage format" means everywhere
+            // else: a format-2 database stays one when its marker says
+            // version 3 because it holds expiry times.
+            storage_format: Some(if self.v2.is_some() { format::NEWEST_LAYOUT } else { 1 }),
             sync_mode: Some(self.sync_mode.as_str()),
             wal_sync,
             backup: Some(backup),
@@ -1487,6 +1495,55 @@ impl CommandEngine for RocksDBStorage {
             Request::Backup { name } => Ok(Response::String(Some(self.backup(name.as_deref()).await?))),
             request => v2.execute(request, context.clock.now_ms()).await,
         }
+    }
+
+    async fn expired_keys(&self, after: Option<Vec<u8>>, budget: usize, now_ms: u64) -> Result<ExpiredScan> {
+        let Some(v2) = &self.v2 else {
+            return Ok(ExpiredScan::default());
+        };
+        let db = v2.database();
+        // A walk reads from disk: off the async worker threads.
+        tokio::task::spawn_blocking(move || crate::storage::v2::expire::expired_keys(&db, after.as_deref(), budget, now_ms))
+            .await
+            .map_err(|e| DiskDBError::Database(format!("Expiry walk task failed: {}", e)))?
+    }
+
+    async fn remove_if_expired(&self, key: &str, now_ms: u64) -> Result<bool> {
+        match &self.v2 {
+            Some(v2) => v2.remove_if_expired(key, now_ms).await,
+            None => Ok(false),
+        }
+    }
+
+    fn expiry_generation(&self) -> u64 {
+        self.v2.as_ref().map_or(0, |v2| v2.expiry_generation())
+    }
+
+    fn holds_expired(&self, key: &str, now_ms: u64) -> Result<bool> {
+        match &self.v2 {
+            Some(v2) => v2.holds_expired(key, now_ms),
+            None => Ok(false),
+        }
+    }
+
+    fn begin_transaction(&self, now_ms: u64) -> Option<Box<dyn EngineTransaction + '_>> {
+        let v2 = self.v2.as_ref()?;
+        Some(Box::new(crate::storage::v2::txn::V2Transaction::begin(v2, now_ms)))
+    }
+}
+
+#[async_trait]
+impl EngineTransaction for crate::storage::v2::txn::V2Transaction<'_> {
+    fn execute(&mut self, request: Request) -> Result<Response> {
+        crate::storage::v2::txn::V2Transaction::execute(self, request)
+    }
+
+    fn key_count(&mut self) -> Result<u64> {
+        crate::storage::v2::txn::V2Transaction::key_count(self)
+    }
+
+    async fn commit(self: Box<Self>) -> Result<()> {
+        crate::storage::v2::txn::V2Transaction::commit(*self).await
     }
 }
 

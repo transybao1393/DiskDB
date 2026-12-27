@@ -52,11 +52,21 @@
 //!
 //! # Expiry
 //!
-//! A header may carry an absolute expiry time. No command of this build sets
-//! one, but all of them honour one written by a later version: an expired
-//! value is absent to every command, a write command that finds one removes
-//! or replaces it, and a write to a live value keeps its expiry (`SET`
-//! clears it).
+//! A header may carry an absolute expiry time, in milliseconds since 1970.
+//! The commands in [`expire`] set, read and clear it, and `SET` takes the
+//! options that set one. Every command honours it: a value whose time has
+//! been reached (`expiry_ms <= now`) is absent to every command, a write
+//! command that finds one removes or replaces it, with the teardown of a
+//! per-element collection in the same batch, and a write to a live value
+//! keeps its expiry (`SET` clears it unless told to keep it).
+//!
+//! Nothing but the header knows the time: there is no index of expiry
+//! times. Expired values that no command comes across are removed by the
+//! sweeper ([`crate::sweeper`]), which walks the headers a few at a time.
+//!
+//! The first write that stores an expiry time re-marks the database as
+//! format version 3 (minimum reader version 2), in its own batch: see
+//! [`FormatMarker::FORMAT2_WITH_EXPIRY`].
 
 pub mod check;
 pub mod cid;
@@ -66,8 +76,10 @@ pub mod header;
 pub mod inline;
 pub mod keys;
 
+mod batch_ops;
 mod changes;
 mod churn;
+pub(crate) mod expire;
 mod generic;
 mod hash;
 mod json;
@@ -76,12 +88,14 @@ mod scan;
 mod set;
 mod stream;
 mod string;
+pub(crate) mod txn;
 mod zset;
 
 use crate::clock::{Clock, SystemClock};
 use crate::data_types::{DataType, WRONGTYPE};
 use crate::error::{DiskDBError, Result};
-use crate::protocol::{Request, Response};
+use crate::protocol::{Request, Response, SetExpiry};
+use crate::storage::format::{FormatMarker, FORMAT_MARKER_KEY};
 use crate::storage::rocksdb_storage::WritePath;
 use changes::{Changes, Effects, Leftover};
 use churn::Churn;
@@ -90,7 +104,7 @@ use elements::{PartScan, SeekMode};
 use header::{begin_record, CountedBody, Encoding, Header, ListBody, PerElementBody, StreamBody, ValueType};
 use keys::KeyClass;
 use rocksdb::{DBPinnableSlice, ReadOptions, Snapshot, WriteBatch, DB};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// The default of [`V2Options::inline_max_entries`].
@@ -194,6 +208,43 @@ pub struct V2Engine {
     counters: Counters,
     /// `None` when [`EngineTuning::churn_compaction_limit`] is 0.
     churn: Option<Churn>,
+    /// The marker the database was opened with.
+    opened_as: FormatMarker,
+    /// True until a write of this engine has re-marked the database as
+    /// holding expiry times; false from the start if its marker says so
+    /// already. See [`V2Engine::apply`].
+    needs_expiry_mark: AtomicBool,
+    /// Rises with every batch that stores an expiry time.
+    expiry_generation: AtomicU64,
+}
+
+/// A record as a command reads it.
+pub(crate) enum Record<'a> {
+    /// What the database holds.
+    Stored(DBPinnableSlice<'a>),
+    /// What an earlier command of the same transaction decided to store.
+    Pending(Vec<u8>),
+}
+
+impl std::ops::Deref for Record<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Record::Stored(slice) => slice,
+            Record::Pending(bytes) => bytes,
+        }
+    }
+}
+
+/// What a reader that needs a header and its elements of one moment reads
+/// through. See [`V2Engine::view`].
+pub(crate) enum View<'a> {
+    /// A snapshot of the database: other commands may be writing.
+    Snapshot(Snapshot<'a>),
+    /// The transaction whose command is being planned: nothing else runs,
+    /// and what the transaction has decided so far has to be seen.
+    Transaction,
 }
 
 /// What a command decided: its reply, and the changes to apply first.
@@ -478,6 +529,7 @@ impl V2Engine {
         writer: WritePath,
         options: V2Options,
         tuning: EngineTuning,
+        marker: FormatMarker,
     ) -> Result<V2Engine> {
         drain_graveyard(&db)?;
         let cids = CidAllocator::open(db.clone())?;
@@ -485,7 +537,39 @@ impl V2Engine {
             0 => None,
             limit => Some(Churn::start(db.clone(), limit, tuning.churn_compaction_rest)?),
         };
-        Ok(V2Engine { db, writer, options, tuning, cids, counters: Counters::default(), churn })
+        Ok(V2Engine {
+            db,
+            writer,
+            options,
+            tuning,
+            cids,
+            counters: Counters::default(),
+            churn,
+            opened_as: marker,
+            needs_expiry_mark: AtomicBool::new(marker.needs_expiry_mark()),
+            expiry_generation: AtomicU64::new(0),
+        })
+    }
+
+    /// The storage format marker of the database as it is now: the one it
+    /// was opened with, or [`FormatMarker::FORMAT2_WITH_EXPIRY`] once a
+    /// write of this engine has stored an expiry time.
+    pub(crate) fn marker(&self) -> FormatMarker {
+        if self.opened_as.needs_expiry_mark() && !self.needs_expiry_mark.load(Ordering::Acquire) {
+            FormatMarker::FORMAT2_WITH_EXPIRY
+        } else {
+            self.opened_as
+        }
+    }
+
+    /// See [`CommandEngine::expiry_generation`](crate::storage::engine::CommandEngine::expiry_generation).
+    pub(crate) fn expiry_generation(&self) -> u64 {
+        self.expiry_generation.load(Ordering::Relaxed)
+    }
+
+    /// The database handle, for a walk that runs on another thread.
+    pub(crate) fn database(&self) -> Arc<DB> {
+        self.db.clone()
     }
 
     /// What this engine has done to per-element collections since it was
@@ -517,8 +601,48 @@ impl V2Engine {
     }
 
     /// Write a batch through the storage's write path and count what it did.
-    async fn apply(&self, batch: WriteBatch, effects: Effects) -> Result<()> {
+    ///
+    /// The first batch that stores an expiry time also re-marks the
+    /// database as format version 3. The marker goes into the same batch,
+    /// so it is on disk exactly when the first expiry time is: never an
+    /// expiry time under a marker that says there is none, and after a
+    /// crash that lost the write, no new marker either. Two commands on
+    /// different keys may both be the first; both then write the same
+    /// marker.
+    async fn apply(&self, mut batch: WriteBatch, effects: Effects) -> Result<()> {
+        let marks = self.must_mark_expiry(effects.expiry_writes > 0);
+        if marks {
+            batch.put(FORMAT_MARKER_KEY, FormatMarker::FORMAT2_WITH_EXPIRY.encode());
+        }
         self.writer.write(batch).await?;
+        self.marked_expiry(marks);
+        self.written(&effects);
+        Ok(())
+    }
+
+    /// True if a batch must carry the marker of a database that holds
+    /// expiry times: it stores one, and no batch of this engine has yet.
+    fn must_mark_expiry(&self, stores_expiry: bool) -> bool {
+        stores_expiry && self.needs_expiry_mark.load(Ordering::Acquire)
+    }
+
+    /// A batch has been written; `marked` is what
+    /// [`V2Engine::must_mark_expiry`] said of it.
+    fn marked_expiry(&self, marked: bool) {
+        if marked && self.needs_expiry_mark.swap(false, Ordering::AcqRel) {
+            log::info!(
+                "The first key with an expiry time was written: the database is now marked {}",
+                FormatMarker::FORMAT2_WITH_EXPIRY
+            );
+        }
+    }
+
+    /// Count what a batch that has been written did. A transaction calls
+    /// this once for the batch of each of its commands.
+    fn written(&self, effects: &Effects) {
+        if effects.expiry_writes > 0 {
+            self.expiry_generation.fetch_add(1, Ordering::Relaxed);
+        }
         self.counters.conversions.fetch_add(effects.conversions, Ordering::Relaxed);
         self.counters.emptied.fetch_add(effects.emptied, Ordering::Relaxed);
         self.counters.teardowns.fetch_add(effects.teardowns, Ordering::Relaxed);
@@ -542,7 +666,6 @@ impl V2Engine {
                 churn.removed(effects.removed_from, effects.removed, effects.emptied > 0);
             }
         }
-        Ok(())
     }
 
     /// True if a collection of `entries` entries whose whole inline header
@@ -565,9 +688,19 @@ impl V2Engine {
         Ok(cid)
     }
 
+    /// The record at `key`: what the transaction whose command is being
+    /// planned has decided to store there, else what the database holds.
+    fn record(&self, key: &[u8]) -> Result<Option<Record<'_>>> {
+        match txn::seen(key) {
+            txn::Seen::Value(value) => Ok(Some(Record::Pending(value))),
+            txn::Seen::Deleted => Ok(None),
+            txn::Seen::Unknown => Ok(self.db.get_pinned(key)?.map(Record::Stored)),
+        }
+    }
+
     /// One element record of a collection, if it exists.
-    pub(crate) fn element(&self, cid: u64, part: u8, suffix: &[u8]) -> Result<Option<DBPinnableSlice<'_>>> {
-        Ok(self.db.get_pinned(keys::element_key(cid, part, suffix))?)
+    pub(crate) fn element(&self, cid: u64, part: u8, suffix: &[u8]) -> Result<Option<Record<'_>>> {
+        self.record(&keys::element_key(cid, part, suffix))
     }
 
     /// A cursor over one part of a collection, on the latest state.
@@ -575,16 +708,37 @@ impl V2Engine {
         // The watch begins before the iterator is made, so that it sees
         // whatever making it steps over.
         let watch = self.churn.as_ref().map(|churn| churn.watch(cid));
-        let scan = PartScan::with_mode(&self.db, cid, part, self.tuning.seek_mode);
+        let scan = PartScan::with_mode(&self.db, cid, part, self.tuning.seek_mode).overlaid();
         match watch {
             Some(watch) => scan.watched(watch),
             None => scan,
         }
     }
 
-    /// A cursor over one part of a collection, on the state a snapshot of
-    /// this engine's database holds.
-    pub(crate) fn scan_in<'a>(&self, snapshot: &'a Snapshot<'a>, cid: u64, part: u8) -> PartScan<'a> {
+    /// A view for a reader that must see a header and the element records
+    /// it describes as they were at one moment.
+    pub(crate) fn view(&self) -> View<'_> {
+        if txn::active() {
+            View::Transaction
+        } else {
+            View::Snapshot(self.db.snapshot())
+        }
+    }
+
+    /// The record stored at a user key, in `view`. The caller has checked
+    /// that the key is not a reserved one.
+    pub(crate) fn read_in<'a>(&'a self, view: &'a View<'a>, key: &str) -> Result<Option<Record<'a>>> {
+        match view {
+            View::Snapshot(snapshot) => Ok(snapshot.get_pinned(key.as_bytes())?.map(Record::Stored)),
+            View::Transaction => self.record(key.as_bytes()),
+        }
+    }
+
+    /// A cursor over one part of a collection, in `view`.
+    pub(crate) fn scan_in<'a>(&'a self, view: &'a View<'a>, cid: u64, part: u8) -> PartScan<'a> {
+        let View::Snapshot(snapshot) = view else {
+            return self.scan(cid, part);
+        };
         let watch = self.churn.as_ref().map(|churn| churn.watch(cid));
         let scan = PartScan::in_snapshot_with_mode(snapshot, cid, part, self.tuning.seek_mode);
         match watch {
@@ -593,10 +747,31 @@ impl V2Engine {
         }
     }
 
+    /// True if the key certainly has no directory record, so that it holds
+    /// no per-element collection. Answered without reading a data block;
+    /// "false" may be wrong, "true" never is.
+    pub(crate) fn certainly_no_directory_record(&self, key: &str) -> bool {
+        let directory_key = keys::directory_key(key.as_bytes());
+        match txn::seen(&directory_key) {
+            txn::Seen::Value(_) => false,
+            // A transaction that removed the record says nothing certain
+            // in the cheap way; the reading path finds out.
+            txn::Seen::Deleted => false,
+            txn::Seen::Unknown => !self.db.key_may_exist(directory_key),
+        }
+    }
+
     /// The record stored at a user key. Refuses a reserved key.
-    pub(crate) fn read(&self, key: &str) -> Result<Option<DBPinnableSlice<'_>>> {
+    pub(crate) fn read(&self, key: &str) -> Result<Option<Record<'_>>> {
         keys::check_user_key(key)?;
-        Ok(self.db.get_pinned(key.as_bytes())?)
+        self.record(key.as_bytes())
+    }
+
+    /// True if an expired value lies at `key`: one whose time has been
+    /// reached at `now` and that no command has removed or replaced yet.
+    pub(crate) fn holds_expired(&self, key: &str, now: u64) -> Result<bool> {
+        let record = self.read(key)?;
+        Ok(matches!(State::of(key, record.as_deref(), now)?, State::Expired(_)))
     }
 
     /// Run one request with `now_ms` as the current time. `BACKUP` is not
@@ -615,17 +790,28 @@ impl V2Engine {
         match request {
             Request::Get { key } => self.get(&key, now),
             Request::Set { key, value } => self.set(&key, &value, now),
-            Request::SetWith { key, value, condition, get } => {
-                self.set_with(&key, &value, condition, get, (Response::Ok, Response::Null), now)
+            Request::SetWith { key, value, condition, get, expiry } => {
+                self.set_with(&key, &value, condition, get, expiry, "set", (Response::Ok, Response::Null), now)
             }
             Request::SetNx { key, value } => self.set_with(
                 &key,
                 &value,
                 Some(crate::protocol::SetCondition::IfAbsent),
                 false,
+                SetExpiry::Clear,
+                "setnx",
                 (Response::Integer(1), Response::Integer(0)),
                 now,
             ),
+            Request::SetEx { key, value, time } => {
+                let command = if time.unit == crate::protocol::TimeUnit::Seconds { "setex" } else { "psetex" };
+                self.set_with(&key, &value, None, false, SetExpiry::At(time), command, (Response::Ok, Response::Null), now)
+            }
+            Request::GetEx { key, expiry } => self.getex(&key, expiry, now),
+            Request::GetDel { key } => self.getdel(&key, now),
+            Request::Expire { key, time, flags } => self.expire(&key, time, flags, now),
+            Request::Ttl { key, kind } => self.ttl(&key, kind, now),
+            Request::Persist { key } => self.persist(&key, now),
             Request::StrLen { key } => self.strlen(&key, now),
             Request::MGet { keys } => self.mget(&keys, now),
             Request::MSet { pairs } => self.mset(&pairs, now),
@@ -693,6 +879,9 @@ impl V2Engine {
             Request::Info | Request::InfoSection { .. } | Request::DbSize | Request::Slowlog { .. } => Err(
                 DiskDBError::Database("INFO, DBSIZE and SLOWLOG are answered by the executor, not by an engine".to_string()),
             ),
+            Request::Multi | Request::Exec | Request::Discard | Request::Watch { .. } | Request::Unwatch => {
+                Err(DiskDBError::Database("Transaction commands are handled by the connection, not by an engine".to_string()))
+            }
             // Listed one by one so that a new request cannot fall through
             // to here unnoticed.
             request @ (Request::Ping

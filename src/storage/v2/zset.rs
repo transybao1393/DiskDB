@@ -317,14 +317,14 @@ impl V2Engine {
                 // The window is placed with the header's count, so the count
                 // and the index records must be of the same moment: read the
                 // header again through a snapshot and scan through it too.
-                let snapshot = self.db.snapshot();
-                let record = snapshot.get_pinned(key.as_bytes())?;
+                let view = self.view();
+                let record = self.read_in(&view, key)?;
                 let state = State::of(key, record.as_deref(), now)?;
                 match state.stored::<CountedBody>(key, ValueType::ZSet)? {
                     None => Response::Array(Vec::new()),
                     Some(Stored::Inline(existing)) => inline_range(key, &existing, start, stop, with_scores)?,
                     Some(Stored::PerElement { body, .. }) => {
-                        let scan = self.scan_in(&snapshot, body.cid, PART_SCORE_INDEX);
+                        let scan = self.scan_in(&view, body.cid, PART_SCORE_INDEX);
                         index_range(key, scan, body.count, start, stop, with_scores)?
                     }
                 }

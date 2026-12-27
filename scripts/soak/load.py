@@ -4,7 +4,10 @@
 Each worker process owns the keys under its own prefix (w<i>:) and keeps a
 model of what the server must hold for them: strings, a counter, a hash, a
 set, a sorted set, the length of a list and the length of a stream. Every
-read is compared with the model. The model is saved to the state directory
+read is compared with the model. Each worker also runs transactions
+(MULTI ... EXEC) that add an amount to one counter, take it from a second
+and push it on a list: the two counters must always sum to zero and the
+list hold one item per transaction, also after a kill in the middle of one. The model is saved to the state directory
 when the phase ends, together with the one write that was in flight if the
 connection was lost, so the next phase (after a restart or a kill) can
 
@@ -55,7 +58,13 @@ def connect(args):
 
 
 def empty_model():
-    return dict(s={}, n=0, h={}, st={}, z={}, ll=0, xl=0)
+    return dict(s={}, n=0, h={}, st={}, z={}, ll=0, xl=0, ta=0, tl=0)
+
+
+def read_transfers(x, p):
+    """The two counters and the list length the transactions maintain."""
+    a, b = x("MGET", p + "ta", p + "tb")
+    return int(a or 0), int(b or 0), x("LLEN", p + "tl")
 
 
 def load_json(path, default):
@@ -112,6 +121,8 @@ def verify_model(x, p, m, unc, chk):
     xlen = x("XLEN", p + "x")
     ok = xlen in (m["xl"], m["xl"] + 1) if kind == "x" else xlen == m["xl"]
     chk(ok, True, "verify XLEN %s, model %s" % (xlen, m["xl"]))
+    if kind != "t":
+        chk(read_transfers(x, p), (m["ta"], -m["ta"], m["tl"]), "verify transaction counters and list")
 
 
 def reconcile(x, p, m, unc, chk):
@@ -142,6 +153,15 @@ def reconcile(x, p, m, unc, chk):
         m["n"] = got
     elif kind == "l":
         m["ll"] = x("LLEN", p + "l")
+    elif kind == "t":
+        # ["t", amount]: all three writes of the transaction, or none.
+        got = read_transfers(x, p)
+        before = (m["ta"], -m["ta"], m["tl"])
+        after = (m["ta"] + unc[1], -m["ta"] - unc[1], m["tl"] + 1)
+        chk(got in (before, after), True,
+            "in-flight transaction of %s was applied in part: %r, before it %r, after it %r" % (unc[1], got, before, after))
+        if got == after:
+            m["ta"], m["tl"] = after[0], after[2]
     elif kind == "x":
         m["xl"] = x("XLEN", p + "x")
     elif kind == "z":
@@ -171,6 +191,9 @@ def run_worker(i, args, result):
     resumed = m is not None
     if m is None:
         m = empty_model()
+    # A model saved before the transactions were added.
+    m.setdefault("ta", 0)
+    m.setdefault("tl", 0)
     unc = load_json(unc_file, None)
     bad = result["bad"]
     lat = []
@@ -211,7 +234,20 @@ def run_worker(i, args, result):
             c = rnd.random()
             k = str(rnd.randrange(KEYSPACE))
             t = time.perf_counter()
-            if c < .20:
+            if c < .03:
+                amount = rnd.randrange(1, 1000)
+                unc = ["t", amount]
+                pipe = client.pipeline(transaction=True)
+                pipe.execute_command("INCRBY", p + "ta", amount)
+                pipe.execute_command("DECRBY", p + "tb", amount)
+                pipe.execute_command("RPUSH", p + "tl", amount)
+                pipe.execute_command("MGET", p + "ta", p + "tb")
+                want = [m["ta"] + amount, -m["ta"] - amount, m["tl"] + 1,
+                        [str(m["ta"] + amount), str(-m["ta"] - amount)]]
+                chk(pipe.execute(), want, "MULTI/EXEC")
+                m["ta"] += amount
+                m["tl"] += 1
+            elif c < .20:
                 v = "v%d" % rnd.randrange(1 << 30) + "x" * rnd.randrange(100)
                 unc = ["s", k, v]
                 x("SET", p + "s" + k, v)
