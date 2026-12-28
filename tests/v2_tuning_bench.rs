@@ -1029,7 +1029,7 @@ fn read_workloads(collections: &[Collection], strings: usize) -> Vec<Workload> {
         Box::new(move |rng| {
             let c = pick(rng, &from);
             let cursor = diskdb::scan::cursor_after(element(rng.below(c.size - 10)).as_bytes());
-            Request::HScan { key: c.key, cursor, count: Some(10) }
+            Request::HScan { key: c.key, cursor, count: Some(10), pattern: None }
         }),
     );
     let from = medium(Kind::Hash);
@@ -1530,7 +1530,7 @@ async fn whole_collection_scan() {
             let start = Instant::now();
             let mut cursor = s("0");
             loop {
-                let reply = bench.run(Request::HScan { key: key(), cursor, count: Some(1000) }).await;
+                let reply = bench.run(Request::HScan { key: key(), cursor, count: Some(1000), pattern: None }).await;
                 let Response::Array(parts) = reply else { panic!() };
                 let Response::String(Some(next)) = &parts[0] else { panic!() };
                 if next == "0" {
@@ -1898,7 +1898,7 @@ async fn churn_inside_a_collection() {
             ],
             Kind::Hash => vec![
                 ("HGET", 2000, |i| Request::HGet { key: key(), field: element(i % SIZE) }),
-                ("HSCAN 10 from the start", 300, |_| Request::HScan { key: key(), cursor: s("0"), count: Some(10) }),
+                ("HSCAN 10 from the start", 300, |_| Request::HScan { key: key(), cursor: s("0"), count: Some(10), pattern: None }),
                 ("HGETALL", 300, |_| Request::HGetAll { key: key() }),
             ],
             _ => vec![
@@ -2060,7 +2060,7 @@ async fn churn_compaction() {
             };
             let short_read = move || match kind {
                 Kind::Zset => Request::ZRange { key: key(), start: 0, stop: 9, with_scores: false },
-                _ => Request::HScan { key: key(), cursor: s("0"), count: Some(10) },
+                _ => Request::HScan { key: key(), cursor: s("0"), count: Some(10), pattern: None },
             };
             let change_name = match kind {
                 Kind::Zset => "ZADD of a member with a new score",
@@ -2366,8 +2366,8 @@ async fn threshold_sweep() {
                     (4..=6, Kind::List) => Request::RPush { key, values: vec![format!("new-{:08}{}", i, pad)] },
                     // A stream cannot give an entry back: read one instead.
                     (4..=6, Kind::Stream) => Request::XRange { key, start: format!("{}", 1 + at), end: s("+"), count: Some(1) },
-                    (7..=8, Kind::Hash) => Request::HScan { key, cursor: diskdb::scan::cursor_after(element(at).as_bytes()), count: Some(10) },
-                    (7..=8, Kind::Set) => Request::SScan { key, cursor: diskdb::scan::cursor_after(element(at).as_bytes()), count: Some(10) },
+                    (7..=8, Kind::Hash) => Request::HScan { key, cursor: diskdb::scan::cursor_after(element(at).as_bytes()), count: Some(10), pattern: None },
+                    (7..=8, Kind::Set) => Request::SScan { key, cursor: diskdb::scan::cursor_after(element(at).as_bytes()), count: Some(10), pattern: None },
                     (7..=8, Kind::Zset) => Request::ZRange { key, start: 0, stop: 9, with_scores: false },
                     (7..=8, Kind::List) => Request::LRange { key, start: at as i64, stop: at as i64 + 9 },
                     (7..=8, Kind::Stream) => Request::XRange { key, start: format!("{}", 1 + at), end: s("+"), count: Some(10) },

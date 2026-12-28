@@ -5,7 +5,8 @@
 //!
 //! A scan visits the fields of a hash, or the members of a set or sorted
 //! set, in ascending byte order of the field or member. A call returns the
-//! first `COUNT` elements strictly after the cursor's position and the
+//! first `COUNT` elements strictly after the cursor's position (those of
+//! them that match, when the call has a `MATCH` pattern) and the
 //! cursor to continue from, or `0` when nothing lies after the last element
 //! it returned.
 //!
@@ -33,6 +34,15 @@
 //! members of up to seven bytes. Clients that keep the cursor as text or as
 //! an integer of any size (Python's `int`) are unaffected; a client that
 //! parses it into a 64-bit integer fails on longer members.
+//!
+//! # `MATCH`
+//!
+//! With `MATCH pattern` a call walks over the same `COUNT` elements and
+//! replies with the same cursor as without, and returns those of the
+//! elements whose field or member matches the glob pattern
+//! ([`crate::glob`]). As in Redis, `COUNT` is then the number of elements
+//! a call looks at, not the number it returns: a call may return fewer,
+//! also none, without being the last.
 //!
 //! To keep the number bounded, a call never ends on a member longer than
 //! [`MAX_CURSOR_MEMBER_BYTES`]: it goes on, past `COUNT`, to the next
@@ -179,18 +189,19 @@ pub fn arguments(cursor: &str, count: Option<usize>) -> std::result::Result<(Pos
     }
 }
 
-/// The message of the error for an option a scan command does not have.
-/// `MATCH` in particular must be refused, not ignored: a client that asks
-/// for a pattern and gets every element would be wrong without knowing.
+/// The message of the error for an option a scan command does not have
+/// (`NOVALUES`, `NOSCORES`). Such an option is refused, not ignored: a
+/// client that asks for one and gets the ordinary reply would be wrong
+/// without knowing.
 pub fn unsupported_option(command: &str, option: &str) -> String {
-    if option.eq_ignore_ascii_case("MATCH") {
-        return format!(
-            "{} does not support the MATCH option (filtering by pattern is not implemented); only COUNT is supported",
-            command
-        );
-    }
     let shown: String = option.chars().take(32).collect();
-    format!("{} does not support the {} option; only COUNT is supported", command, shown)
+    format!("{} does not support the {} option; only MATCH and COUNT are supported", command, shown)
+}
+
+/// True if a call with the `MATCH` pattern `pattern` returns the field or
+/// member `member`: there is no pattern, or it matches ([`crate::glob`]).
+pub fn wanted(pattern: Option<&str>, member: &[u8]) -> bool {
+    pattern.map_or(true, |pattern| crate::glob::matches(pattern.as_bytes(), member))
 }
 
 /// Decides where a call ends, one element at a time. Both the slice form
@@ -376,12 +387,22 @@ mod tests {
     }
 
     #[test]
-    fn match_is_refused_by_name() {
+    fn an_unknown_option_is_refused_by_name() {
         assert_eq!(
-            unsupported_option("HSCAN", "match"),
-            "HSCAN does not support the MATCH option (filtering by pattern is not implemented); only COUNT is supported"
+            unsupported_option("SSCAN", "NOVALUES"),
+            "SSCAN does not support the NOVALUES option; only MATCH and COUNT are supported"
         );
-        assert_eq!(unsupported_option("SSCAN", "NOVALUES"), "SSCAN does not support the NOVALUES option; only COUNT is supported");
-        assert_eq!(unsupported_option("ZSCAN", &"x".repeat(100)).len(), "ZSCAN does not support the  option; only COUNT is supported".len() + 32);
+        assert_eq!(
+            unsupported_option("ZSCAN", &"x".repeat(100)).len(),
+            "ZSCAN does not support the  option; only MATCH and COUNT are supported".len() + 32
+        );
+    }
+
+    #[test]
+    fn a_pattern_filters_and_no_pattern_does_not() {
+        assert!(wanted(None, b"anything"));
+        assert!(wanted(Some("a*"), b"abc"));
+        assert!(!wanted(Some("a*"), b"bc"));
+        assert!(wanted(Some("*"), b""));
     }
 }

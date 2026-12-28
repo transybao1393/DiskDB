@@ -50,7 +50,9 @@ use diskdb::clock::{Clock, ManualClock};
 use diskdb::commands::CommandExecutor;
 use diskdb::config::SyncMode;
 use diskdb::data_types::{parse_stream_range, DataType, XAddId};
-use diskdb::protocol::{GetExpiry, Request, Response, SetCondition, SetExpiry, SlowlogAction, TtlKind};
+use diskdb::protocol::{
+    GetExpiry, RangeLimit, Request, Response, ScoreBound, ScoreRange, SetCondition, SetExpiry, SlowlogAction, TtlKind,
+};
 use diskdb::scan::{self, cursor_after, Position};
 use diskdb::storage::engine::{CommandEngine, EngineContext};
 use diskdb::storage::format::{FormatMarker, FORMAT_MARKER_KEY};
@@ -352,6 +354,18 @@ enum Op {
     /// 1 cannot hold one. The commands that set one are compared with a
     /// model instead, in `tests/expiry_test.rs`.
     GetDel, GetEx, Ttl, Persist,
+    /// `KEYS`, and `SCAN` from cursor 0 with a `COUNT` larger than the
+    /// number of keys, which is the whole walk in one call: the cursors of
+    /// a longer walk are numbers each executor draws for itself, so two
+    /// sides cannot be sent the same one. `tests/keyscan_test.rs` compares
+    /// walks of many calls with a model, in both formats. `SCAN` with a
+    /// cursor nobody issued is an error on both sides.
+    Keys, Scan,
+    /// The commands added for Redis compatibility. Both formats answer
+    /// each of them from what the key holds, so they are compared like the
+    /// others.
+    GetRange, LIndex, LTrim, HIncrBy, HKeys, HVals, ZIncrBy, ZRevRange, ZRangeByScore, ZCount, ZRank, XRevRange,
+    Unlink,
     /// One `HSET` with 130 to 330 fields, which takes a hash across the
     /// thresholds of the per-element encoding in a single command.
     HashBurst,
@@ -405,6 +419,10 @@ const EXTRA_WEIGHTS: &[(u32, Op)] = &[
     (6, Op::HSetMany), (4, Op::HMGet), (3, Op::HLen), (2, Op::DbSize), (1, Op::Slowlog), (2, Op::InfoSection),
     (5, Op::XRangeEntries), (1, Op::HashBurst),
     (1, Op::GetDel), (1, Op::GetEx), (2, Op::Ttl), (1, Op::Persist),
+    (2, Op::Keys), (3, Op::Scan),
+    (2, Op::GetRange), (3, Op::LIndex), (3, Op::LTrim), (4, Op::HIncrBy), (2, Op::HKeys), (2, Op::HVals),
+    (4, Op::ZIncrBy), (3, Op::ZRevRange), (6, Op::ZRangeByScore), (3, Op::ZCount), (3, Op::ZRank), (4, Op::XRevRange),
+    (2, Op::Unlink),
 ];
 
 /// Choose one operation by its weight.
@@ -528,6 +546,17 @@ impl Generator {
 
     // Inputs
 
+    /// A glob pattern for `KEYS` and `SCAN`: some match many of [`KEYS`],
+    /// some one, some none, and one names a reserved key.
+    fn key_pattern(&mut self) -> String {
+        self.rng
+            .pick(&[
+                "*", "k*", "k?", "k[0-3]", "k[^0-3]", "c*", "*1", "", "k sp", "k *", "k\r\n*", "k\0*", "*\0*", "\0*",
+                "ключ", "к*", "*ч", "k\\*", "[kc][0-2]", "nothing*", "k0", "k9", "?", "??", "*?*",
+            ])
+            .to_string()
+    }
+
     fn key(&mut self, kind: Kind) -> String {
         if self.rng.chance(1, 60) {
             self.rng.pick(&RESERVED_KEYS).to_string()
@@ -646,6 +675,32 @@ impl Generator {
             self.rng.between(-3, 12) as f64
         } else {
             *self.rng.pick(SCORES)
+        }
+    }
+
+    /// One end of a score range: mostly near the few scores that are
+    /// common, now and then exclusive, infinite or zero with either sign.
+    fn score_bound(&mut self) -> ScoreBound {
+        let value = match self.rng.below(10) {
+            0..=5 => self.rng.between(-4, 13) as f64,
+            6 => f64::NEG_INFINITY,
+            7 => f64::INFINITY,
+            8 => *self.rng.pick(&[0.0, -0.0, 0.5, 2.5, -1.5, 1e300, -1e300]),
+            _ => {
+                let score = *self.rng.pick(SCORES);
+                if score.is_nan() { 0.0 } else { score }
+            }
+        };
+        ScoreBound { value, exclusive: self.rng.chance(1, 3) }
+    }
+
+    /// A score range: mostly with its ends in order, sometimes not.
+    fn score_range(&mut self) -> ScoreRange {
+        let (a, b) = (self.score_bound(), self.score_bound());
+        if a.value > b.value && self.rng.chance(4, 5) {
+            ScoreRange { min: b, max: a }
+        } else {
+            ScoreRange { min: a, max: b }
         }
     }
 
@@ -986,6 +1041,62 @@ impl Generator {
                 }
             }
             Op::XLen => Request::XLen { key: self.key(Kind::Stream) },
+            Op::XRevRange => {
+                let key = self.key(Kind::Stream);
+                let start = self.stream_bound(true);
+                let end = self.stream_bound(false);
+                let count = *self.rng.pick(&[None, None, None, Some(0), Some(1), Some(2), Some(1000), Some(usize::MAX)]);
+                if self.rng.chance(1, 2) {
+                    Request::XRevRangeEntries { key, end, start, count }
+                } else {
+                    Request::XRevRange { key, end, start, count }
+                }
+            }
+
+            Op::GetRange => Request::GetRange { key: self.key(Kind::Str), start: self.index(), end: self.index() },
+            Op::LIndex => Request::LIndex { key: self.key(Kind::List), index: self.index() },
+            // Mostly a trim that keeps much of the list, so that lists
+            // still grow past the thresholds.
+            Op::LTrim => {
+                let (start, stop) = match self.rng.below(10) {
+                    0..=3 => (self.rng.between(0, 3), -1 - self.rng.between(0, 3)),
+                    4..=5 => (0, self.rng.between(100, 400)),
+                    6 => (-self.rng.between(1, 200), -1),
+                    _ => (self.index(), self.index()),
+                };
+                Request::LTrim { key: self.key(Kind::List), start, stop }
+            }
+            // A few fields that hold integers, among the fields of the
+            // other hash commands, which mostly do not.
+            Op::HIncrBy => Request::HIncrBy {
+                key: self.key(Kind::Hash),
+                field: if self.rng.chance(2, 3) { format!("n{}", self.rng.below(4)) } else { self.token() },
+                delta: self.delta(),
+            },
+            Op::HKeys => Request::HKeys { key: self.key(Kind::Hash) },
+            Op::HVals => Request::HVals { key: self.key(Kind::Hash) },
+            Op::ZIncrBy => Request::ZIncrBy { key: self.key(Kind::Zset), delta: self.score(), member: self.token() },
+            Op::ZRevRange => Request::ZRevRange {
+                key: self.key(Kind::Zset),
+                start: self.index(),
+                stop: self.index(),
+                with_scores: self.rng.chance(1, 2),
+            },
+            Op::ZRangeByScore => Request::ZRangeByScore {
+                key: self.key(Kind::Zset),
+                range: self.score_range(),
+                with_scores: self.rng.chance(1, 2),
+                limit: match self.rng.below(10) {
+                    0..=4 => None,
+                    5..=7 => Some(RangeLimit { offset: self.rng.between(0, 5), count: self.rng.between(-1, 6) }),
+                    8 => Some(RangeLimit { offset: self.rng.between(0, 200), count: self.rng.between(1, 200) }),
+                    _ => Some(RangeLimit { offset: self.index(), count: self.index() }),
+                },
+                rev: self.rng.chance(1, 2),
+            },
+            Op::ZCount => Request::ZCount { key: self.key(Kind::Zset), range: self.score_range() },
+            Op::ZRank => Request::ZRank { key: self.key(Kind::Zset), member: self.token() },
+            Op::Unlink => Request::Unlink { keys: self.keys() },
 
             Op::Type => {
                 let kind = *self.rng.pick(&[Kind::Str, Kind::List, Kind::Set, Kind::Hash, Kind::Zset, Kind::Json, Kind::Stream]);
@@ -1001,6 +1112,17 @@ impl Generator {
                 section: self.rng.pick(&["server", "Stats", "commandstats", "storage", "ALL", "nosuch", ""]).to_string(),
             },
             Op::DbSize => Request::DbSize,
+            Op::Keys => Request::Keys { pattern: self.key_pattern() },
+            Op::Scan => Request::Scan {
+                cursor: if self.rng.chance(1, 10) { 1 + self.rng.below(1 << 62) } else { 0 },
+                pattern: if self.rng.chance(1, 2) { Some(self.key_pattern()) } else { None },
+                count: Some(10_000),
+                key_type: if self.rng.chance(1, 2) {
+                    Some(*self.rng.pick(&diskdb::keyscan::KeyType::ALL))
+                } else {
+                    None
+                },
+            },
             Op::Slowlog => Request::Slowlog {
                 action: *self.rng.pick(&[
                     SlowlogAction::Get { count: None },
@@ -1390,6 +1512,22 @@ fn command_name(request: &Request) -> &'static str {
         Request::Discard => "DISCARD",
         Request::Watch { .. } => "WATCH",
         Request::Unwatch => "UNWATCH",
+        Request::Scan { .. } => "SCAN",
+        Request::Keys { .. } => "KEYS",
+        Request::GetRange { .. } => "GETRANGE",
+        Request::LIndex { .. } => "LINDEX",
+        Request::LTrim { .. } => "LTRIM",
+        Request::HIncrBy { .. } => "HINCRBY",
+        Request::HKeys { .. } => "HKEYS",
+        Request::HVals { .. } => "HVALS",
+        Request::ZIncrBy { .. } => "ZINCRBY",
+        Request::ZRevRange { .. } => "ZREVRANGE",
+        Request::ZRangeByScore { rev: false, .. } => "ZRANGEBYSCORE",
+        Request::ZRangeByScore { rev: true, .. } => "ZREVRANGEBYSCORE",
+        Request::ZCount { .. } => "ZCOUNT",
+        Request::ZRank { .. } => "ZRANK",
+        Request::XRevRange { .. } | Request::XRevRangeEntries { .. } => "XREVRANGE",
+        Request::Unlink { .. } => "UNLINK",
     }
 }
 
@@ -1404,7 +1542,10 @@ fn command_name(request: &Request) -> &'static str {
 /// to a connection, and a format-1 database refuses transactions.
 /// `tests/transaction_test.rs` compares a transaction with the same
 /// commands run alone.
-const ALL_COMMANDS: [&str; 66] = [
+const ALL_COMMANDS: [&str; 82] = [
+    "GETRANGE", "LINDEX", "LTRIM", "HINCRBY", "HKEYS", "HVALS", "ZINCRBY", "ZREVRANGE", "ZRANGEBYSCORE",
+    "ZREVRANGEBYSCORE", "ZCOUNT", "ZRANK", "XREVRANGE", "UNLINK",
+    "SCAN", "KEYS",
     "GETDEL", "GETEX", "TTL", "PTTL", "EXPIRETIME", "PEXPIRETIME", "PERSIST",
     "SETNX", "STRLEN", "MGET", "MSET", "HMGET", "HLEN", "DBSIZE", "SLOWLOG", "INFO",
     "GET", "SET", "INCR", "DECR", "INCRBY", "DECRBY", "APPEND", "LPUSH", "RPUSH", "LPOP", "RPOP", "LRANGE", "LLEN",
@@ -1456,9 +1597,9 @@ impl ScanKind {
     fn request(self, key: &str, cursor: &str, count: Option<usize>) -> Request {
         let (key, cursor) = (key.to_string(), cursor.to_string());
         match self {
-            ScanKind::Hash => Request::HScan { key, cursor, count },
-            ScanKind::Set => Request::SScan { key, cursor, count },
-            ScanKind::Zset => Request::ZScan { key, cursor, count },
+            ScanKind::Hash => Request::HScan { key, cursor, count, pattern: None },
+            ScanKind::Set => Request::SScan { key, cursor, count, pattern: None },
+            ScanKind::Zset => Request::ZScan { key, cursor, count, pattern: None },
         }
     }
 
@@ -1486,9 +1627,9 @@ impl ScanKind {
 /// The parts of a cursor command.
 fn scan_parts(request: &Request) -> Option<(ScanKind, &str, &str, Option<usize>)> {
     match request {
-        Request::HScan { key, cursor, count } => Some((ScanKind::Hash, key, cursor, *count)),
-        Request::SScan { key, cursor, count } => Some((ScanKind::Set, key, cursor, *count)),
-        Request::ZScan { key, cursor, count } => Some((ScanKind::Zset, key, cursor, *count)),
+        Request::HScan { key, cursor, count, .. } => Some((ScanKind::Hash, key, cursor, *count)),
+        Request::SScan { key, cursor, count, .. } => Some((ScanKind::Set, key, cursor, *count)),
+        Request::ZScan { key, cursor, count, .. } => Some((ScanKind::Zset, key, cursor, *count)),
         _ => None,
     }
 }
@@ -2778,6 +2919,9 @@ impl Storage for SeamStorage {
     async fn key_count(&self, now_ms: u64) -> Result<u64> {
         self.inner.key_count(now_ms).await
     }
+    async fn key_page(&self, walk: diskdb::keyscan::KeyWalk) -> Result<diskdb::keyscan::KeyPage> {
+        self.inner.key_page(walk).await
+    }
     async fn set_strings(&self, pairs: Vec<(String, String)>) -> Result<()> {
         self.inner.set_strings(pairs).await
     }
@@ -2893,6 +3037,9 @@ impl Storage for ForgetfulStorage {
     }
     async fn key_count(&self, now_ms: u64) -> Result<u64> {
         self.inner.key_count(now_ms).await
+    }
+    async fn key_page(&self, walk: diskdb::keyscan::KeyWalk) -> Result<diskdb::keyscan::KeyPage> {
+        self.inner.key_page(walk).await
     }
     // `set_strings` is the trait's own: one `set` per key, through the
     // `set` above.
@@ -3530,6 +3677,8 @@ fn reaches_the_engine(request: &Request) -> bool {
         }
         // Answered from the executor's counters and the storage's report.
         Request::Info | Request::InfoSection { .. } | Request::DbSize | Request::Slowlog { .. } => false,
+        // Answered by the executor from a walk over the storage's keys.
+        Request::Scan { .. } | Request::Keys { .. } => false,
         Request::HScan { cursor, count, .. } | Request::SScan { cursor, count, .. } | Request::ZScan { cursor, count, .. } => {
             scan::arguments(cursor, *count).is_ok()
         }

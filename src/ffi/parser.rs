@@ -466,8 +466,8 @@ thread_local! {
 
 /// Commands the C parser's command table does not have. Their lines go to
 /// the Rust parser.
-const RUST_ONLY_COMMANDS: [&str; 10] =
-    ["HSCAN", "SSCAN", "ZSCAN", "STRLEN", "MGET", "MSET", "HMGET", "HLEN", "DBSIZE", "SLOWLOG"];
+const RUST_ONLY_COMMANDS: [&str; 12] =
+    ["HSCAN", "SSCAN", "ZSCAN", "STRLEN", "MGET", "MSET", "HMGET", "HLEN", "DBSIZE", "SLOWLOG", "SCAN", "KEYS"];
 
 /// Parse request using thread-local C parser
 pub fn parse_request_fast(input: &str) -> Result<Request> {

@@ -217,7 +217,13 @@ async fn serve() -> Result<()> {
     let bound = match server.bind().await {
         Ok(bound) => bound,
         Err(e) => {
-            eprintln!("diskdb: cannot listen: {}", e);
+            // An I/O error from binding says what could not be listened on
+            // and how to choose something else; show it without the
+            // generic prefix of its kind.
+            match &e {
+                diskdb::DiskDBError::Io(io) => eprintln!("diskdb: cannot listen: {}", io),
+                other => eprintln!("diskdb: cannot listen: {}", other),
+            }
             // Close the database, and stop its threads, before the exit
             // handlers run.
             drop(server);

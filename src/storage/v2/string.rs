@@ -1,5 +1,5 @@
 //! String commands: `GET`, `SET`, `SETNX`, `STRLEN`, `MGET`, `MSET`, `INCR`,
-//! `DECR`, `INCRBY`, `DECRBY`, `APPEND`.
+//! `DECR`, `INCRBY`, `DECRBY`, `APPEND`, `GETRANGE`.
 //!
 //! A string is the header's fixed part followed by the value's bytes.
 
@@ -135,6 +135,21 @@ impl V2Engine {
         let state = State::of(key, record.as_deref(), now)?;
         let len = state.typed(key, ValueType::String)?.map_or(0, |existing| existing.body.len());
         Ok(Outcome::reply(Response::Integer(len as i64)))
+    }
+
+    /// `GETRANGE`: the bytes `start..=end` of the string; empty for a
+    /// missing key. Bytes that are not text by themselves are refused.
+    pub(super) fn getrange(&self, key: &str, start: i64, end: i64, now: u64) -> Result<Outcome> {
+        let record = self.read(key)?;
+        let state = State::of(key, record.as_deref(), now)?;
+        let part = match state.typed(key, ValueType::String)? {
+            Some(existing) => crate::protocol::byte_range(existing.body, start, end),
+            None => &[],
+        };
+        Ok(Outcome::reply(match std::str::from_utf8(part) {
+            Ok(part) => Response::String(Some(part.to_string())),
+            Err(_) => Response::Error(crate::protocol::RANGE_SPLITS_A_CHARACTER.to_string()),
+        }))
     }
 
     /// `MGET`: the string at each key; nil for a key that is missing or

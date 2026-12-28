@@ -1,4 +1,4 @@
-//! Stream commands: `XADD`, `XRANGE`, `XLEN`.
+//! Stream commands: `XADD`, `XRANGE`, `XREVRANGE`, `XLEN`.
 //!
 //! Entries are stored in the order they were added. `XADD` only appends an
 //! ID greater than the stream's last one, in canonical `<ms>-<seq>` text, so
@@ -17,7 +17,8 @@
 //! | per-element | the header's body is `cid, count, last ID`; each entry is the record `00 01 cid 00 ms seq` (both halves of the ID as 8 big-endian bytes) whose value is the entry's fields, encoded as in the inline form |
 //!
 //! Per-element entries sort by ID, so `XRANGE` seeks to its lower bound and
-//! reads on until the upper bound or `COUNT`; `XADD` reads only the header,
+//! reads on until the upper bound or `COUNT` (`XREVRANGE` seeks to the
+//! upper bound and reads back); `XADD` reads only the header,
 //! which holds the last ID, and `XLEN` is the header's count.
 //!
 //! A `FREEFORM` stream is never stored per element, whatever its size: its
@@ -168,9 +169,12 @@ impl V2Engine {
         Ok(changes.into_outcome(Response::String(Some(new_id))))
     }
 
-    /// `XRANGE`. With `nested` false the reply is one flat array: an ID,
-    /// its fields and values, the next ID. With `nested` true it is
-    /// Redis's shape: one `[id, [field, value, ...]]` array per entry.
+    /// `XRANGE`, and with `rev` `XREVRANGE`: the same entries from the
+    /// greatest ID down, so that `COUNT` keeps the last ones. With `nested`
+    /// false the reply is one flat array: an ID, its fields and values,
+    /// the next ID. With `nested` true it is Redis's shape: one
+    /// `[id, [field, value, ...]]` array per entry.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn xrange(
         &self,
         key: &str,
@@ -178,6 +182,7 @@ impl V2Engine {
         end: &str,
         count: Option<usize>,
         nested: bool,
+        rev: bool,
         now: u64,
     ) -> Result<Outcome> {
         /// Add one entry to the reply in the shape asked for.
@@ -208,14 +213,18 @@ impl V2Engine {
                 let mut wanted = count.unwrap_or(usize::MAX);
                 let mut scan = self.scan(body.cid, PART_MAIN);
                 if lower <= upper && wanted > 0 {
-                    scan.seek(&id_suffix(lower));
+                    if rev {
+                        scan.seek_for_prev(&id_suffix(upper));
+                    } else {
+                        scan.seek(&id_suffix(lower));
+                    }
                 }
                 while wanted > 0 && lower <= upper {
                     let Some((suffix, value)) = scan.current()? else {
                         break;
                     };
                     let id = suffix_id(suffix).map_err(|reason| keys::corrupt_content(key, reason))?;
-                    if id > upper {
+                    if id > upper || id < lower {
                         break;
                     }
                     let fields = inline::decode_fields(value).map_err(|e| keys::corrupt(key, e))?;
@@ -226,7 +235,11 @@ impl V2Engine {
                     }
                     push_entry(&mut reply, nested, Response::String(Some(id.to_string())), texts);
                     wanted -= 1;
-                    scan.next();
+                    if rev {
+                        scan.prev();
+                    } else {
+                        scan.next();
+                    }
                 }
                 return Ok(Outcome::reply(Response::Array(reply)));
             }
@@ -242,14 +255,17 @@ impl V2Engine {
         }
 
         let mut reply = Vec::new();
-        let selected = ordered
+        let mut selected: Vec<_> = ordered
             .into_iter()
             .filter(|(id, _)| match id {
                 Some(id) => *id >= lower && *id <= upper,
                 None => whole_stream,
             })
-            .take(count.unwrap_or(usize::MAX));
-        for (_, entry) in selected {
+            .collect();
+        if rev {
+            selected.reverse();
+        }
+        for (_, entry) in selected.into_iter().take(count.unwrap_or(usize::MAX)) {
             let mut texts = Vec::with_capacity(entry.fields.len() * 2);
             for (field, value) in &entry.fields {
                 texts.push(bulk(key, field)?);

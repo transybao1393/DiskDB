@@ -789,18 +789,18 @@ fn words(parts: &[&str]) -> Vec<String> {
 /// commands meet each other's values, values of the wrong type, and
 /// collections on both sides of the inline thresholds.
 fn random_command(rng: &mut Rng) -> Vec<String> {
-    let arm = rng.below(66);
+    let arm = rng.below(84);
     // Three times in four a command goes to a key that commands of its
     // type prefer, so that collections live long enough to grow; the
     // fourth time to any key, which is how values of the wrong type and
     // replaced values are met.
     let preferred: &[&str] = match arm {
-        0..=15 => &["k0", "k1"],
-        16..=23 | 62 => &["k2"],
+        0..=15 | 66 => &["k0", "k1"],
+        16..=23 | 62 | 67..=69 => &["k2"],
         24..=32 | 63 => &["k3"],
-        33..=42 | 64 => &["k4"],
-        43..=51 | 65 => &["k5"],
-        52..=54 => &["k6"],
+        33..=42 | 64 | 70..=72 => &["k4"],
+        43..=51 | 65 | 73..=80 => &["k5"],
+        52..=54 | 81 => &["k6"],
         55 | 56 => &["k7"],
         _ => &KEYS,
     };
@@ -951,6 +951,68 @@ fn random_command(rng: &mut Rng) -> Vec<String> {
             let mut command = vec![name.to_string(), k, time];
             if rng.below(3) == 0 {
                 command.push(rng.pick(&["NX", "XX", "GT", "LT"]).to_string());
+            }
+            command
+        }
+        // The commands added for Redis compatibility.
+        66 => vec!["GETRANGE".to_string(), k, (rng.below(8) as i64 - 4).to_string(), (rng.below(12) as i64 - 3).to_string()],
+        67 => vec!["LINDEX".to_string(), k, (rng.below(12) as i64 - 6).to_string()],
+        68 | 69 => vec!["LTRIM".to_string(), k, (rng.below(6) as i64 - 2).to_string(), (rng.below(12) as i64 - 4).to_string()],
+        70 | 71 => vec![
+            "HINCRBY".to_string(),
+            k,
+            if rng.below(3) == 0 { member(rng) } else { format!("n{}", rng.below(3)) },
+            rng.pick(&["1", "-7", "40", "9223372036854775807"]).to_string(),
+        ],
+        72 => vec![rng.pick(&["HKEYS", "HVALS"]).to_string(), k],
+        73 | 74 => vec![
+            "ZINCRBY".to_string(),
+            k,
+            rng.pick(&["1", "-2.5", "0", "inf", "-inf", "1e300"]).to_string(),
+            member(rng),
+        ],
+        75 => {
+            let mut command =
+                vec!["ZREVRANGE".to_string(), k, (rng.below(8) as i64 - 4).to_string(), (rng.below(12) as i64 - 3).to_string()];
+            if rng.below(2) == 0 {
+                command.push("WITHSCORES".to_string());
+            }
+            command
+        }
+        76..=78 => {
+            let low = rng.pick(&["-inf", "-3", "(-2", "0", "(0", "1"]).to_string();
+            let high = rng.pick(&["+inf", "4", "(4", "2", "(1", "0"]).to_string();
+            let mut command = if rng.below(2) == 0 {
+                vec!["ZRANGEBYSCORE".to_string(), k, low, high]
+            } else {
+                vec!["ZREVRANGEBYSCORE".to_string(), k, high, low]
+            };
+            if rng.below(2) == 0 {
+                command.push("WITHSCORES".to_string());
+            }
+            if rng.below(2) == 0 {
+                command.extend(vec!["LIMIT".to_string(), rng.below(4).to_string(), (rng.below(6) as i64 - 1).to_string()]);
+            }
+            command
+        }
+        79 => vec![
+            "ZCOUNT".to_string(),
+            k,
+            rng.pick(&["-inf", "-3", "(-2", "0"]).to_string(),
+            rng.pick(&["+inf", "4", "(4", "2"]).to_string(),
+        ],
+        80 => vec!["ZRANK".to_string(), k, member(rng)],
+        81 => {
+            let mut command = words(&["XREVRANGE", &k, "+", "-"]);
+            if rng.below(2) == 0 {
+                command.extend(vec!["COUNT".to_string(), rng.below(4).to_string()]);
+            }
+            command
+        }
+        82 => {
+            let mut command = vec!["UNLINK".to_string(), k];
+            for _ in 0..rng.below(3) {
+                command.push(key(rng));
             }
             command
         }

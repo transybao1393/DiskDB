@@ -9,6 +9,10 @@
 //! | inline sorted set | The entries are stored in score order: they are sorted by member first (an inline collection is small). |
 //! | per-element | One iterator over part `00`, whose keys are the fields or members in ascending order: a seek to the smallest key after the cursor's member, then one step per element returned and one more to learn whether anything follows. For a sorted set these are the primary records, whose values are the scores. |
 //!
+//! With `MATCH`, the elements a call finds this way are filtered by the
+//! pattern before they are returned; the cursor is the same with and
+//! without.
+//!
 //! A call on a per-element collection therefore reads `COUNT` + 1 records
 //! however large the collection is. It uses nothing of the header but the
 //! collection ID, so it needs no snapshot: the iterator is one consistent
@@ -29,6 +33,7 @@ impl V2Engine {
         key: &str,
         cursor: &str,
         count: Option<usize>,
+        pattern: Option<&str>,
         wanted: ValueType,
         now: u64,
     ) -> Result<Outcome> {
@@ -46,6 +51,9 @@ impl V2Engine {
                     let pairs = inline::decode_hash(existing.body).map_err(|e| keys::corrupt(key, e))?;
                     let (page, next) = scan::page(&pairs, |pair| pair.0, &position, count);
                     for (field, value) in page {
+                        if !scan::wanted(pattern, field) {
+                            continue;
+                        }
                         elements.push(bulk(key, field)?);
                         elements.push(bulk(key, value)?);
                     }
@@ -56,6 +64,9 @@ impl V2Engine {
                     entries.sort_unstable_by(|a, b| a.1.cmp(b.1));
                     let (page, next) = scan::page(&entries, |entry| entry.1, &position, count);
                     for (score8, member) in page {
+                        if !scan::wanted(pattern, member) {
+                            continue;
+                        }
                         elements.push(bulk(key, member)?);
                         elements.push(score_text(key, *score8)?);
                     }
@@ -65,7 +76,9 @@ impl V2Engine {
                     let members = inline::decode_set(existing.body).map_err(|e| keys::corrupt(key, e))?;
                     let (page, next) = scan::page(&members, |member| member, &position, count);
                     for member in page {
-                        elements.push(bulk(key, member)?);
+                        if scan::wanted(pattern, member) {
+                            elements.push(bulk(key, member)?);
+                        }
                     }
                     next
                 }
@@ -92,14 +105,17 @@ impl V2Engine {
                         // Something follows the last element taken.
                         break scan::cursor_after(&last);
                     }
-                    elements.push(bulk(key, member)?);
-                    match wanted {
-                        ValueType::Hash => elements.push(bulk(key, value)?),
-                        ValueType::ZSet => {
-                            let score8 = primary_score(value).map_err(|reason| keys::corrupt_content(key, reason))?;
-                            elements.push(score_text(key, score8)?);
+                    if scan::wanted(pattern, member) {
+                        elements.push(bulk(key, member)?);
+                        match wanted {
+                            ValueType::Hash => elements.push(bulk(key, value)?),
+                            ValueType::ZSet => {
+                                let score8 =
+                                    primary_score(value).map_err(|reason| keys::corrupt_content(key, reason))?;
+                                elements.push(score_text(key, score8)?);
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                     paging.took(member.len());
                     last.clear();

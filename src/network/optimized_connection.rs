@@ -2,8 +2,8 @@ use crate::auth::{ConnectionAuth, Password};
 use crate::commands::CommandExecutor;
 use crate::config::ConnectionLimits;
 use crate::connection::{
-    close_after_error, line_limit, parse_line, read_ahead_limit, resp_limits, resp_protocol_error, write_all_reading,
-    CloseOrder, Incoming, Prefetch, RequestReader,
+    auth_deadline_passed, close_after_error, is_http_line, line_limit, parse_line, read_ahead_limit, resp_limits,
+    resp_protocol_error, write_all_reading, CloseOrder, Incoming, Prefetch, RequestReader, ServeEnd,
 };
 use crate::error::{Result, DiskDBError};
 use crate::network::buffer_pool::{BufferPool, GLOBAL_BUFFER_POOL};
@@ -84,7 +84,12 @@ impl OptimizedConnection {
         Ok(OptimizedConnection::Plain(stream))
     }
     
-    /// Handle the connection with optimizations
+    /// Handle the connection with optimizations.
+    ///
+    /// On a server with a password the connection has
+    /// `limits.auth_timeout`, counted from this call, to authenticate. The
+    /// server counts from the moment the connection was accepted instead,
+    /// which includes a TLS handshake.
     pub async fn handle(
         self,
         executor: Arc<CommandExecutor>,
@@ -94,29 +99,53 @@ impl OptimizedConnection {
         password: Option<Arc<Password>>,
         shutdown: ShutdownSignal,
     ) -> Result<()> {
+        let auth_deadline = limits.auth_deadline(password.is_some(), tokio::time::Instant::now());
+        self.handle_until(executor, addr, buffer_pool, limits, password, shutdown, auth_deadline).await
+    }
+
+    /// [`OptimizedConnection::handle`] with the time by which the
+    /// connection must have authenticated (see
+    /// [`ConnectionLimits::auth_deadline`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn handle_until(
+        self,
+        executor: Arc<CommandExecutor>,
+        addr: String,
+        buffer_pool: Option<Arc<BufferPool>>,
+        limits: ConnectionLimits,
+        password: Option<Arc<Password>>,
+        shutdown: ShutdownSignal,
+        auth_deadline: Option<tokio::time::Instant>,
+    ) -> Result<()> {
         info!("Optimized connection from: {}", addr);
 
         let pool = buffer_pool.unwrap_or_else(|| GLOBAL_BUFFER_POOL.clone());
+        let auth = ConnectionAuth::new(password);
 
         let result = match self {
             OptimizedConnection::Plain(stream) => {
                 let (reader, writer) = stream.into_split();
-                Self::serve(reader, writer, &executor, &addr, &pool, limits, ConnectionAuth::new(password.clone()), shutdown).await
+                let order = CloseOrder::ShutdownFirst;
+                Self::serve_with(reader, writer, &executor, &addr, &pool, limits, auth, shutdown, order, auth_deadline).await
             }
             OptimizedConnection::Tls(stream) => {
                 let (reader, writer) = tokio::io::split(stream);
-                let auth = ConnectionAuth::new(password.clone());
-                Self::serve_with(reader, writer, &executor, &addr, &pool, limits, auth, shutdown, CloseOrder::DiscardFirst).await
+                let order = CloseOrder::DiscardFirst;
+                Self::serve_with(reader, writer, &executor, &addr, &pool, limits, auth, shutdown, order, auth_deadline).await
             }
             #[cfg(unix)]
             OptimizedConnection::Unix(stream) => {
                 let (reader, writer) = stream.into_split();
-                Self::serve(reader, writer, &executor, &addr, &pool, limits, ConnectionAuth::new(password.clone()), shutdown).await
+                let order = CloseOrder::ShutdownFirst;
+                Self::serve_with(reader, writer, &executor, &addr, &pool, limits, auth, shutdown, order, auth_deadline).await
             }
         };
+        if let Ok(end) = &result {
+            end.log(&addr, &limits);
+        }
 
         info!("Optimized connection closed: {}", addr);
-        result
+        result.map(|_| ())
     }
 
     /// Read requests and answer them in batches.
@@ -146,6 +175,13 @@ impl OptimizedConnection {
     /// is answered before the next is read, so the reduced RESP size limits
     /// of an unauthenticated connection stop applying to the requests that
     /// follow a successful `AUTH`, even when they arrived with it.
+    ///
+    /// A line that belongs to an HTTP request
+    /// ([`is_http_line`](crate::connection::is_http_line)) ends the
+    /// connection: the requests read before it are answered, the line is
+    /// not, and nothing that arrived with it or after it is executed.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     async fn serve<R, W>(
         reader: R,
         writer: W,
@@ -155,17 +191,20 @@ impl OptimizedConnection {
         limits: ConnectionLimits,
         auth: ConnectionAuth,
         shutdown: ShutdownSignal,
-    ) -> Result<()>
+    ) -> Result<ServeEnd>
     where
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
     {
-        Self::serve_with(reader, writer, executor, addr, buffer_pool, limits, auth, shutdown, CloseOrder::ShutdownFirst)
-            .await
+        let order = CloseOrder::ShutdownFirst;
+        Self::serve_with(reader, writer, executor, addr, buffer_pool, limits, auth, shutdown, order, None).await
     }
 
     /// [`OptimizedConnection::serve`] for a stream that is closed in
-    /// `close_order` after an error reply (see [`close_after_error`]).
+    /// `close_order` after an error reply (see [`close_after_error`]), and
+    /// that is closed at `auth_deadline` if it has not authenticated by
+    /// then.
+    #[allow(clippy::too_many_arguments)]
     async fn serve_with<R, W>(
         reader: R,
         mut writer: W,
@@ -176,7 +215,8 @@ impl OptimizedConnection {
         auth: ConnectionAuth,
         mut shutdown: ShutdownSignal,
         close_order: CloseOrder,
-    ) -> Result<()>
+        auth_deadline: Option<tokio::time::Instant>,
+    ) -> Result<ServeEnd>
     where
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
@@ -190,6 +230,7 @@ impl OptimizedConnection {
         let mut requests = RequestReader::new();
         let idle_timeout = limits.idle_timeout.unwrap_or(READ_TIMEOUT);
         let mut rejected = false;
+        let mut end = ServeEnd::Closed;
         // Whether the read buffer is known to start with a request that can
         // be decoded without waiting for the socket.
         let mut request_buffered = false;
@@ -205,6 +246,15 @@ impl OptimizedConnection {
                 biased;
                 _ = shutdown.triggered(), if !request_buffered => {
                     info!("Closing connection {} for shutdown", addr);
+                    break;
+                }
+                // Looked at before every request, so a peer that keeps
+                // sending requests that are refused is closed on time too.
+                // Nothing is queued then: a connection that has not
+                // authenticated is answered request by request.
+                _ = auth_deadline_passed(auth_deadline, authenticated) => {
+                    executor.metrics().auth_timed_out();
+                    end = ServeEnd::AuthTimeout;
                     break;
                 }
                 read = timeout(
@@ -227,6 +277,15 @@ impl OptimizedConnection {
                 Ok(Ok(Incoming::RespError(message))) => {
                     // Likewise: the framing is lost.
                     pipeline.push(Queued::RespProtocolError(message));
+                    rejected = true;
+                    break;
+                }
+                Ok(Ok(Incoming::Line)) if is_http_line(requests.line()) => {
+                    // The requests read before it are answered below; the
+                    // line is not, and whatever else has arrived (the
+                    // other headers, the body) is discarded unread.
+                    executor.metrics().http_request_rejected();
+                    end = ServeEnd::Http;
                     rejected = true;
                     break;
                 }
@@ -296,7 +355,7 @@ impl OptimizedConnection {
             close_after_error(&mut reader, &mut writer, close_order).await;
         }
 
-        Ok(())
+        Ok(end)
     }
 
     /// Execute the queued requests in order and write their replies at once.
@@ -650,6 +709,40 @@ mod tests {
             serve_bytes(&input, ConnectionAuth::open()).await;
             serve_bytes(&input, password_auth()).await;
         }
+    }
+
+    /// The requests ahead of an HTTP line are answered; the line is not,
+    /// and nothing behind it runs, although all of it arrived at once.
+    #[tokio::test]
+    async fn an_http_request_ends_the_batch_and_its_body_is_not_run() {
+        let (_dir, storage, executor) = executor();
+        let post: &[u8] = b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 28\r\n\r\nSET victim pwned\nBACKUP web\n";
+        for (prefix, auth, expected) in [
+            (&b""[..], ConnectionAuth::open(), &b""[..]),
+            (b"", password_auth(), b""),
+            (b"SET before 1\n", ConnectionAuth::open(), b"OK\n"),
+            (b"GET / HTTP/1.1\r\n", ConnectionAuth::open(), b""),
+        ] {
+            let input = [prefix, post].concat();
+            let (_trigger, signal) = shutdown::channel();
+            let mut output = Vec::new();
+            let serve = OptimizedConnection::serve(
+                &input[..],
+                &mut output,
+                &executor,
+                "test",
+                &GLOBAL_BUFFER_POOL,
+                ConnectionLimits::default(),
+                auth,
+                signal,
+            );
+            let end = timeout(DEADLINE, serve).await.expect("the connection did not close").unwrap();
+            assert_eq!(end, ServeEnd::Http);
+            assert_eq!(output, expected, "{:?}", String::from_utf8_lossy(&output));
+            assert!(storage.get("victim").await.unwrap().is_none());
+        }
+        assert!(storage.get("before").await.unwrap().is_some());
+        assert_eq!(executor.metrics().rejected_http_requests(), 4);
     }
 
     fn password_auth() -> ConnectionAuth {

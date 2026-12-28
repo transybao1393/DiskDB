@@ -14,7 +14,17 @@ pub const DEFAULT_MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_REQUEST_ARGS: usize = 1024 * 1024;
 
 /// Default for [`Config::max_transaction_commands`].
-pub const DEFAULT_MAX_TRANSACTION_COMMANDS: usize = 1024 * 1024;
+///
+/// An `EXEC` holds the executor's exclusive lock while its commands run, so
+/// every other client waits for all of them: the bound on the queue is also
+/// a bound on that wait. 65,536 leaves room for the bulk loads that client
+/// libraries send as one transaction (a redis-py pipeline is transactional
+/// unless told otherwise, and loaders batch thousands of commands into
+/// one), and is a sixteenth of what a single request may have in arguments.
+pub const DEFAULT_MAX_TRANSACTION_COMMANDS: usize = 64 * 1024;
+
+/// Default for [`Config::auth_timeout_secs`].
+pub const DEFAULT_AUTH_TIMEOUT_SECS: u64 = 10;
 
 /// What each command queued between `MULTI` and `EXEC` counts for, on top
 /// of the bytes of its arguments, against the size a connection's queue
@@ -50,6 +60,10 @@ pub struct ConnectionLimits {
     pub max_transaction_commands: usize,
     /// Close a connection that sends nothing for this long. `None` waits forever.
     pub idle_timeout: Option<Duration>,
+    /// On a server with a password: close a connection that has not
+    /// authenticated this long after it was accepted. `None` sets no
+    /// deadline. Without a password it has no effect.
+    pub auth_timeout: Option<Duration>,
 }
 
 impl ConnectionLimits {
@@ -67,6 +81,22 @@ impl ConnectionLimits {
             None => TLS_HANDSHAKE_TIMEOUT,
         }
     }
+
+    /// When a connection accepted at `accepted` must have authenticated by,
+    /// on a server that has a password (`password_set`): `accepted` plus
+    /// [`ConnectionLimits::auth_timeout`]. `None` when the server has no
+    /// password or no deadline is configured.
+    ///
+    /// The deadline is a point in time fixed when the connection is
+    /// accepted. Nothing the peer sends moves it: not a refused command,
+    /// not a failed `AUTH`, not a TLS handshake drawn out byte by byte.
+    pub fn auth_deadline(&self, password_set: bool, accepted: tokio::time::Instant) -> Option<tokio::time::Instant> {
+        if !password_set {
+            return None;
+        }
+        // A time too far off to be represented is no deadline.
+        self.auth_timeout.and_then(|limit| accepted.checked_add(limit))
+    }
 }
 
 impl Default for ConnectionLimits {
@@ -77,6 +107,7 @@ impl Default for ConnectionLimits {
             max_request_args: MAX_REQUEST_ARGS,
             max_transaction_commands: DEFAULT_MAX_TRANSACTION_COMMANDS,
             idle_timeout: None,
+            auth_timeout: Some(Duration::from_secs(DEFAULT_AUTH_TIMEOUT_SECS)),
         }
     }
 }
@@ -216,6 +247,12 @@ pub struct Config {
     /// Seconds a connection may stay silent before it is closed. 0 uses the
     /// server's default (no timeout for `Server`, 30 seconds for `OptimizedServer`).
     pub idle_timeout_secs: u64,
+    /// Seconds a connection has, from the moment it is accepted, to
+    /// authenticate when the server has a password; one that has not by
+    /// then is closed. The time of a TLS handshake counts. 0 sets no
+    /// deadline. No effect on a server without a password. Defaults to
+    /// [`DEFAULT_AUTH_TIMEOUT_SECS`].
+    pub auth_timeout_secs: u64,
     /// RocksDB block cache size in megabytes.
     pub block_cache_mb: usize,
     /// When writes are synced to disk. Defaults to once a second.
@@ -273,6 +310,15 @@ pub struct Config {
     /// Seconds the system clock must stay ahead before the sweeper accepts
     /// its time and removes expired keys again.
     pub expire_clock_hold_secs: u64,
+    /// How many `SCAN` cursors the server remembers. When more walks are
+    /// in progress, the cursor that went unused longest is forgotten and
+    /// its walk has to start again. At least 1. Defaults to
+    /// [`DEFAULT_CURSOR_CAPACITY`](crate::keyscan::DEFAULT_CURSOR_CAPACITY).
+    pub scan_cursors: usize,
+    /// The most keys `KEYS` returns; a pattern that matches more is
+    /// refused with an error that points to `SCAN`. At least 1. Defaults
+    /// to [`DEFAULT_KEYS_LIMIT`](crate::keyscan::DEFAULT_KEYS_LIMIT).
+    pub keys_limit: usize,
 }
 
 impl Config {
@@ -285,10 +331,11 @@ impl Config {
     /// An empty value counts as unset for every variable. Fails if a
     /// numeric variable (`DISKDB_PORT`, `DISKDB_MAX_CONNECTIONS`,
     /// `DISKDB_MAX_LINE_BYTES`, `DISKDB_MAX_REQUEST_BYTES`,
-    /// `DISKDB_IDLE_TIMEOUT`, `DISKDB_SHUTDOWN_TIMEOUT`, `DISKDB_CACHE_MB`,
+    /// `DISKDB_IDLE_TIMEOUT`, `DISKDB_AUTH_TIMEOUT`, `DISKDB_SHUTDOWN_TIMEOUT`, `DISKDB_CACHE_MB`,
     /// `DISKDB_SLOWLOG_MS`, `DISKDB_METRICS_PORT`,
     /// `DISKDB_EXPIRE_SWEEP_INTERVAL_MS`, `DISKDB_EXPIRE_SWEEP_BUDGET`,
-    /// `DISKDB_EXPIRE_CLOCK_JUMP_MS`, `DISKDB_EXPIRE_CLOCK_HOLD_SECS`)
+    /// `DISKDB_EXPIRE_CLOCK_JUMP_MS`, `DISKDB_EXPIRE_CLOCK_HOLD_SECS`,
+    /// `DISKDB_SCAN_CURSORS`, `DISKDB_KEYS_LIMIT`)
     /// is not a number in its range, if `DISKDB_USE_TLS` is not a true/false
     /// value, if `DISKDB_SYNC` is set to a value that is not a sync mode, if
     /// `DISKDB_WAL_RECOVERY` is not `point-in-time` or `strict`, if
@@ -418,6 +465,10 @@ impl Config {
             config.idle_timeout_secs = secs;
         }
 
+        if let Some(secs) = env_number("DISKDB_AUTH_TIMEOUT", "a whole number of seconds, 0 for no deadline")? {
+            config.auth_timeout_secs = secs;
+        }
+
         if let Some(secs) = env_number("DISKDB_SHUTDOWN_TIMEOUT", "a whole number of seconds")? {
             config.shutdown_timeout_secs = secs;
         }
@@ -493,6 +544,14 @@ impl Config {
 
         if let Some(secs) = env_number("DISKDB_EXPIRE_CLOCK_HOLD_SECS", "a whole number of seconds")? {
             config.expire_clock_hold_secs = secs;
+        }
+
+        if let Some(cursors) = env_number::<usize>("DISKDB_SCAN_CURSORS", "a number of cursors of at least 1")? {
+            config.scan_cursors = at_least_one("DISKDB_SCAN_CURSORS", cursors, "a number of cursors of at least 1")?;
+        }
+
+        if let Some(keys) = env_number::<usize>("DISKDB_KEYS_LIMIT", "a number of keys of at least 1")? {
+            config.keys_limit = at_least_one("DISKDB_KEYS_LIMIT", keys, "a number of keys of at least 1")?;
         }
 
         config.password = password_from_env()?;
@@ -629,6 +688,10 @@ impl Config {
                 0 => None,
                 secs => Some(Duration::from_secs(secs)),
             },
+            auth_timeout: match self.auth_timeout_secs {
+                0 => None,
+                secs => Some(Duration::from_secs(secs)),
+            },
         }
     }
 }
@@ -647,6 +710,7 @@ impl Default for Config {
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
             max_transaction_commands: DEFAULT_MAX_TRANSACTION_COMMANDS,
             idle_timeout_secs: 0,
+            auth_timeout_secs: DEFAULT_AUTH_TIMEOUT_SECS,
             block_cache_mb: 64,
             sync_mode: SyncMode::default(),
             wal_recovery: WalRecoveryMode::default(),
@@ -666,6 +730,8 @@ impl Default for Config {
             expire_sweep_budget: crate::sweeper::DEFAULT_SWEEP_BUDGET,
             expire_clock_jump_ms: crate::sweeper::DEFAULT_MAX_CLOCK_JUMP_MS,
             expire_clock_hold_secs: crate::sweeper::DEFAULT_CLOCK_HOLD_SECS,
+            scan_cursors: crate::keyscan::DEFAULT_CURSOR_CAPACITY,
+            keys_limit: crate::keyscan::DEFAULT_KEYS_LIMIT,
         }
     }
 }

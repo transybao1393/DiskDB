@@ -86,6 +86,9 @@ tests/temp_*
 
 # Build artifacts
 builds/diskdb-*/
+# Local release builds (`make release-*`). Binaries are published through
+# GitHub Releases only and never committed.
+builds/
 
 # Client build artifacts
 clients/python/build/
@@ -106,3 +109,12 @@ test_db*/
 # Local environment and editor/agent settings
 .env
 .claude/settings.local.json
+
+# DiskDB Viewer (desktop app, see viewer/)
+viewer/node_modules/
+viewer/dist/
+viewer/src-tauri/target/
+viewer/src-tauri/gen/
+# The viewer keeps TypeScript sources in a directory named lib, which the
+# Python rule above would hide.
+!/viewer/src/lib/

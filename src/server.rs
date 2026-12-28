@@ -177,6 +177,8 @@ impl BoundServer {
                 }
             };
             let addr = accepted.peer();
+            // The time a connection has to authenticate counts from here.
+            let accepted_at = tokio::time::Instant::now();
             metrics.connection_received();
 
             let permit = match connection_limit.clone().try_acquire_owned() {
@@ -197,7 +199,7 @@ impl BoundServer {
             connections.spawn(async move {
                 let _permit = permit;
                 let _connected = connected;
-                if let Err(e) = Self::handle_client(accepted, addr.clone(), executor, tls_acceptor, limits, password, signal).await {
+                if let Err(e) = Self::handle_client(accepted, accepted_at, addr.clone(), executor, tls_acceptor, limits, password, signal).await {
                     error!("Error handling client {}: {}", addr, e);
                 }
             });
@@ -216,8 +218,10 @@ impl BoundServer {
         shutdown::finish(&trigger, &mut connections, config.shutdown_timeout(), storage.as_ref()).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_client(
         accepted: Accepted,
+        accepted_at: tokio::time::Instant,
         addr: String,
         executor: Arc<CommandExecutor>,
         tls_acceptor: Option<TlsAcceptor>,
@@ -225,14 +229,28 @@ impl BoundServer {
         password: Option<Arc<Password>>,
         mut shutdown: ShutdownSignal,
     ) -> Result<()> {
+        // Replies are small and a client waits for each: without this,
+        // Nagle's algorithm holds a reply back until the client's delayed
+        // ACK of the one before (about 40 ms) whenever requests are
+        // pipelined. Set before the TLS handshake, so TLS has it as well.
+        if let Accepted::Tcp(stream, _) = &accepted {
+            if let Err(e) = stream.set_nodelay(true) {
+                warn!("Could not set TCP_NODELAY for {}: {}", addr, e);
+            }
+            executor.metrics().tcp_connection_accepted(stream.nodelay().unwrap_or(false));
+        }
+        let auth_deadline = limits.auth_deadline(password.is_some(), accepted_at);
+
         let connection = match (accepted, tls_acceptor) {
             (Accepted::Tcp(stream, _), Some(acceptor)) => {
                 // A handshake in progress when shutdown starts is abandoned: no
                 // request has been read yet.
                 // It is bounded in time, or a peer that never sends its
                 // ClientHello would keep its connection slot for ever: the
-                // idle timeout only starts with the first request.
-                let limit = limits.tls_handshake_timeout();
+                // idle timeout only starts with the first request. On a
+                // server with a password the handshake is part of the
+                // time the connection has to authenticate.
+                let limit = handshake_limit(&limits, auth_deadline);
                 let handshake = tokio::select! {
                     biased;
                     _ = shutdown.triggered() => return Ok(()),
@@ -259,6 +277,17 @@ impl BoundServer {
             (Accepted::Unix(stream), _) => Connection::Unix(stream),
         };
 
-        connection.handle(executor, addr, limits, password, shutdown).await
+        connection.handle_until(executor, addr, limits, password, shutdown, auth_deadline).await
+    }
+}
+
+/// How long the TLS handshake of a connection may take: the handshake
+/// timeout, or what is left until the connection must have authenticated
+/// when that is less.
+pub(crate) fn handshake_limit(limits: &ConnectionLimits, auth_deadline: Option<tokio::time::Instant>) -> std::time::Duration {
+    let limit = limits.tls_handshake_timeout();
+    match auth_deadline {
+        Some(deadline) => limit.min(deadline.saturating_duration_since(tokio::time::Instant::now())),
+        None => limit,
     }
 }

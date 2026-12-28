@@ -153,6 +153,12 @@ jobs:
           python3 -m venv .venv
           .venv/bin/pip install --quiet redis==8.2.1
 
+      # The commands added for Redis clients, called through redis-py's own
+      # methods, alone and in a MULTI/EXEC pipeline, in both storage
+      # formats. A few seconds.
+      - name: redis-py command check
+        run: .venv/bin/python scripts/compat/redis_py_check.py --bin bin/diskdb
+
       # About five minutes: 75 s of load, five SIGKILLs under load, a
       # SIGTERM under load, 6000 short connections beside 30 s of load, a
       # backup and 75 s more load.

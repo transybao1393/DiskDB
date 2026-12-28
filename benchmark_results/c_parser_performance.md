@@ -104,5 +104,5 @@ However, the improvements are more modest than the theoretical 3-5x due to:
 
 Based on these results, proceed with:
 1. **Phase 2**: Memory management layer (promising based on allocation reduction)
-2. **Phase 4**: Network I/O optimization (io_uring)
+2. **Phase 4**: Network I/O optimization
 3. **Skip Phase 3**: Data structures (safety complexity vs. modest gains)

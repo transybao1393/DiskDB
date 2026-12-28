@@ -1,4 +1,5 @@
-//! Hash commands: `HSET`, `HGET`, `HMGET`, `HLEN`, `HDEL`, `HGETALL`, `HEXISTS`.
+//! Hash commands: `HSET`, `HGET`, `HMGET`, `HLEN`, `HDEL`, `HGETALL`,
+//! `HEXISTS`, `HINCRBY`, `HKEYS`, `HVALS`.
 //!
 //! Fields are stored in ascending byte order, which is also the order
 //! `HGETALL` returns them in.
@@ -16,7 +17,7 @@ use super::set::sorted_distinct;
 use super::{bulk, inline, keys, text, write_outcome, Change, Outcome, State, Stored, V2Engine};
 use crate::data_types::DataType;
 use crate::error::Result;
-use crate::protocol::Response;
+use crate::protocol::{parse_integer, Response, HASH_VALUE_NOT_AN_INTEGER, INCREMENT_OVERFLOW};
 use std::collections::HashMap;
 
 fn hash_record(expiry_ms: Option<u64>, pairs: &[(&[u8], &[u8])]) -> Vec<u8> {
@@ -196,6 +197,39 @@ impl V2Engine {
     pub(super) fn hexists(&self, key: &str, field: &str, now: u64) -> Result<Outcome> {
         let found = self.hash_lookup(key, field, now)?.is_some();
         Ok(Outcome::reply(Response::Integer(i64::from(found))))
+    }
+
+    /// `HINCRBY`: add `delta` to the integer in `field`, which counts as 0
+    /// if the hash or the field does not exist, and store the sum as
+    /// `HSET` stores a value. The reply is the sum. A value that is not an
+    /// integer as `INCR` reads one, and a sum outside 64 bits, are errors
+    /// and change nothing.
+    pub(super) fn hincrby(&self, key: &str, field: &str, delta: i64, now: u64) -> Result<Outcome> {
+        let current = match self.hash_lookup(key, field, now)? {
+            Some(value) => match parse_integer(&value) {
+                Some(current) => current,
+                None => return Ok(Outcome::reply(Response::Error(HASH_VALUE_NOT_AN_INTEGER.to_string()))),
+            },
+            None => 0,
+        };
+        let Some(value) = current.checked_add(delta) else {
+            return Ok(Outcome::reply(Response::Error(INCREMENT_OVERFLOW.to_string())));
+        };
+        let mut outcome = self.hset(key, &[(field.to_string(), value.to_string())], now)?;
+        outcome.reply = Response::Integer(value);
+        Ok(outcome)
+    }
+
+    /// `HKEYS` (`values` false) and `HVALS` (`values` true): every field,
+    /// or every value, in ascending field order.
+    pub(super) fn hash_half(&self, key: &str, values: bool, now: u64) -> Result<Outcome> {
+        let mut outcome = self.hgetall(key, now)?;
+        if let Response::Array(pairs) = outcome.reply {
+            let wanted = usize::from(values);
+            outcome.reply =
+                Response::Array(pairs.into_iter().enumerate().filter(|(at, _)| at % 2 == wanted).map(|(_, item)| item).collect());
+        }
+        Ok(outcome)
     }
 
     /// A hash that becomes empty is deleted.

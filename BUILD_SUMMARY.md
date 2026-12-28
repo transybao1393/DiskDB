@@ -2,19 +2,17 @@
 
 ## ✅ Platform Builds
 
-### macOS ARM (Apple Silicon) - COMPLETED
-- **Build**: `builds/diskdb-0.1.0-macos-aarch64.tar.gz`
-- **Size**: 3.5 MB
-- **Architecture**: aarch64 (M1/M2/M3)
-- **Installation**:
-  ```bash
-  tar -xzf diskdb-0.1.0-macos-aarch64.tar.gz
-  cd diskdb-0.1.0-macos-aarch64
-  ./diskdb
-  ```
+### Released binaries
+Binaries are distributed through [GitHub Releases](https://github.com/transybao1393/DiskDB/releases) only. No binary is kept in the repository: the `builds/diskdb-0.1.0-macos-aarch64.tar.gz` that used to be here was a build from June 2025 without authentication that listened on all interfaces, and it has been deleted. Do not use a copy of it.
+
+### Local builds
+```bash
+# macOS ARM (Apple Silicon); the archive is written to builds/, which git ignores
+make release-macos-arm
+```
 
 ### Additional Platforms
-To build for other platforms:
+To build for other platforms locally:
 
 ```bash
 # macOS Intel

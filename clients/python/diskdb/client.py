@@ -7,7 +7,7 @@ A comprehensive client library for DiskDB with support for all data types.
 import re
 import socket
 import json
-from typing import Optional, List, Dict, Any, Iterable, Tuple, Union, Set as TypeSet
+from typing import Optional, List, Dict, Any, Iterable, Iterator, Tuple, Union, Set as TypeSet
 from contextlib import contextmanager
 
 from .exceptions import (
@@ -398,6 +398,17 @@ class DiskDB:
         response = self._execute("APPEND", key, value)
         return int(response)
     
+    def getrange(self, key: str, start: int, end: int) -> str:
+        """
+        Return part of a string: the bytes from start to end, inclusive.
+
+        Negative numbers count from the end (-1 is the last byte). A
+        missing key gives "". The positions count bytes, not characters,
+        and the server refuses a range that begins or ends inside a
+        multi-byte UTF-8 character (CommandError).
+        """
+        return self._execute("GETRANGE", key, start, end)
+
     # List Operations
     
     def lpush(self, key: str, *values: str) -> int:
@@ -481,6 +492,21 @@ class DiskDB:
         response = self._execute("LLEN", key)
         return int(response)
     
+    def lindex(self, key: str, index: int) -> Optional[str]:
+        """
+        Return the element of a list at index (0 is the first, -1 the
+        last), or None if the list has no such element.
+        """
+        return self._execute("LINDEX", key, index)
+
+    def ltrim(self, key: str, start: int, stop: int) -> bool:
+        """
+        Keep only the elements of a list from index start to stop,
+        inclusive, and remove the others. A list left with no element is
+        deleted. ltrim(key, 0, 99) keeps the first hundred.
+        """
+        return self._execute("LTRIM", key, start, stop) == "OK"
+
     # Set Operations
     
     def sadd(self, key: str, *members: str) -> int:
@@ -629,6 +655,25 @@ class DiskDB:
         response = self._execute("HEXISTS", key, field)
         return response == 1
     
+    def hincrby(self, key: str, field: str, amount: int = 1) -> int:
+        """
+        Add amount to the integer in a hash field and return the new
+        value. A hash or field that does not exist counts as 0.
+
+        Raises:
+            CommandError: the field holds something that is not an
+                integer, or the sum does not fit in 64 bits.
+        """
+        return int(self._execute("HINCRBY", key, field, amount))
+
+    def hkeys(self, key: str) -> List[str]:
+        """Return every field of a hash, in ascending order."""
+        return self._execute_array("HKEYS", key)
+
+    def hvals(self, key: str) -> List[str]:
+        """Return every value of a hash, in the order of hkeys()."""
+        return self._execute_array("HVALS", key)
+
     # Sorted Set Operations
     
     def zadd(self, key: str, mapping: Dict[str, float]) -> int:
@@ -718,6 +763,92 @@ class DiskDB:
         response = self._execute("ZCARD", key)
         return int(response)
     
+    @staticmethod
+    def _score_bound(bound: Union[int, float, str]) -> str:
+        """A score range's end as the server reads it."""
+        if isinstance(bound, str):
+            return bound
+        if bound == float("inf"):
+            return "+inf"
+        if bound == float("-inf"):
+            return "-inf"
+        return repr(bound) if isinstance(bound, float) else str(bound)
+
+    @staticmethod
+    def _members(lines: List[str], withscores: bool) -> Union[List[str], List[Tuple[str, float]]]:
+        """A reply of members, or of members each followed by its score."""
+        if not withscores:
+            return lines
+        return [(lines[i], float(lines[i + 1])) for i in range(0, len(lines) - 1, 2)]
+
+    def zincrby(self, key: str, amount: float, member: str) -> float:
+        """
+        Add amount to the score of a member and return the new score. A
+        sorted set or member that does not exist counts as 0.
+        """
+        return float(self._execute("ZINCRBY", key, self._score_bound(amount), member))
+
+    def zrevrange(self, key: str, start: int, stop: int,
+                  withscores: bool = False) -> Union[List[str], List[Tuple[str, float]]]:
+        """
+        Return members by rank counted from the highest score: zrange()
+        in reverse. zrevrange(key, 0, 9) is the top ten.
+        """
+        command = ["ZREVRANGE", key, start, stop]
+        if withscores:
+            command.append("WITHSCORES")
+        return self._members(self._execute_array(*command), withscores)
+
+    def _range_by_score(self, command: List[Any], withscores: bool, offset: Optional[int],
+                        count: Optional[int]) -> Union[List[str], List[Tuple[str, float]]]:
+        if (offset is None) != (count is None):
+            raise ValueError("offset and count must be given together")
+        if withscores:
+            command.append("WITHSCORES")
+        if offset is not None:
+            command.extend(["LIMIT", offset, count])
+        return self._members(self._execute_array(*command), withscores)
+
+    def zrangebyscore(self, key: str, min: Union[int, float, str], max: Union[int, float, str],
+                      withscores: bool = False, offset: Optional[int] = None,
+                      count: Optional[int] = None) -> Union[List[str], List[Tuple[str, float]]]:
+        """
+        Return the members whose score is between min and max, lowest
+        score first.
+
+        Args:
+            min, max: numbers, float("-inf") / float("inf"), or text as the
+                server reads it: "(5" excludes 5, "-inf" and "+inf" are
+                open ends.
+            withscores: return (member, score) tuples
+            offset, count: skip offset of the members selected and return
+                at most count of them (a negative count: all that are left)
+        """
+        command = ["ZRANGEBYSCORE", key, self._score_bound(min), self._score_bound(max)]
+        return self._range_by_score(command, withscores, offset, count)
+
+    def zrevrangebyscore(self, key: str, max: Union[int, float, str], min: Union[int, float, str],
+                         withscores: bool = False, offset: Optional[int] = None,
+                         count: Optional[int] = None) -> Union[List[str], List[Tuple[str, float]]]:
+        """
+        Return the members whose score is between max and min, highest
+        score first. Note the order of the two ends. See zrangebyscore().
+        """
+        command = ["ZREVRANGEBYSCORE", key, self._score_bound(max), self._score_bound(min)]
+        return self._range_by_score(command, withscores, offset, count)
+
+    def zcount(self, key: str, min: Union[int, float, str], max: Union[int, float, str]) -> int:
+        """Return the number of members whose score is between min and max."""
+        return int(self._execute("ZCOUNT", key, self._score_bound(min), self._score_bound(max)))
+
+    def zrank(self, key: str, member: str) -> Optional[int]:
+        """
+        Return the rank of a member counted from the lowest score (0 is
+        the first), or None if it is not a member.
+        """
+        response = self._execute("ZRANK", key, member)
+        return None if response is None else int(response)
+
     # JSON Operations
     
     def json_set(self, key: str, path: str, value: Any) -> bool:
@@ -834,6 +965,21 @@ class DiskDB:
 
         return self._parse_stream_entries(self._execute_array(*command))
 
+    def xrevrange(self, key: str, end: str = "+", start: str = "-", count: Optional[int] = None) -> List[Dict[str, Any]]:
+        """
+        Return entries of a stream from the greatest ID down: xrange() in
+        reverse. Note the order of the two ends. xrevrange(key, count=1)
+        is the last entry.
+
+        Returns:
+            List of entries as xrange() returns them.
+        """
+        command = ["XREVRANGE", key, end, start]
+        if count is not None:
+            command.extend(["COUNT", count])
+
+        return self._parse_stream_entries(self._execute_array(*command))
+
     # An entry ID as the server writes it: "<ms>-<seq>", both decimal.
     _STREAM_ID = re.compile(r"[0-9]+-[0-9]+\Z")
 
@@ -934,6 +1080,83 @@ class DiskDB:
         """
         response = self._execute("DEL", *keys)
         return int(response)
+    
+    def unlink(self, *keys: str) -> int:
+        """
+        Delete keys: the same as delete(). Redis frees the memory of
+        unlinked keys in the background; DiskDB has nothing to free
+        later, so the two commands do the same work.
+        """
+        return int(self._execute("UNLINK", *keys))
+
+    # Key Enumeration
+    
+    def scan(self, cursor: int = 0, match: Optional[str] = None, count: Optional[int] = None,
+             _type: Optional[str] = None) -> Tuple[int, List[str]]:
+        """
+        Look at the next keys of a walk over all keys.
+        
+        Start with cursor 0 and call again with the cursor each call
+        returns, until that cursor is 0. A call looks at up to count keys
+        (10 by default) and returns those of them that pass the filters,
+        so it may return fewer keys, also none, before the walk is over.
+        A key that exists for the whole walk is returned exactly once.
+        
+        A cursor is good for the server process that issued it: after a
+        restart, or once the server has forgotten it, the call raises
+        CommandError and the walk starts again from 0.
+        
+        Args:
+            cursor: 0, or the cursor of the previous call
+            match: Only keys that match this glob pattern (*, ?, [a-z])
+            count: How many keys the call looks at
+            _type: Only keys of this type: string, list, set, zset, hash,
+                stream or json
+            
+        Returns:
+            (next cursor, keys)
+        """
+        args = ["SCAN", int(cursor)]
+        if match is not None:
+            args.extend(["MATCH", match])
+        if count is not None:
+            args.extend(["COUNT", int(count)])
+        if _type is not None:
+            args.extend(["TYPE", _type])
+        next_cursor, keys = self._execute(*args)
+        return int(next_cursor), keys
+    
+    def scan_iter(self, match: Optional[str] = None, count: Optional[int] = None,
+                  _type: Optional[str] = None) -> Iterator[str]:
+        """
+        Iterate over the keys of the database, a part at a time.
+        
+        The arguments are those of scan(). Unlike keys() this never asks
+        the server for more than count keys at once.
+        """
+        cursor = 0
+        while True:
+            cursor, keys = self.scan(cursor, match=match, count=count, _type=_type)
+            yield from keys
+            if cursor == 0:
+                return
+    
+    def keys(self, pattern: str = "*") -> List[str]:
+        """
+        Return every key that matches a glob pattern, in one reply.
+        
+        The server reads every key that can match. It refuses, with
+        CommandError, a pattern that matches more keys than its
+        DISKDB_KEYS_LIMIT (1,000,000 by default); use scan_iter() for
+        those, and for anything that runs often.
+        
+        Args:
+            pattern: Glob pattern (*, ?, [a-z], \\ to escape)
+            
+        Returns:
+            The matching keys, in ascending order
+        """
+        return self._execute_array("KEYS", pattern)
     
     # Expiry Operations (storage format 2)
     

@@ -81,33 +81,7 @@ impl OptimizedServer {
     /// ones after the requests they have already read have been answered.
     /// Connections still open after `Config::shutdown_timeout_secs` are
     /// aborted. Finally the storage is flushed to disk.
-    ///
-    /// The io_uring server (Linux with the `io_uring` feature, TLS off, TCP
-    /// only, no password) does not support shutdown: there `shutdown` is
-    /// ignored. It does not support `AUTH` either, so a server with a
-    /// password never uses it.
     pub async fn start_with_shutdown(&self, shutdown: impl Future<Output = ()> + Send) -> Result<()> {
-        // Use io_uring on Linux if available. It binds its own TCP listener
-        // and knows nothing about the Unix socket.
-        #[cfg(all(target_os = "linux", feature = "io_uring"))]
-        {
-            // The io_uring server does not authenticate connections, so it
-            // is never used when a password is configured, and protected
-            // mode is checked before handing over to it.
-            self.config.validate_listeners()?;
-            if !self.config.use_tls
-                && self.config.tcp_enabled
-                && self.config.unix_socket_path.is_none()
-                && self.config.password.is_none()
-            {
-                let addr = self.config.listen_addr()?.to_string();
-                info!("Starting io_uring optimized server on {}", addr);
-                warn!("The io_uring server does not support graceful shutdown");
-                let executor = self.executor.clone();
-                return crate::network::io_uring_server::create_io_uring_server(&addr, executor).await;
-            }
-        }
-
         self.bind().await?.serve_with_shutdown(shutdown).await
     }
 
@@ -117,8 +91,6 @@ impl OptimizedServer {
     /// that set `Config::server_port` to 0 learns the port the operating
     /// system assigned. Clients that connect before `serve` is called wait in
     /// the listen queue.
-    ///
-    /// A server bound this way never uses io_uring.
     pub async fn bind(&self) -> Result<BoundOptimizedServer> {
         let listeners = Listeners::bind(&self.config, true).await?;
         info!("Optimized server listening on {}", listeners.describe());
@@ -145,7 +117,6 @@ impl OptimizedServer {
             optimizations_enabled: OptimizationsEnabled {
                 c_parser: cfg!(feature = "c_parser"),
                 memory_pool: cfg!(feature = "memory_pool"),
-                io_uring: cfg!(all(target_os = "linux", feature = "io_uring")),
                 vectored_io: true,
                 tcp_nodelay: true,
                 buffer_pooling: true,
@@ -233,6 +204,8 @@ impl BoundOptimizedServer {
                 }
             };
             let addr = accepted.peer();
+            // The time a connection has to authenticate counts from here.
+            let accepted_at = tokio::time::Instant::now();
             metrics.connection_received();
 
             let permit = match connection_limit.clone().try_acquire_owned() {
@@ -256,6 +229,7 @@ impl BoundOptimizedServer {
                 let _connected = connected;
                 if let Err(e) = Self::handle_client(
                     accepted,
+                    accepted_at,
                     addr.clone(),
                     executor, 
                     tls_acceptor,
@@ -282,8 +256,10 @@ impl BoundOptimizedServer {
         shutdown::finish(&trigger, &mut connections, config.shutdown_timeout(), storage.as_ref()).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_client(
         accepted: Accepted,
+        accepted_at: tokio::time::Instant,
         addr: String,
         executor: Arc<CommandExecutor>,
         tls_acceptor: Option<TlsAcceptor>,
@@ -292,10 +268,14 @@ impl BoundOptimizedServer {
         password: Option<Arc<Password>>,
         mut shutdown: ShutdownSignal,
     ) -> Result<()> {
+        let auth_deadline = limits.auth_deadline(password.is_some(), accepted_at);
         let connection = match accepted {
             Accepted::Tcp(stream, peer) => {
                 // Create optimized connection
                 let connection = OptimizedConnection::accept(stream, peer).await?;
+                if let OptimizedConnection::Plain(stream) = &connection {
+                    executor.metrics().tcp_connection_accepted(stream.nodelay().unwrap_or(false));
+                }
 
                 // Handle TLS if enabled
                 match (connection, tls_acceptor) {
@@ -304,8 +284,10 @@ impl BoundOptimizedServer {
                         // abandoned: no request has been read yet.
                         // It is bounded in time, or a peer that never
                         // sends its ClientHello would keep its connection
-                        // slot for ever.
-                        let limit = limits.tls_handshake_timeout();
+                        // slot for ever. On a server with a password the
+                        // handshake is part of the time the connection
+                        // has to authenticate.
+                        let limit = crate::server::handshake_limit(&limits, auth_deadline);
                         let handshake = tokio::select! {
                             biased;
                             _ = shutdown.triggered() => return Ok(()),
@@ -335,7 +317,7 @@ impl BoundOptimizedServer {
         };
 
         // Handle with optimizations
-        connection.handle(executor, addr, Some(buffer_pool), limits, password, shutdown).await
+        connection.handle_until(executor, addr, Some(buffer_pool), limits, password, shutdown, auth_deadline).await
     }
 }
 
@@ -349,7 +331,6 @@ pub struct ServerStats {
 pub struct OptimizationsEnabled {
     pub c_parser: bool,
     pub memory_pool: bool,
-    pub io_uring: bool,
     pub vectored_io: bool,
     pub tcp_nodelay: bool,
     pub buffer_pooling: bool,

@@ -9,7 +9,6 @@ build = "build.rs"
 default = []
 c_parser = []
 memory_pool = ["c_parser"]
-io_uring = ["tokio-uring", "io-uring"]
 
 [dependencies]
 rocksdb = "0.21.0"
@@ -27,11 +26,9 @@ lazy_static = "1.4"
 bytes = "1.5"
 socket2 = "0.5"
 
-# Optional dependencies for io_uring
+# TCP_QUICKACK on accepted sockets (the optimized server).
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
-tokio-uring = { version = "0.4", optional = true }
-io-uring = { version = "0.6", optional = true }
 
 [build-dependencies]
 cc = "1.0"

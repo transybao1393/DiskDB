@@ -230,8 +230,14 @@ impl Session {
             }
             // Per connection, and decided outside the executor: they
             // cannot run as part of a transaction. A backup is refused
-            // because every client would wait for it.
-            Request::Auth { .. } | Request::Hello { .. } | Request::Backup { .. } => {
+            // because every client would wait for it, and so is a walk
+            // over the keys (`SCAN`, `KEYS`), which would also not see
+            // what the transaction has done so far.
+            Request::Auth { .. }
+            | Request::Hello { .. }
+            | Request::Backup { .. }
+            | Request::Scan { .. }
+            | Request::Keys { .. } => {
                 queue.spoil();
                 metrics.record_error_reply();
                 Reply::error(NOT_IN_A_TRANSACTION)

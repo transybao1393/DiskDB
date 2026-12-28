@@ -6,30 +6,39 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
 
-fn setup_server(optimized: bool, port: u16) -> (TempDir, Runtime) {
+/// Start a server on a free port of the loopback interface and return the
+/// port, so the benchmark never collides with a Redis on 6379 or a DiskDB
+/// on 6380.
+fn setup_server(optimized: bool) -> (TempDir, Runtime, u16) {
     let temp_dir = TempDir::new().unwrap();
     let storage = Arc::new(RocksDBStorage::new(temp_dir.path().to_str().unwrap()).unwrap());
-    
+
     let mut config = Config::default();
-    config.server_port = port;
+    config.server_port = 0;
     config.use_tls = false;
-    
+
     let rt = Runtime::new().unwrap();
-    
-    rt.spawn(async move {
+
+    // Bound before this returns: a client can connect at once.
+    let port = rt.block_on(async move {
         if optimized {
-            let server = OptimizedServer::new(config, storage).unwrap();
-            let _ = server.start().await;
+            let bound = OptimizedServer::new(config, storage).unwrap().bind().await.unwrap();
+            let port = bound.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let _ = bound.serve().await;
+            });
+            port
         } else {
-            let server = Server::new(config, storage).unwrap();
-            let _ = server.start().await;
+            let bound = Server::new(config, storage).unwrap().bind().await.unwrap();
+            let port = bound.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let _ = bound.serve().await;
+            });
+            port
         }
     });
-    
-    // Give server time to start
-    std::thread::sleep(Duration::from_millis(100));
-    
-    (temp_dir, rt)
+
+    (temp_dir, rt, port)
 }
 
 fn benchmark_single_request(c: &mut Criterion) {
@@ -37,12 +46,13 @@ fn benchmark_single_request(c: &mut Criterion) {
     group.measurement_time(Duration::from_secs(10));
     
     // Standard server
-    let (_temp1, rt1) = setup_server(false, 6379);
+    let (_temp1, rt1, port) = setup_server(false);
+    let addr1 = format!("127.0.0.1:{}", port);
     group.bench_function("standard", |b| {
         b.iter_batched(
             || {
                 rt1.block_on(async {
-                    tokio::net::TcpStream::connect("127.0.0.1:6379").await.unwrap()
+                    tokio::net::TcpStream::connect(&addr1).await.unwrap()
                 })
             },
             |mut stream| {
@@ -63,12 +73,13 @@ fn benchmark_single_request(c: &mut Criterion) {
     });
     
     // Optimized server
-    let (_temp2, rt2) = setup_server(true, 6380);
+    let (_temp2, rt2, port) = setup_server(true);
+    let addr2 = format!("127.0.0.1:{}", port);
     group.bench_function("optimized", |b| {
         b.iter_batched(
             || {
                 rt2.block_on(async {
-                    tokio::net::TcpStream::connect("127.0.0.1:6380").await.unwrap()
+                    tokio::net::TcpStream::connect(&addr2).await.unwrap()
                 })
             },
             |mut stream| {
@@ -99,7 +110,8 @@ fn benchmark_pipeline_requests(c: &mut Criterion) {
     
     for batch_size in batch_sizes {
         // Standard server (no pipelining)
-        let (_temp1, rt1) = setup_server(false, 6381);
+        let (_temp1, rt1, port) = setup_server(false);
+        let addr1 = format!("127.0.0.1:{}", port);
         group.bench_with_input(
             BenchmarkId::new("standard", batch_size),
             &batch_size,
@@ -107,7 +119,7 @@ fn benchmark_pipeline_requests(c: &mut Criterion) {
                 b.iter_batched(
                     || {
                         rt1.block_on(async {
-                            tokio::net::TcpStream::connect("127.0.0.1:6381").await.unwrap()
+                            tokio::net::TcpStream::connect(&addr1).await.unwrap()
                         })
                     },
                     |mut stream| {
@@ -134,7 +146,8 @@ fn benchmark_pipeline_requests(c: &mut Criterion) {
         );
         
         // Optimized server with pipelining
-        let (_temp2, rt2) = setup_server(true, 6382);
+        let (_temp2, rt2, port) = setup_server(true);
+        let addr2 = format!("127.0.0.1:{}", port);
         group.bench_with_input(
             BenchmarkId::new("optimized", batch_size),
             &batch_size,
@@ -142,7 +155,7 @@ fn benchmark_pipeline_requests(c: &mut Criterion) {
                 b.iter_batched(
                     || {
                         rt2.block_on(async {
-                            tokio::net::TcpStream::connect("127.0.0.1:6382").await.unwrap()
+                            tokio::net::TcpStream::connect(&addr2).await.unwrap()
                         })
                     },
                     |mut stream| {
@@ -176,13 +189,14 @@ fn benchmark_pipeline_requests(c: &mut Criterion) {
 fn benchmark_client_connection_pool(c: &mut Criterion) {
     let mut group = c.benchmark_group("connection_pool");
     
-    let (_temp, rt) = setup_server(true, 6383);
+    let (_temp, rt, port) = setup_server(true);
+    let addr = format!("127.0.0.1:{}", port);
     
     // Without connection pool
     group.bench_function("no_pool", |b| {
         b.iter(|| {
             rt.block_on(async {
-                let mut stream = tokio::net::TcpStream::connect("127.0.0.1:6383").await.unwrap();
+                let mut stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
                 use tokio::io::{AsyncWriteExt, AsyncBufReadExt, BufReader};
                 
                 stream.write_all(b"PING\n").await.unwrap();
@@ -196,7 +210,7 @@ fn benchmark_client_connection_pool(c: &mut Criterion) {
     
     // With connection pool
     let client = rt.block_on(async {
-        OptimizedClient::connect("127.0.0.1:6383").await.unwrap()
+        OptimizedClient::connect(&addr).await.unwrap()
     });
     
     group.bench_function("with_pool", |b| {
@@ -218,9 +232,10 @@ fn benchmark_large_response(c: &mut Criterion) {
     let large_value = "x".repeat(1024 * 100); // 100KB
     
     // Standard server
-    let (_temp1, rt1) = setup_server(false, 6384);
+    let (_temp1, rt1, port) = setup_server(false);
+    let addr1 = format!("127.0.0.1:{}", port);
     rt1.block_on(async {
-        let mut stream = tokio::net::TcpStream::connect("127.0.0.1:6384").await.unwrap();
+        let mut stream = tokio::net::TcpStream::connect(&addr1).await.unwrap();
         use tokio::io::{AsyncWriteExt, AsyncBufReadExt, BufReader};
         
         let cmd = format!("SET largekey {}\n", large_value);
@@ -235,7 +250,7 @@ fn benchmark_large_response(c: &mut Criterion) {
         b.iter_batched(
             || {
                 rt1.block_on(async {
-                    tokio::net::TcpStream::connect("127.0.0.1:6384").await.unwrap()
+                    tokio::net::TcpStream::connect(&addr1).await.unwrap()
                 })
             },
             |mut stream| {
@@ -254,9 +269,10 @@ fn benchmark_large_response(c: &mut Criterion) {
     });
     
     // Optimized server with buffer pool
-    let (_temp2, rt2) = setup_server(true, 6385);
+    let (_temp2, rt2, port) = setup_server(true);
+    let addr2 = format!("127.0.0.1:{}", port);
     rt2.block_on(async {
-        let mut stream = tokio::net::TcpStream::connect("127.0.0.1:6385").await.unwrap();
+        let mut stream = tokio::net::TcpStream::connect(&addr2).await.unwrap();
         use tokio::io::{AsyncWriteExt, AsyncBufReadExt, BufReader};
         
         let cmd = format!("SET largekey {}\n", large_value);
@@ -271,7 +287,7 @@ fn benchmark_large_response(c: &mut Criterion) {
         b.iter_batched(
             || {
                 rt2.block_on(async {
-                    tokio::net::TcpStream::connect("127.0.0.1:6385").await.unwrap()
+                    tokio::net::TcpStream::connect(&addr2).await.unwrap()
                 })
             },
             |mut stream| {

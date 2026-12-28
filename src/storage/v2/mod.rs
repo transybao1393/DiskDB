@@ -823,6 +823,7 @@ impl V2Engine {
                 None => Ok(Outcome::reply(Response::Error(string::OVERFLOW.to_string()))),
             },
             Request::Append { key, value } => self.append(&key, &value, now),
+            Request::GetRange { key, start, end } => self.getrange(&key, start, end, now),
 
             Request::LPush { key, values } => self.push(&key, &values, list::End::Head, now),
             Request::RPush { key, values } => self.push(&key, &values, list::End::Tail, now),
@@ -832,6 +833,8 @@ impl V2Engine {
             Request::RPop { key, count: Some(count) } => self.pop_many(&key, list::End::Tail, count, now),
             Request::LRange { key, start, stop } => self.lrange(&key, start, stop, now),
             Request::LLen { key } => self.llen(&key, now),
+            Request::LIndex { key, index } => self.lindex(&key, index, now),
+            Request::LTrim { key, start, stop } => self.ltrim(&key, start, stop, now),
 
             Request::SAdd { key, members } => self.sadd(&key, &members, now),
             Request::SRem { key, members } => self.srem(&key, &members, now),
@@ -847,28 +850,52 @@ impl V2Engine {
             Request::HDel { key, fields } => self.hdel(&key, &fields, now),
             Request::HGetAll { key } => self.hgetall(&key, now),
             Request::HExists { key, field } => self.hexists(&key, &field, now),
+            Request::HIncrBy { key, field, delta } => self.hincrby(&key, &field, delta, now),
+            Request::HKeys { key } => self.hash_half(&key, false, now),
+            Request::HVals { key } => self.hash_half(&key, true, now),
 
             Request::ZAdd { key, members } => self.zadd(&key, &members, now),
             Request::ZRem { key, members } => self.zrem(&key, &members, now),
             Request::ZRange { key, start, stop, with_scores } => self.zrange(&key, start, stop, with_scores, now),
             Request::ZScore { key, member } => self.zscore(&key, &member, now),
             Request::ZCard { key } => self.zcard(&key, now),
+            Request::ZIncrBy { key, delta, member } => self.zincrby(&key, delta, &member, now),
+            Request::ZRevRange { key, start, stop, with_scores } => self.zrevrange(&key, start, stop, with_scores, now),
+            Request::ZRangeByScore { key, range, with_scores, limit, rev } => {
+                self.zrangebyscore(&key, &range, with_scores, limit, rev, now)
+            }
+            Request::ZCount { key, range } => self.zcount(&key, &range, now),
+            Request::ZRank { key, member } => self.zrank(&key, &member, now),
 
-            Request::HScan { key, cursor, count } => self.scan_collection(&key, &cursor, count, ValueType::Hash, now),
-            Request::SScan { key, cursor, count } => self.scan_collection(&key, &cursor, count, ValueType::Set, now),
-            Request::ZScan { key, cursor, count } => self.scan_collection(&key, &cursor, count, ValueType::ZSet, now),
+            Request::HScan { key, cursor, count, pattern } => {
+                self.scan_collection(&key, &cursor, count, pattern.as_deref(), ValueType::Hash, now)
+            }
+            Request::SScan { key, cursor, count, pattern } => {
+                self.scan_collection(&key, &cursor, count, pattern.as_deref(), ValueType::Set, now)
+            }
+            Request::ZScan { key, cursor, count, pattern } => {
+                self.scan_collection(&key, &cursor, count, pattern.as_deref(), ValueType::ZSet, now)
+            }
 
             Request::JsonSet { key, path, value } => self.json_set(&key, &path, &value, now),
             Request::JsonGet { key, path } => self.json_get(&key, &path, now),
             Request::JsonDel { key, path } => self.json_del(&key, &path, now),
 
             Request::XAdd { key, id, fields } => self.xadd(&key, &id, fields, now),
-            Request::XRange { key, start, end, count } => self.xrange(&key, &start, &end, count, false, now),
-            Request::XRangeEntries { key, start, end, count } => self.xrange(&key, &start, &end, count, true, now),
+            Request::XRange { key, start, end, count } => self.xrange(&key, &start, &end, count, false, false, now),
+            Request::XRangeEntries { key, start, end, count } => {
+                self.xrange(&key, &start, &end, count, true, false, now)
+            }
+            Request::XRevRange { key, end, start, count } => self.xrange(&key, &start, &end, count, false, true, now),
+            Request::XRevRangeEntries { key, end, start, count } => {
+                self.xrange(&key, &start, &end, count, true, true, now)
+            }
             Request::XLen { key } => self.xlen(&key, now),
 
             Request::Type { key } => self.type_of(&key, now),
-            Request::Del { keys } => self.del(&keys, now),
+            // The executor runs an `UNLINK` as a `DEL`; this is for a
+            // request that reaches an engine some other way.
+            Request::Del { keys } | Request::Unlink { keys } => self.del(&keys, now),
             Request::Exists { keys } => self.exists(&keys, now),
 
             Request::Backup { .. } => {
@@ -876,8 +903,13 @@ impl V2Engine {
             }
             // Answered from what the executor counts and what the storage
             // reports, before a request reaches an engine.
-            Request::Info | Request::InfoSection { .. } | Request::DbSize | Request::Slowlog { .. } => Err(
-                DiskDBError::Database("INFO, DBSIZE and SLOWLOG are answered by the executor, not by an engine".to_string()),
+            Request::Info
+            | Request::InfoSection { .. }
+            | Request::DbSize
+            | Request::Slowlog { .. }
+            | Request::Scan { .. }
+            | Request::Keys { .. } => Err(
+                DiskDBError::Database("INFO, DBSIZE, SLOWLOG, SCAN and KEYS are answered by the executor, not by an engine".to_string()),
             ),
             Request::Multi | Request::Exec | Request::Discard | Request::Watch { .. } | Request::Unwatch => {
                 Err(DiskDBError::Database("Transaction commands are handled by the connection, not by an engine".to_string()))

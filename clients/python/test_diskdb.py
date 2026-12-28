@@ -207,6 +207,70 @@ class TestDiskDBStrings:
         assert self.db.ttl("test_key") == -2
 
 
+class TestDiskDBKeyEnumeration:
+    """Test scan(), scan_iter() and keys()."""
+    
+    PREFIX = "scan_test:"
+    
+    def setup_method(self):
+        self.db = DiskDB()
+        self.teardown_keys()
+        self.names = [f"{self.PREFIX}{i:03d}" for i in range(120)]
+        for name in self.names:
+            self.db.set(name, "v")
+        self.db.sadd(self.PREFIX + "set", "a", "b")
+        self.db.hset(self.PREFIX + "hash", "f", "v")
+    
+    def teardown_keys(self):
+        stale = self.db.keys(self.PREFIX + "*")
+        if stale:
+            self.db.delete(*stale)
+    
+    def teardown_method(self):
+        self.teardown_keys()
+        self.db.close()
+    
+    def test_keys(self):
+        everything = sorted(self.names + [self.PREFIX + "hash", self.PREFIX + "set"])
+        assert self.db.keys(self.PREFIX + "*") == everything
+        assert self.db.keys(self.PREFIX + "00?") == self.names[:10]
+        assert self.db.keys(self.PREFIX + "0[0-1][^5]") == [n for n in self.names[:20] if not n.endswith("5")]
+        assert self.db.keys(self.PREFIX + "nothing*") == []
+        assert self.db.keys(self.PREFIX + "007") == [self.PREFIX + "007"]
+    
+    def test_scan_walks_every_key_once(self):
+        everything = sorted(self.names + [self.PREFIX + "hash", self.PREFIX + "set"])
+        for count in (None, 1, 7, 1000):
+            cursor, seen, calls = 0, [], 0
+            while True:
+                cursor, keys = self.db.scan(cursor, match=self.PREFIX + "*", count=count)
+                assert isinstance(cursor, int)
+                assert len(keys) <= (count or 10)
+                seen.extend(keys)
+                calls += 1
+                if cursor == 0:
+                    break
+            assert seen == everything
+            assert calls == -(-len(everything) // (count or 10))
+    
+    def test_scan_iter(self):
+        assert list(self.db.scan_iter(match=self.PREFIX + "0*", count=13)) == self.names[:100]
+        assert list(self.db.scan_iter(match=self.PREFIX + "*", _type="set")) == [self.PREFIX + "set"]
+        assert list(self.db.scan_iter(match=self.PREFIX + "*", count=5, _type="hash")) == [self.PREFIX + "hash"]
+        assert list(self.db.scan_iter(match=self.PREFIX + "nothing*")) == []
+        assert set(self.names) <= set(self.db.scan_iter(count=50))
+    
+    def test_errors(self):
+        with pytest.raises(CommandError, match="invalid cursor"):
+            self.db.scan(123456789)
+        with pytest.raises(CommandError, match="unknown type name"):
+            self.db.scan(0, _type="nosuch")
+        with pytest.raises(CommandError, match="syntax error"):
+            self.db.scan(0, count=0)
+        # The connection is still in step.
+        assert self.db.get(self.names[0]) == "v"
+
+
 class TestDiskDBExactValues:
     """Values, keys and members are stored exactly as given."""
 
@@ -774,6 +838,90 @@ def test_context_manager():
     
     # Connection should be closed
     # Attempting to use would require reconnection
+
+
+
+class TestDiskDBRedisCompatibilityCommands:
+    """HINCRBY, HKEYS, HVALS, ZINCRBY, the ranges by score, ZREVRANGE,
+    ZCOUNT, ZRANK, LTRIM, LINDEX, UNLINK, GETRANGE and XREVRANGE."""
+
+    KEYS = ("compat:s", "compat:l", "compat:h", "compat:z", "compat:x")
+
+    def setup_method(self):
+        self.db = DiskDB()
+        self.db.delete(*self.KEYS)
+
+    def teardown_method(self):
+        self.db.delete(*self.KEYS)
+        self.db.close()
+
+    def test_getrange(self):
+        self.db.set("compat:s", "Hello World")
+        assert self.db.getrange("compat:s", 0, 4) == "Hello"
+        assert self.db.getrange("compat:s", -5, -1) == "World"
+        assert self.db.getrange("compat:s", 20, 30) == ""
+        assert self.db.getrange("compat:missing", 0, -1) == ""
+
+    def test_lindex_and_ltrim(self):
+        self.db.rpush("compat:l", "a", "b", "c", "d", "e")
+        assert self.db.lindex("compat:l", 0) == "a"
+        assert self.db.lindex("compat:l", -1) == "e"
+        assert self.db.lindex("compat:l", 5) is None
+        assert self.db.ltrim("compat:l", 1, 3) is True
+        assert self.db.lrange("compat:l", 0, -1) == ["b", "c", "d"]
+        assert self.db.ltrim("compat:l", 5, 9) is True
+        assert self.db.exists("compat:l") == 0
+
+    def test_hincrby_hkeys_hvals(self):
+        assert self.db.hincrby("compat:h", "visits") == 1
+        assert self.db.hincrby("compat:h", "visits", 41) == 42
+        assert self.db.hincrby("compat:h", "balance", -7) == -7
+        self.db.hset("compat:h", "name", "ada")
+        assert self.db.hkeys("compat:h") == ["balance", "name", "visits"]
+        assert self.db.hvals("compat:h") == ["-7", "ada", "42"]
+        with pytest.raises(CommandError, match="hash value is not an integer"):
+            self.db.hincrby("compat:h", "name", 1)
+        self.db.hset("compat:h", "big", str(2**63 - 1))
+        with pytest.raises(CommandError, match="increment or decrement would overflow"):
+            self.db.hincrby("compat:h", "big", 1)
+        assert self.db.hkeys("compat:missing") == []
+
+    def test_sorted_set_ranges(self):
+        self.db.zadd("compat:z", {"a": 1, "b": 2, "c": 3, "d": 4})
+        assert self.db.zincrby("compat:z", 2.5, "a") == 3.5
+        assert self.db.zincrby("compat:z", 1, "new") == 1.0
+        # new 1, b 2, c 3, a 3.5, d 4
+        assert self.db.zrevrange("compat:z", 0, 1) == ["d", "a"]
+        assert self.db.zrevrange("compat:z", 0, 1, withscores=True) == [("d", 4.0), ("a", 3.5)]
+        assert self.db.zrangebyscore("compat:z", 2, 3.5) == ["b", "c", "a"]
+        assert self.db.zrangebyscore("compat:z", "(2", "(3.5") == ["c"]
+        assert self.db.zrangebyscore("compat:z", float("-inf"), float("inf"), withscores=True, offset=1, count=2) == [
+            ("b", 2.0), ("c", 3.0)]
+        assert self.db.zrevrangebyscore("compat:z", "+inf", "(2", offset=0, count=2) == ["d", "a"]
+        assert self.db.zrevrangebyscore("compat:z", 2, 1, withscores=True) == [("b", 2.0), ("new", 1.0)]
+        assert self.db.zcount("compat:z", 2, "(4") == 3
+        assert self.db.zcount("compat:z", float("-inf"), float("inf")) == 5
+        assert self.db.zrank("compat:z", "new") == 0
+        assert self.db.zrank("compat:z", "d") == 4
+        assert self.db.zrank("compat:z", "nobody") is None
+        with pytest.raises(CommandError, match="min or max is not a float"):
+            self.db.zrangebyscore("compat:z", "a", "b")
+        with pytest.raises(ValueError):
+            self.db.zrangebyscore("compat:z", 0, 1, offset=1)
+
+    def test_xrevrange(self):
+        for entry_id in ("1-1", "2-1", "3-1"):
+            self.db.xadd("compat:x", {"n": entry_id}, id=entry_id)
+        assert [e["id"] for e in self.db.xrevrange("compat:x")] == ["3-1", "2-1", "1-1"]
+        assert self.db.xrevrange("compat:x", count=1) == [entry("3-1", [("n", "3-1")])]
+        assert [e["id"] for e in self.db.xrevrange("compat:x", "2", "1")] == ["2-1", "1-1"]
+        assert self.db.xrevrange("compat:missing") == []
+
+    def test_unlink(self):
+        self.db.set("compat:s", "x")
+        self.db.rpush("compat:l", "x")
+        assert self.db.unlink("compat:s", "compat:l", "compat:missing") == 2
+        assert self.db.exists("compat:s", "compat:l") == 0
 
 
 if __name__ == "__main__":

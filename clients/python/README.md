@@ -59,6 +59,7 @@ db.set('counter', '0')
 db.incr('counter')  # 1
 db.incrby('counter', 5)  # 6
 db.append('message', ' World')  # Returns new length
+start = db.getrange('message', 0, 4)  # Bytes 0 to 4, inclusive
 
 # Get/Set with None handling
 value = db.get('nonexistent')  # None
@@ -80,6 +81,18 @@ db.getex('session:1', ex=60)                # read and set the time; persist=Tru
 db.getdel('session:2')                      # read and delete
 ```
 
+### Listing keys
+`scan_iter()` walks the keys a part at a time and is the one to use on a database of any size; `keys()` returns every match in one reply.
+
+```python
+for key in db.scan_iter(match='user:*', count=1000):   # also _type='hash'
+    ...
+cursor, keys = db.scan(0, match='user:*', count=100)   # one call; repeat with cursor until it is 0
+db.keys('session:*')                                   # all at once; refused above DISKDB_KEYS_LIMIT matches
+```
+
+A pattern that starts with literal text (`user:*`) is answered from the keys that start with it. `count` is how many keys one call looks at (at most 10,000), so a call may return fewer keys, or none, before the walk is over. A cursor belongs to the server process that issued it: after a restart `scan()` raises `CommandError` and the walk starts again from 0.
+
 ### Lists
 Ordered collections with fast head/tail operations.
 
@@ -92,6 +105,8 @@ job = db.rpop('queue')  # Pop from right
 
 # Range operations
 items = db.lrange('queue', 0, -1)  # Get all items
+first = db.lindex('queue', 0)  # One item by index; None if there is none
+db.ltrim('queue', 0, 99)  # Keep the first 100 items, remove the rest
 length = db.llen('queue')  # Get length
 ```
 
@@ -121,6 +136,12 @@ db.hset('product:1', 'price', '999')
 name = db.hget('product:1', 'name')
 all_fields = db.hgetall('product:1')
 exists = db.hexists('product:1', 'price')
+fields = db.hkeys('product:1')    # in ascending order
+values = db.hvals('product:1')    # in the order of hkeys()
+
+# Counters
+views = db.hincrby('product:1', 'views')        # add 1, returns the new value
+stock = db.hincrby('product:1', 'stock', -3)
 
 # Delete fields
 db.hdel('product:1', 'old_field')
@@ -139,6 +160,15 @@ with_scores = db.zrange('leaderboard', 0, -1, withscores=True)
 
 # Score operations
 score = db.zscore('leaderboard', 'alice')  # Get score
+new_score = db.zincrby('leaderboard', 5, 'alice')  # Add to a score
+rank = db.zrank('leaderboard', 'alice')    # 0 is the lowest score; None if not a member
+
+# Highest first, and by score
+top_three = db.zrevrange('leaderboard', 0, 2, withscores=True)
+middle = db.zrangebyscore('leaderboard', 95, 100)          # 95 <= score <= 100
+above = db.zrangebyscore('leaderboard', '(95', '+inf', offset=0, count=10)
+best_first = db.zrevrangebyscore('leaderboard', '+inf', 100)  # note: max, then min
+how_many = db.zcount('leaderboard', 95, float('inf'))
 db.zrem('leaderboard', 'bob')  # Remove member
 ```
 
@@ -180,7 +210,8 @@ entry_id = db.xadd('events', [('tag', 'a'), ('tag', 'b')])
 # Read entries: each is {'id': ..., 'fields': {...}, 'pairs': [(field, value), ...]}.
 # 'pairs' is exactly what was stored; 'fields' keeps the last value of a repeated field.
 entries = db.xrange('events', '-', '+')  # All entries
-recent = db.xrange('events', '-', '+', count=10)  # Last 10
+first = db.xrange('events', '-', '+', count=10)  # The first 10
+latest = db.xrevrange('events', count=10)        # The last 10, newest first
 
 # Stream info
 length = db.xlen('events')
@@ -216,6 +247,7 @@ while True:
 # Key management
 db.exists('key1', 'key2')  # Check multiple keys
 db.delete('key1', 'key2')  # Delete multiple keys
+db.unlink('key1', 'key2')  # The same, under the name Redis clients use
 key_type = db.type('mykey')  # Get key type
 
 # Connection management

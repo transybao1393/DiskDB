@@ -1,4 +1,5 @@
-//! List commands: `LPUSH`, `RPUSH`, `LPOP`, `RPOP`, `LRANGE`, `LLEN`.
+//! List commands: `LPUSH`, `RPUSH`, `LPOP`, `RPOP`, `LRANGE`, `LLEN`,
+//! `LINDEX`, `LTRIM`.
 //!
 //! | Encoding | Layout |
 //! |---|---|
@@ -17,8 +18,12 @@
 //! and the items through one snapshot, seeks to the first position it wants
 //! and reads only the window: a pop that runs beside it can make it see the
 //! list before or after the pop, never a window that is short or shifted.
+//! `LINDEX` is the same with a window of one item. `LTRIM` deletes the
+//! records of the items it drops, one by one from each end, and moves
+//! `head` and `tail`; a trim that keeps nothing removes the list with one
+//! range delete.
 
-use super::changes::Changes;
+use super::changes::{Changes, Leftover};
 use super::check::ElementChecker;
 use super::codec::{bstr_len, put_bstr, put_varint, varint_len};
 use super::elements::PartScan;
@@ -390,6 +395,101 @@ impl V2Engine {
             Some(Stored::PerElement { .. }) => self.window_in_snapshot(key, start, stop, now)?,
         };
         Ok(array(items))
+    }
+
+    /// `LINDEX`: the item at `index`, or nil outside the list.
+    pub(super) fn lindex(&self, key: &str, index: i64, now: u64) -> Result<Outcome> {
+        let inline_item = |body: &[u8]| -> Result<Response> {
+            let items = inline::decode_list(body).map_err(|e| keys::corrupt(key, e))?;
+            match crate::protocol::list_position(index, items.len() as u64) {
+                Some(at) => bulk(key, items[at as usize]),
+                None => Ok(Response::Null),
+            }
+        };
+        let record = self.read(key)?;
+        let state = State::of(key, record.as_deref(), now)?;
+        let reply = match state.stored::<ListBody>(key, ValueType::List)? {
+            None => Response::Null,
+            Some(Stored::Inline(existing)) => inline_item(existing.body)?,
+            Some(Stored::PerElement { .. }) => {
+                // The item's position comes from the header's numbers, so
+                // the header is read again together with the item, as for
+                // `LRANGE`.
+                let view = self.view();
+                let record = self.read_in(&view, key)?;
+                let state = State::of(key, record.as_deref(), now)?;
+                match state.stored::<ListBody>(key, ValueType::List)? {
+                    None => Response::Null,
+                    Some(Stored::Inline(existing)) => inline_item(existing.body)?,
+                    Some(Stored::PerElement { body, .. }) => {
+                        match crate::protocol::list_position(index, list_len(key, &body)?) {
+                            None => Response::Null,
+                            Some(at) => {
+                                let at = i64::try_from(at).map_err(|_| missing_item(key))?;
+                                let scan = self.scan_in(&view, body.cid, PART_MAIN);
+                                match element_window(scan, key, &body, at, at)?.pop() {
+                                    Some(item) => Response::String(Some(item)),
+                                    None => return Err(missing_item(key)),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        Ok(Outcome::reply(reply))
+    }
+
+    /// `LTRIM`: keep the items `start..=stop` and remove the others. A
+    /// list that keeps no item is deleted; one that keeps all of them is
+    /// not written. The expiry time of the list stays.
+    pub(super) fn ltrim(&self, key: &str, start: i64, stop: i64, now: u64) -> Result<Outcome> {
+        let record = self.read(key)?;
+        let state = State::of(key, record.as_deref(), now)?;
+        let (stored, stale) = state.stored_for_write::<ListBody>(key, ValueType::List)?;
+        let existing = match stored {
+            // Nothing to trim; an expired record goes.
+            None => return Ok(write_outcome(key, stale, Response::Ok, Change::None)),
+            Some(Stored::PerElement { body, expiry_ms }) => {
+                let len = list_len(key, &body)?;
+                let range = resolve_range(start, stop, usize::try_from(len).unwrap_or(usize::MAX));
+                if range.is_empty() {
+                    let mut changes = Changes::replacing(key, Leftover::PerElement(body.cid));
+                    changes.delete_header(key);
+                    return Ok(changes.into_outcome(Response::Ok));
+                }
+                // `range` lies inside `0..len`, so no position passes `tail`.
+                let kept = ListBody {
+                    cid: body.cid,
+                    head: body.head + range.start as u64,
+                    tail: body.head + range.end as u64,
+                };
+                let mut changes = Changes::new();
+                for position in (body.head..kept.head).chain(kept.tail..body.tail) {
+                    changes.delete_end_element(body.cid, PART_MAIN, &position.to_be_bytes());
+                }
+                if kept.head != body.head || kept.tail != body.tail {
+                    changes.put_header(key, &list_header(expiry_ms, kept));
+                }
+                return Ok(changes.into_outcome(Response::Ok));
+            }
+            Some(Stored::Inline(existing)) => existing,
+        };
+        let items = inline::decode_list(existing.body).map_err(|e| keys::corrupt(key, e))?;
+        let range = resolve_range(start, stop, items.len());
+        if range.len() == items.len() {
+            // Also an empty list, which can be stored through `Storage::set`.
+            return Ok(Outcome::reply(Response::Ok));
+        }
+        if range.is_empty() {
+            return Ok(write_outcome(key, stale, Response::Ok, Change::Delete));
+        }
+        let kept = &items[range];
+        let mut record = begin_record(ValueType::List, Encoding::Inline, false, existing.expiry_ms, 0);
+        inline::encode_list(&mut record, kept.iter().copied());
+        let mut changes = Changes::new();
+        self.store_list(&mut changes, key, existing.expiry_ms, &record, kept.len(), &mut kept.iter().copied())?;
+        Ok(changes.into_outcome(Response::Ok))
     }
 
     pub(super) fn llen(&self, key: &str, now: u64) -> Result<Outcome> {

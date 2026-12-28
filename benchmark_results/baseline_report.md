@@ -120,7 +120,7 @@ Based on analysis, the following improvements are achievable with C/C++ optimiza
 - Expected impact: O(1) list operations, 4x faster sorted sets
 
 ### Phase 4: Network I/O (2 weeks)
-- io_uring on Linux
+- Buffer pooling, pipelining and TCP socket options
 - Expected impact: 2-4x throughput for small requests
 
 ## Conclusion

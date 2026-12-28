@@ -22,6 +22,37 @@ pub(crate) struct Listeners {
     unix: Option<unix::UnixSocketListener>,
 }
 
+/// The error for a TCP address that could not be bound, naming the address
+/// and the settings that choose it. An address in use keeps its I/O error
+/// kind, for callers that look at it.
+fn cannot_listen(addr: SocketAddr, error: crate::error::DiskDBError) -> crate::error::DiskDBError {
+    use crate::error::DiskDBError;
+    use std::io::ErrorKind;
+
+    let DiskDBError::Io(error) = error else {
+        return error;
+    };
+    let message = match error.kind() {
+        ErrorKind::AddrInUse => format!(
+            "address {} is already in use: another program, perhaps another DiskDB server, is listening on port {}. \
+             Stop it, or choose another port with DISKDB_PORT (or another address with DISKDB_BIND)",
+            addr,
+            addr.port()
+        ),
+        ErrorKind::PermissionDenied => format!(
+            "not permitted to listen on {}: {}. Ports below 1024 usually need special rights; choose another port \
+             with DISKDB_PORT",
+            addr, error
+        ),
+        ErrorKind::AddrNotAvailable => format!(
+            "cannot listen on {}: {}. The address is not one of this machine's; choose another with DISKDB_BIND",
+            addr, error
+        ),
+        _ => format!("cannot listen on {} (DISKDB_BIND, DISKDB_PORT): {}", addr, error),
+    };
+    DiskDBError::Io(std::io::Error::new(error.kind(), message))
+}
+
 /// One accepted connection.
 pub(crate) enum Accepted {
     Tcp(TcpStream, SocketAddr),
@@ -52,10 +83,11 @@ impl Listeners {
         let tcp = if config.tcp_enabled {
             let addr = config.listen_addr()?;
             let listener = if tuned_tcp {
-                create_optimized_listener(&addr.to_string()).await?
+                create_optimized_listener(&addr.to_string()).await
             } else {
-                TcpListener::bind(addr).await?
+                TcpListener::bind(addr).await.map_err(crate::error::DiskDBError::from)
             };
+            let listener = listener.map_err(|e| cannot_listen(addr, e))?;
             // With port 0 this is where the assigned port becomes known.
             let addr = listener.local_addr()?;
             Some((listener, addr))
@@ -287,7 +319,8 @@ mod unix {
             DiskDBError::Io(std::io::Error::new(
                 ErrorKind::AddrInUse,
                 format!(
-                    "Unix socket {} is already in use: another process is accepting connections on it",
+                    "Unix socket {} is already in use: another process, perhaps another DiskDB server, is accepting \
+                     connections on it. Stop it, or choose another path with DISKDB_UNIX_SOCKET",
                     path.display()
                 ),
             ))
@@ -360,7 +393,11 @@ mod unix {
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                     return Err(DiskDBError::Io(std::io::Error::new(
                         ErrorKind::AddrInUse,
-                        format!("Unix socket {} is already in use: it was created while this server was starting", path.display()),
+                        format!(
+                            "Unix socket {} is already in use: it was created while this server was starting. Choose \
+                             another path with DISKDB_UNIX_SOCKET",
+                            path.display()
+                        ),
                     )));
                 }
                 // Not every filesystem can link a socket: move it instead.

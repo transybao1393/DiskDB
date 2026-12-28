@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main",
+  "description": "The main window may call the application's own commands and nothing else: no file system, shell, HTTP, window, event or plugin permissions are granted. The file chooser for the CA file is opened by the Rust side (the command choose_ca_file), not through the dialog plug-in's own commands, which stay closed to the window.",
+  "windows": ["main"],
+  "permissions": []
+}

@@ -23,7 +23,6 @@ This report documents the performance optimizations implemented for DiskDB and t
 - **TCP Optimizations**: TCP_NODELAY, increased buffer sizes, keepalive
 - **Connection Pooling**: Client-side connection reuse
 - **Request Pipelining**: Batch processing of multiple requests
-- **io_uring Support**: Zero-copy I/O on Linux
 - **Vectored I/O**: Efficient batch response writing
 
 ## Results Summary

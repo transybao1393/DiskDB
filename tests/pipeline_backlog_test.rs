@@ -195,38 +195,57 @@ async fn input_from_a_client_that_never_reads_is_bounded() {
     // Far more than the limit and any socket buffer.
     const OFFERED: usize = 64 * 1024 * 1024;
     for kind in [Kind::Basic, Kind::Optimized] {
-        let server = start(kind, |config| config.max_request_bytes = LIMIT).await;
-        let port = server.port;
-        let accepted = tokio::task::spawn_blocking(move || {
-            let mut setup = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-            setup.write_all(format!("SET big {}\n", "v".repeat(100_000)).as_bytes()).unwrap();
-            let mut ok = [0u8; 3];
-            setup.read_exact(&mut ok).unwrap();
+        // What this client can observe is what the kernel took from it, not
+        // what the server read. On a loaded macOS machine the loopback
+        // socket buffers now and then absorb everything offered while the
+        // server has read next to nothing (measured: all 64 MiB taken, 650
+        // commands executed, 17 MB resident). A server without a bound would
+        // exceed the limit on every attempt, so the smallest of a few
+        // attempts is what is checked.
+        const ATTEMPTS: usize = 4;
+        let mut least = usize::MAX;
+        let mut kept = None;
+        for _ in 0..ATTEMPTS {
+            let server = start(kind, |config| config.max_request_bytes = LIMIT).await;
+            let port = server.port;
+            let accepted = tokio::task::spawn_blocking(move || {
+                let mut setup = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                setup.write_all(format!("SET big {}\n", "v".repeat(100_000)).as_bytes()).unwrap();
+                let mut ok = [0u8; 3];
+                setup.read_exact(&mut ok).unwrap();
 
-            let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-            stream.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
-            let batch = b"GET big\n".repeat(8192);
-            let mut accepted = 0usize;
-            while accepted < OFFERED {
-                // A send that makes no progress for two seconds: the
-                // server has stopped reading.
-                match stream.write(&batch) {
-                    Ok(count) => accepted += count,
-                    Err(_) => break,
+                let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                stream.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+                let batch = b"GET big\n".repeat(8192);
+                let mut accepted = 0usize;
+                while accepted < OFFERED {
+                    // A send that makes no progress for two seconds: the
+                    // server has stopped reading.
+                    match stream.write(&batch) {
+                        Ok(count) => accepted += count,
+                        Err(_) => break,
+                    }
                 }
+                (accepted, stream)
+            });
+            let (accepted, held_open) = accepted.await.unwrap();
+            least = least.min(accepted);
+            kept = Some((server, held_open));
+            // The limit, the read buffers and the kernel's socket buffers.
+            if accepted < LIMIT + 24 * 1024 * 1024 {
+                break;
             }
-            (accepted, stream)
-        });
-        let (accepted, _held_open) = accepted.await.unwrap();
-        assert!(accepted < OFFERED, "{:?}: the server read all {} bytes from a client that never reads", kind, OFFERED);
-        // The limit, the read buffers and the kernel's socket buffers.
+        }
         assert!(
-            accepted < LIMIT + 24 * 1024 * 1024,
-            "{:?}: {} bytes were accepted from a client that never reads, with a limit of {}",
+            least < LIMIT + 24 * 1024 * 1024,
+            "{:?}: at least {} bytes were accepted in each of {} attempts from a client that never reads, with a limit of {}",
             kind,
-            accepted,
+            least,
+            ATTEMPTS,
             LIMIT
         );
+        let (server, _held_open) = kept.unwrap();
+        let port = server.port;
 
         let other = tokio::task::spawn_blocking(move || {
             let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();

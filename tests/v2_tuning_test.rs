@@ -718,9 +718,9 @@ async fn read_everything(db: &Open) -> Vec<Response> {
         for request in requests {
             replies.push(db.run(request).await);
         }
-        walk(db, &mut replies, |cursor| Request::HScan { key: k(), cursor, count: Some(4) }).await;
-        walk(db, &mut replies, |cursor| Request::SScan { key: k(), cursor, count: Some(5) }).await;
-        walk(db, &mut replies, |cursor| Request::ZScan { key: k(), cursor, count: Some(3) }).await;
+        walk(db, &mut replies, |cursor| Request::HScan { key: k(), cursor, count: Some(4), pattern: None }).await;
+        walk(db, &mut replies, |cursor| Request::SScan { key: k(), cursor, count: Some(5), pattern: None }).await;
+        walk(db, &mut replies, |cursor| Request::ZScan { key: k(), cursor, count: Some(3), pattern: None }).await;
     }
     replies
 }
@@ -1539,12 +1539,12 @@ fn whole_read(kind: &str) -> Request {
 async fn churn_reads(db: &Open, kind: &str) -> Vec<Response> {
     let mut replies = vec![db.run(whole_read(kind)).await];
     match kind {
-        "hash" => walk(db, &mut replies, |cursor| Request::HScan { key: s("c"), cursor, count: Some(5) }).await,
-        "set" => walk(db, &mut replies, |cursor| Request::SScan { key: s("c"), cursor, count: Some(5) }).await,
+        "hash" => walk(db, &mut replies, |cursor| Request::HScan { key: s("c"), cursor, count: Some(5), pattern: None }).await,
+        "set" => walk(db, &mut replies, |cursor| Request::SScan { key: s("c"), cursor, count: Some(5), pattern: None }).await,
         _ => {
             replies.push(db.run(Request::ZRange { key: s("c"), start: 0, stop: 4, with_scores: false }).await);
             replies.push(db.run(Request::ZRange { key: s("c"), start: -5, stop: -1, with_scores: true }).await);
-            walk(db, &mut replies, |cursor| Request::ZScan { key: s("c"), cursor, count: Some(7) }).await;
+            walk(db, &mut replies, |cursor| Request::ZScan { key: s("c"), cursor, count: Some(7), pattern: None }).await;
         }
     }
     replies
@@ -1584,8 +1584,8 @@ async fn a_churned_collection_is_compacted_in_the_background_and_replies_as_one_
         for _ in 0..3 {
             assert!(tuned.storage.wait_for_churn_compactions(LONG), "{}: the compactions did not end", kind);
             tuned.run(whole_read(kind)).await;
-            tuned.run(Request::HScan { key: s("c"), cursor: s("0"), count: Some(5) }).await;
-            tuned.run(Request::SScan { key: s("c"), cursor: s("0"), count: Some(5) }).await;
+            tuned.run(Request::HScan { key: s("c"), cursor: s("0"), count: Some(5), pattern: None }).await;
+            tuned.run(Request::SScan { key: s("c"), cursor: s("0"), count: Some(5), pattern: None }).await;
             tuned.run(Request::ZRange { key: s("c"), start: 0, stop: 4, with_scores: false }).await;
         }
         assert!(tuned.storage.wait_for_churn_compactions(LONG), "{}: the compactions did not end", kind);
@@ -1649,12 +1649,12 @@ async fn a_scan_asks_for_a_compaction_only_when_tombstones_are_many_for_what_it_
     assert_eq!(counts(&db), (0, 0, 0));
     // A scan of five from the start steps over the 430, and may step over
     // 401 in its six steps.
-    let (page, over) = stepped_over(&db, Request::HScan { key: s("c"), cursor: s("0"), count: Some(5) }).await;
+    let (page, over) = stepped_over(&db, Request::HScan { key: s("c"), cursor: s("0"), count: Some(5), pattern: None }).await;
     assert!((430..=432).contains(&over), "{}", over);
     assert_eq!(counts(&db), (1, 0, 0));
     assert!(db.storage.wait_for_churn_compactions(LONG));
     assert_eq!(counts(&db), (1, 0, 1));
-    let (again, over) = stepped_over(&db, Request::HScan { key: s("c"), cursor: s("0"), count: Some(5) }).await;
+    let (again, over) = stepped_over(&db, Request::HScan { key: s("c"), cursor: s("0"), count: Some(5), pattern: None }).await;
     assert_eq!((again, over), (page, 0));
     let (after, over) = stepped_over(&db, Request::HGetAll { key: s("c") }).await;
     assert_eq!((&after, over), (&before_front, 0));
@@ -1779,7 +1779,7 @@ async fn compactions_beside_removals_and_conversions_of_the_same_collections_har
                     10 => Request::HGetAll { key },
                     11 => Request::SMembers { key },
                     12 => Request::ZRange { key, start: 0, stop: 5, with_scores: false },
-                    13 => Request::HScan { key, cursor: s("0"), count: Some(3) },
+                    13 => Request::HScan { key, cursor: s("0"), count: Some(3), pattern: None },
                     14 => Request::ZRange { key, start: -3, stop: -1, with_scores: true },
                     _ if rng.below(8) == 0 => Request::Del { keys: vec![key] },
                     _ => Request::Type { key },
@@ -1913,7 +1913,7 @@ async fn the_background_thread_rests_after_a_compaction() {
     for key in ["c", "d"] {
         grow(&db, "hash", key, 0, 30).await;
     }
-    let scan = |key: &str| Request::HScan { key: s(key), cursor: s("0"), count: Some(5) };
+    let scan = |key: &str| Request::HScan { key: s(key), cursor: s("0"), count: Some(5), pattern: None };
     // Nothing rests before the first.
     db.run(Request::HDel { key: s("c"), fields: vec![member(0)] }).await;
     let (first, over) = stepped_over(&db, scan("c")).await;

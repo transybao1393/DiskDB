@@ -1433,6 +1433,15 @@ impl Storage for RocksDBStorage {
             .map_err(|e| DiskDBError::Database(format!("Key count task failed: {}", e)))?
     }
 
+    async fn key_page(&self, walk: crate::keyscan::KeyWalk) -> Result<crate::keyscan::KeyPage> {
+        let db = self.db.clone();
+        let format2 = self.v2.is_some();
+        // A walk reads from disk: off the async worker threads.
+        tokio::task::spawn_blocking(move || crate::storage::keywalk::walk_keys(&db, format2, &walk))
+            .await
+            .map_err(|e| DiskDBError::Database(format!("Key walk task failed: {}", e)))?
+    }
+
     async fn set_strings(&self, pairs: Vec<(String, String)>) -> Result<()> {
         if let Some(v2) = &self.v2 {
             return v2.set_strings(&pairs, SystemClock.now_ms()).await;

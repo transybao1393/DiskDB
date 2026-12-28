@@ -1,4 +1,6 @@
-//! Sorted-set commands: `ZADD`, `ZREM`, `ZRANGE`, `ZSCORE`, `ZCARD`.
+//! Sorted-set commands: `ZADD`, `ZREM`, `ZRANGE`, `ZSCORE`, `ZCARD`,
+//! `ZINCRBY`, `ZREVRANGE`, `ZRANGEBYSCORE`, `ZREVRANGEBYSCORE`, `ZCOUNT`,
+//! `ZRANK`.
 //!
 //! Members are ordered by `(score, member)`, with the score in its sortable
 //! 8-byte form. That is the order of `ZRANGE`.
@@ -11,7 +13,10 @@
 //! The two records of a member are always written and deleted in the same
 //! batch. `ZSCORE` is one read of the primary; `ZRANGE` walks the index,
 //! from whichever end is nearer to the window it was asked for; `ZCARD` is
-//! the header's count.
+//! the header's count. A range by score seeks the index to the end of the
+//! range it starts from and reads on until the other end or its `LIMIT`;
+//! `ZCOUNT` walks the same records and `ZRANK` the index records before the
+//! member's, so both cost as much as what they count.
 
 use super::changes::Changes;
 use super::check::ElementChecker;
@@ -23,7 +28,7 @@ use super::set::sorted_distinct;
 use super::{bulk, inline, keys, resolve_range, text, write_outcome, Change, Existing, Outcome, State, Stored, V2Engine};
 use crate::data_types::{DataType, NOT_A_FLOAT};
 use crate::error::{DiskDBError, Result};
-use crate::protocol::Response;
+use crate::protocol::{RangeLimit, Response, ScoreRange, SCORE_IS_NAN};
 use std::collections::{BTreeMap, HashMap};
 
 const SCORE_LEN: usize = 8;
@@ -153,7 +158,255 @@ fn index_range(
     range_reply(key, window.iter().map(|(score8, member)| (*score8, member.as_slice())), with_scores)
 }
 
+/// The score a stored one stands for.
+fn score_of(key: &str, score8: u64) -> Result<f64> {
+    decode_score(score8).ok_or_else(|| keys::corrupt_content(key, NOT_A_NUMBER))
+}
+
+/// The encoded score a walk over `range` begins at: the least one a score
+/// of the range can have (`rev` false) or the greatest (`rev` true). `-0`
+/// and `0` are one number with two encodings, `-0` first.
+fn first_score8(range: &ScoreRange, rev: bool) -> Option<u64> {
+    let end = if rev { range.max.value } else { range.min.value };
+    encode_score(match (end == 0.0, rev) {
+        (true, false) => -0.0,
+        (true, true) => 0.0,
+        (false, _) => end,
+    })
+}
+
 impl V2Engine {
+    /// Call `each` with every member of the sorted set at `key` whose
+    /// score is in `range`, ascending by `(score, member)` or with `rev`
+    /// descending, until it returns false. `stored` is what a command read
+    /// at the key.
+    fn each_in_range(
+        &self,
+        key: &str,
+        stored: Option<Stored<'_, CountedBody>>,
+        range: &ScoreRange,
+        rev: bool,
+        each: &mut dyn FnMut(u64, &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        match stored {
+            None => Ok(()),
+            Some(Stored::Inline(existing)) => {
+                let entries = inline::decode_zset(existing.body).map_err(|e| keys::corrupt(key, e))?;
+                let mut inside = Vec::with_capacity(entries.len());
+                for &(score8, member) in &entries {
+                    if range.contains(score_of(key, score8)?) {
+                        inside.push((score8, member));
+                    }
+                }
+                if rev {
+                    inside.reverse();
+                }
+                for (score8, member) in inside {
+                    if !each(score8, member)? {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+            Some(Stored::PerElement { body, .. }) => {
+                // The iterator is a consistent view of the index, and
+                // nothing of the header but the collection ID is used.
+                let Some(first) = first_score8(range, rev) else {
+                    return Ok(());
+                };
+                let mut scan = self.scan(body.cid, PART_SCORE_INDEX);
+                match (rev, first.checked_add(1)) {
+                    (false, _) => scan.seek(&first.to_be_bytes()),
+                    // The last record whose score is `first` or less lies
+                    // just before the first key of the next score.
+                    (true, Some(next)) => scan.seek_for_prev(&next.to_be_bytes()),
+                    (true, None) => scan.last(),
+                }
+                while let Some((suffix, _)) = scan.current()? {
+                    let (score8, member) = index_entry(suffix).map_err(|reason| keys::corrupt_content(key, reason))?;
+                    let score = score_of(key, score8)?;
+                    let (before, past) = if rev {
+                        (range.ends_before(score), range.starts_after(score))
+                    } else {
+                        (range.starts_after(score), range.ends_before(score))
+                    };
+                    if past {
+                        break;
+                    }
+                    if !before && !each(score8, member)? {
+                        break;
+                    }
+                    if rev {
+                        scan.prev();
+                    } else {
+                        scan.next();
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// `ZRANGEBYSCORE`, and with `rev` `ZREVRANGEBYSCORE`.
+    pub(super) fn zrangebyscore(
+        &self,
+        key: &str,
+        range: &ScoreRange,
+        with_scores: bool,
+        limit: Option<RangeLimit>,
+        rev: bool,
+        now: u64,
+    ) -> Result<Outcome> {
+        let record = self.read(key)?;
+        let state = State::of(key, record.as_deref(), now)?;
+        // A wrong type is an error whatever the limit is.
+        let stored = state.stored::<CountedBody>(key, ValueType::ZSet)?;
+        let mut reply = Vec::new();
+        if let Some((mut skip, count)) = RangeLimit::window(limit) {
+            let mut taken = 0usize;
+            self.each_in_range(key, stored, range, rev, &mut |score8, member| {
+                if skip > 0 {
+                    skip -= 1;
+                    return Ok(true);
+                }
+                reply.push(bulk(key, member)?);
+                if with_scores {
+                    reply.push(score_text(key, score8)?);
+                }
+                taken += 1;
+                Ok(taken < count)
+            })?;
+        }
+        Ok(Outcome::reply(Response::Array(reply)))
+    }
+
+    /// `ZCOUNT`: the number of members whose score is in `range`.
+    pub(super) fn zcount(&self, key: &str, range: &ScoreRange, now: u64) -> Result<Outcome> {
+        let record = self.read(key)?;
+        let state = State::of(key, record.as_deref(), now)?;
+        let stored = state.stored::<CountedBody>(key, ValueType::ZSet)?;
+        let mut count = 0i64;
+        self.each_in_range(key, stored, range, false, &mut |_, _| {
+            count += 1;
+            Ok(true)
+        })?;
+        Ok(Outcome::reply(Response::Integer(count)))
+    }
+
+    /// `ZREVRANGE`: `ZRANGE` counted from the highest score.
+    pub(super) fn zrevrange(&self, key: &str, start: i64, stop: i64, with_scores: bool, now: u64) -> Result<Outcome> {
+        // Position `i` from the top is position `-i - 1` from the bottom,
+        // which is `!i`.
+        let mut outcome = self.zrange(key, !stop, !start, with_scores, now)?;
+        if let Response::Array(items) = &mut outcome.reply {
+            items.reverse();
+            if with_scores {
+                // Each score is now before its member.
+                for pair in items.chunks_exact_mut(2) {
+                    pair.swap(0, 1);
+                }
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// `ZRANK`: the number of members that `ZRANGE` puts before `member`,
+    /// or nil if it is not a member.
+    pub(super) fn zrank(&self, key: &str, member: &str, now: u64) -> Result<Outcome> {
+        let inline_rank = |body: &[u8]| -> Result<Option<u64>> {
+            let entries = inline::decode_zset(body).map_err(|e| keys::corrupt(key, e))?;
+            Ok(entries.iter().position(|(_, stored)| *stored == member.as_bytes()).map(|rank| rank as u64))
+        };
+        let record = self.read(key)?;
+        let state = State::of(key, record.as_deref(), now)?;
+        let rank = match state.stored::<CountedBody>(key, ValueType::ZSet)? {
+            None => None,
+            Some(Stored::Inline(existing)) => inline_rank(existing.body)?,
+            Some(Stored::PerElement { .. }) => {
+                // The member's score says where its index record is, so the
+                // two are read as of one moment.
+                let view = self.view();
+                let record = self.read_in(&view, key)?;
+                let state = State::of(key, record.as_deref(), now)?;
+                match state.stored::<CountedBody>(key, ValueType::ZSet)? {
+                    None => None,
+                    Some(Stored::Inline(existing)) => inline_rank(existing.body)?,
+                    Some(Stored::PerElement { body, .. }) => {
+                        let mut primary = self.scan_in(&view, body.cid, PART_MAIN);
+                        primary.seek(member.as_bytes());
+                        let score8 = match primary.current()? {
+                            Some((suffix, value)) if suffix == member.as_bytes() => {
+                                Some(primary_score(value).map_err(|reason| keys::corrupt_content(key, reason))?)
+                            }
+                            _ => None,
+                        };
+                        drop(primary);
+                        match score8 {
+                            None => None,
+                            Some(score8) => {
+                                let own = index_suffix(score8, member.as_bytes());
+                                let mut index = self.scan_in(&view, body.cid, PART_SCORE_INDEX);
+                                index.first();
+                                let mut rank = 0u64;
+                                loop {
+                                    match index.current()? {
+                                        Some((suffix, _)) if suffix < own.as_slice() => rank += 1,
+                                        Some((suffix, _)) if suffix == own.as_slice() => break Some(rank),
+                                        _ => {
+                                            return Err(keys::corrupt_content(
+                                                key,
+                                                "a sorted-set member has no index record with its score",
+                                            ))
+                                        }
+                                    }
+                                    index.next();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        Ok(Outcome::reply(match rank {
+            Some(rank) => Response::Integer(i64::try_from(rank).unwrap_or(i64::MAX)),
+            None => Response::Null,
+        }))
+    }
+
+    /// The score of `member` in the sorted set at `key`, if it is one.
+    fn score_at(&self, key: &str, member: &str, now: u64) -> Result<Option<u64>> {
+        let record = self.read(key)?;
+        let state = State::of(key, record.as_deref(), now)?;
+        match state.stored::<CountedBody>(key, ValueType::ZSet)? {
+            None => Ok(None),
+            Some(Stored::Inline(existing)) => {
+                let entries = inline::decode_zset(existing.body).map_err(|e| keys::corrupt(key, e))?;
+                Ok(entries.iter().find(|(_, stored)| *stored == member.as_bytes()).map(|&(score8, _)| score8))
+            }
+            Some(Stored::PerElement { body, .. }) => self.stored_score(key, body.cid, member.as_bytes()),
+        }
+    }
+
+    /// `ZINCRBY`: add `delta` to the score of `member`, which counts as 0
+    /// if the sorted set or the member does not exist, and store the sum
+    /// as `ZADD` stores a score. The reply is the sum. A sum that is not a
+    /// number (`inf` plus `-inf`) is an error and changes nothing.
+    pub(super) fn zincrby(&self, key: &str, delta: f64, member: &str, now: u64) -> Result<Outcome> {
+        let current = match self.score_at(key, member, now)? {
+            Some(score8) => score_of(key, score8)?,
+            None => 0.0,
+        };
+        let score = current + delta;
+        if score.is_nan() {
+            return Ok(Outcome::reply(Response::Error(SCORE_IS_NAN.to_string())));
+        }
+        // `-0` is `0`, as for `ZADD`.
+        let score = if score == 0.0 { 0.0 } else { score };
+        let mut outcome = self.zadd(key, &[(score, member.to_string())], now)?;
+        outcome.reply = Response::String(Some(score.to_string()));
+        Ok(outcome)
+    }
+
     /// Add to `changes` the records that make `entries` (ascending by
     /// `(score, member)`, each member once) the sorted set at `key`: one
     /// inline header, or, above the thresholds, a per-element header, its
@@ -334,16 +587,7 @@ impl V2Engine {
     }
 
     pub(super) fn zscore(&self, key: &str, member: &str, now: u64) -> Result<Outcome> {
-        let record = self.read(key)?;
-        let state = State::of(key, record.as_deref(), now)?;
-        let score8 = match state.stored::<CountedBody>(key, ValueType::ZSet)? {
-            None => None,
-            Some(Stored::Inline(existing)) => {
-                let entries = inline::decode_zset(existing.body).map_err(|e| keys::corrupt(key, e))?;
-                entries.iter().find(|(_, stored)| *stored == member.as_bytes()).map(|&(score8, _)| score8)
-            }
-            Some(Stored::PerElement { body, .. }) => self.stored_score(key, body.cid, member.as_bytes())?,
-        };
+        let score8 = self.score_at(key, member, now)?;
         Ok(Outcome::reply(match score8 {
             Some(score8) => score_text(key, score8)?,
             None => Response::Null,

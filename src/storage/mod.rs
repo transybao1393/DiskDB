@@ -4,6 +4,7 @@ use async_trait::async_trait;
 
 pub mod engine;
 pub mod format;
+pub mod keywalk;
 pub mod migrate;
 pub mod rocksdb_storage;
 pub mod v2;
@@ -112,6 +113,12 @@ pub trait Storage: Send + Sync {
     /// since 1970), for `DBSIZE`.
     async fn key_count(&self, _now_ms: u64) -> Result<u64> {
         Err(DiskDBError::Command("DBSIZE is not supported by this storage engine".to_string()))
+    }
+
+    /// One step of a walk over the keys in ascending order, for `SCAN` and
+    /// `KEYS`. See [`crate::keyscan`].
+    async fn key_page(&self, _walk: crate::keyscan::KeyWalk) -> Result<crate::keyscan::KeyPage> {
+        Err(DiskDBError::Command("ERR SCAN and KEYS are not supported by this storage engine".to_string()))
     }
 
     /// Store a string at each key, replacing whatever is there, for `MSET`.

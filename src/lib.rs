@@ -7,6 +7,8 @@ pub mod data_types;
 pub mod data_types_pooled;
 pub mod database;
 pub mod error;
+pub mod glob;
+pub mod keyscan;
 mod listener;
 pub mod metrics;
 mod metrics_http;

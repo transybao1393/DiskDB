@@ -107,6 +107,13 @@ pub struct Metrics {
     connections_received: AtomicU64,
     connections_rejected: AtomicU64,
     connected: AtomicU64,
+    /// Accepted TCP connections by whether `TCP_NODELAY` is set on them.
+    tcp_nodelay_on: AtomicU64,
+    tcp_nodelay_off: AtomicU64,
+    /// Connections closed because they did not authenticate in time.
+    auth_timeouts: AtomicU64,
+    /// Connections closed because they spoke HTTP.
+    http_rejected: AtomicU64,
     /// Commands at least this slow go to the slow log; 0 switches it off.
     slowlog_threshold_us: AtomicU64,
     slow_commands: AtomicU64,
@@ -130,6 +137,10 @@ struct TransactionCounters {
     failed: AtomicU64,
     watched_keys: AtomicU64,
     watching_clients: AtomicU64,
+    lock_holds: AtomicU64,
+    lock_hold_usec: AtomicU64,
+    lock_hold_max_usec: AtomicU64,
+    lock_holds_slow: AtomicU64,
 }
 
 /// What `MULTI`/`EXEC` and `WATCH` have done since the executor was made.
@@ -151,6 +162,18 @@ pub struct TransactionStats {
     pub watched_keys: u64,
     /// Connections that watch at least one key now.
     pub watching_clients: u64,
+    /// Times an `EXEC` held the executor's exclusive lock, during which no
+    /// other command ran: every `EXEC` that got as far as taking it, those
+    /// that then ran nothing because of a `WATCH` included.
+    pub lock_holds: u64,
+    /// How long the lock was held, all those times together, in
+    /// microseconds.
+    pub lock_hold_usec: u64,
+    /// The longest the lock was held, in microseconds.
+    pub lock_hold_max_usec: u64,
+    /// Times the lock was held for at least the slow-log threshold. Each
+    /// is logged as a warning. Stays 0 while the slow log is off.
+    pub lock_holds_slow: u64,
 }
 
 /// The counters behind [`ExpiryStats`].
@@ -213,6 +236,10 @@ impl Metrics {
             connections_received: AtomicU64::new(0),
             connections_rejected: AtomicU64::new(0),
             connected: AtomicU64::new(0),
+            tcp_nodelay_on: AtomicU64::new(0),
+            tcp_nodelay_off: AtomicU64::new(0),
+            auth_timeouts: AtomicU64::new(0),
+            http_rejected: AtomicU64::new(0),
             slowlog_threshold_us: AtomicU64::new(DEFAULT_SLOWLOG_MS * 1000),
             slow_commands: AtomicU64::new(0),
             slowlog: Mutex::new(SlowLog::default()),
@@ -271,6 +298,34 @@ impl Metrics {
             failed: counters.failed.load(Ordering::Relaxed),
             watched_keys: counters.watched_keys.load(Ordering::Relaxed),
             watching_clients: counters.watching_clients.load(Ordering::Relaxed),
+            lock_holds: counters.lock_holds.load(Ordering::Relaxed),
+            lock_hold_usec: counters.lock_hold_usec.load(Ordering::Relaxed),
+            lock_hold_max_usec: counters.lock_hold_max_usec.load(Ordering::Relaxed),
+            lock_holds_slow: counters.lock_holds_slow.load(Ordering::Relaxed),
+        }
+    }
+
+    /// An `EXEC` held the exclusive lock for `held` while it ran
+    /// `commands` commands. At or above the slow-log threshold the hold is
+    /// counted as slow and logged: it is how long every other client was
+    /// kept waiting.
+    pub(crate) fn exec_lock_held(&self, held: Duration, commands: usize) {
+        let micros = u64::try_from(held.as_micros()).unwrap_or(u64::MAX);
+        let counters = &self.transactions;
+        counters.lock_holds.fetch_add(1, Ordering::Relaxed);
+        counters.lock_hold_usec.fetch_add(micros, Ordering::Relaxed);
+        counters.lock_hold_max_usec.fetch_max(micros, Ordering::Relaxed);
+        let threshold = self.slowlog_threshold_us.load(Ordering::Relaxed);
+        if threshold != 0 && micros >= threshold {
+            counters.lock_holds_slow.fetch_add(1, Ordering::Relaxed);
+            log::warn!(
+                "EXEC held the exclusive lock for {}.{:03} ms while it ran {} command(s): no other command ran \
+                 meanwhile (DISKDB_SLOWLOG_MS={})",
+                micros / 1000,
+                micros % 1000,
+                commands,
+                threshold / 1000
+            );
         }
     }
 
@@ -413,6 +468,42 @@ impl Metrics {
     }
 
     // -- connections -------------------------------------------------------
+
+    /// A server accepted a TCP connection; `nodelay` is what the socket
+    /// reports for `TCP_NODELAY` after the server asked for it.
+    pub(crate) fn tcp_connection_accepted(&self, nodelay: bool) {
+        let counter = if nodelay { &self.tcp_nodelay_on } else { &self.tcp_nodelay_off };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many accepted TCP connections had `TCP_NODELAY` set, and how
+    /// many did not. The second number is 0 unless the operating system
+    /// refused the option. For tests of the servers.
+    #[doc(hidden)]
+    pub fn tcp_nodelay_counts(&self) -> (u64, u64) {
+        (self.tcp_nodelay_on.load(Ordering::Relaxed), self.tcp_nodelay_off.load(Ordering::Relaxed))
+    }
+
+    /// A connection was closed because it had not authenticated by its
+    /// deadline (`DISKDB_AUTH_TIMEOUT`).
+    pub(crate) fn auth_timed_out(&self) {
+        self.auth_timeouts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Connections closed because they had not authenticated in time.
+    pub fn auth_timeouts(&self) -> u64 {
+        self.auth_timeouts.load(Ordering::Relaxed)
+    }
+
+    /// A connection was closed because it sent an HTTP request.
+    pub(crate) fn http_request_rejected(&self) {
+        self.http_rejected.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Connections closed because they sent an HTTP request.
+    pub fn rejected_http_requests(&self) -> u64 {
+        self.http_rejected.load(Ordering::Relaxed)
+    }
 
     /// Count an accepted connection.
     pub(crate) fn connection_received(&self) {
@@ -633,6 +724,8 @@ impl Metrics {
             line!(out, "connected_clients", self.connected_clients());
             line!(out, "maxclients", server.max_connections);
             line!(out, "rejected_connections", self.rejected_connections());
+            line!(out, "auth_timeout_connections", self.auth_timeouts());
+            line!(out, "rejected_http_requests", self.rejected_http_requests());
         }
         if wanted("memory") {
             let rss = resident_memory_bytes().unwrap_or(0);
@@ -710,6 +803,10 @@ impl Metrics {
             line!(out, "transactions_failed", transactions.failed);
             line!(out, "watched_keys", transactions.watched_keys);
             line!(out, "watching_clients", transactions.watching_clients);
+            line!(out, "exec_lock_holds", transactions.lock_holds);
+            line!(out, "exec_lock_hold_usec_total", transactions.lock_hold_usec);
+            line!(out, "exec_lock_hold_usec_max", transactions.lock_hold_max_usec);
+            line!(out, "exec_lock_holds_slow", transactions.lock_holds_slow);
         }
         if wanted("commandstats") {
             begin(&mut out, "Commandstats");
@@ -950,6 +1047,48 @@ impl Metrics {
             "gauge",
             "Connections that watch at least one key.",
             transactions.watching_clients,
+        );
+        metric(
+            &mut out,
+            "diskdb_exec_lock_holds_total",
+            "counter",
+            "Times an EXEC held the exclusive lock, during which no other command ran.",
+            transactions.lock_holds,
+        );
+        metric(
+            &mut out,
+            "diskdb_exec_lock_hold_seconds_total",
+            "counter",
+            "Time EXECs held the exclusive lock, all together.",
+            seconds(transactions.lock_hold_usec),
+        );
+        metric(
+            &mut out,
+            "diskdb_exec_lock_hold_max_seconds",
+            "gauge",
+            "The longest an EXEC held the exclusive lock since the server started.",
+            seconds(transactions.lock_hold_max_usec),
+        );
+        metric(
+            &mut out,
+            "diskdb_exec_lock_holds_slow_total",
+            "counter",
+            "Times an EXEC held the exclusive lock for at least the slow-log threshold (DISKDB_SLOWLOG_MS).",
+            transactions.lock_holds_slow,
+        );
+        metric(
+            &mut out,
+            "diskdb_auth_timeout_connections_total",
+            "counter",
+            "Connections closed because they had not authenticated by the deadline (DISKDB_AUTH_TIMEOUT).",
+            self.auth_timeouts(),
+        );
+        metric(
+            &mut out,
+            "diskdb_rejected_http_requests_total",
+            "counter",
+            "Connections closed because they sent an HTTP request to the database port.",
+            self.rejected_http_requests(),
         );
         if let Some(keys) = expiry.keys_with_expiry {
             metric(
@@ -1383,13 +1522,42 @@ mod tests {
             Request::Discard,
             Request::Watch { keys: vec![key()] },
             Request::Unwatch,
+            Request::Scan { cursor: 7, pattern: Some(key()), count: Some(3), key_type: Some(crate::keyscan::KeyType::ZSet) },
+            Request::Keys { pattern: key() },
+            Request::GetRange { key: key(), start: 0, end: -1 },
+            Request::LIndex { key: key(), index: 0 },
+            Request::LTrim { key: key(), start: 0, stop: -1 },
+            Request::HIncrBy { key: key(), field: key(), delta: 1 },
+            Request::HKeys { key: key() },
+            Request::HVals { key: key() },
+            Request::ZIncrBy { key: key(), delta: 1.5, member: key() },
+            Request::ZRevRange { key: key(), start: 0, stop: -1, with_scores: true },
+            Request::ZRangeByScore {
+                key: key(),
+                range: crate::protocol::ScoreRange::ALL,
+                with_scores: true,
+                limit: Some(crate::protocol::RangeLimit { offset: 0, count: 1 }),
+                rev: false,
+            },
+            Request::ZRangeByScore {
+                key: key(),
+                range: crate::protocol::ScoreRange::ALL,
+                with_scores: false,
+                limit: None,
+                rev: true,
+            },
+            Request::ZCount { key: key(), range: crate::protocol::ScoreRange::ALL },
+            Request::ZRank { key: key(), member: key() },
+            Request::XRevRange { key: key(), end: key(), start: key(), count: Some(1) },
+            Request::XRevRangeEntries { key: key(), end: key(), start: key(), count: None },
+            Request::Unlink { keys: vec![key()] },
         ];
         for request in requests {
             let mut args: Vec<String> = Vec::new();
             request.visit_args(false, &mut args);
             assert_eq!(args[0].to_ascii_lowercase(), request.command_name(), "{:?}", request);
         }
-        assert_eq!(COMMAND_NAMES[COMMAND_COUNT - 1], "unwatch");
+        assert_eq!(COMMAND_NAMES[COMMAND_COUNT - 1], "unlink");
         assert_eq!(COMMAND_NAMES[crate::protocol::EXEC_COMMAND_ID], "exec");
         let mut names = COMMAND_NAMES.to_vec();
         names.sort_unstable();

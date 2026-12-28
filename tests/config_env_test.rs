@@ -258,11 +258,36 @@ fn there_is_no_metrics_endpoint_unless_asked_for() {
     let _ = child.wait();
 }
 
+/// `DISKDB_AUTH_TIMEOUT` is a whole number of seconds; 0 sets no deadline.
+#[test]
+fn an_invalid_authentication_timeout_is_refused() {
+    for value in ["-1", "10s", "soon", "1.5", "99999999999999999999999"] {
+        assert_refused("DISKDB_AUTH_TIMEOUT", value);
+    }
+    assert_accepted(&[("DISKDB_AUTH_TIMEOUT", "0"), ("DISKDB_PASSWORD", "sesame")]);
+    assert_accepted(&[("DISKDB_AUTH_TIMEOUT", " 30 ")]);
+    assert_accepted(&[("DISKDB_AUTH_TIMEOUT", "")]);
+    // Too many seconds to add to a point in time: no deadline, no panic.
+    assert_accepted(&[("DISKDB_AUTH_TIMEOUT", "18446744073709551615"), ("DISKDB_PASSWORD", "sesame")]);
+}
+
 #[test]
 fn an_invalid_transaction_limit_is_refused() {
     for value in ["0", "-1", "1k", "none"] {
         assert_refused("DISKDB_MAX_TRANSACTION_COMMANDS", value);
     }
+}
+
+#[test]
+fn invalid_key_listing_limits_are_refused() {
+    for name in ["DISKDB_SCAN_CURSORS", "DISKDB_KEYS_LIMIT"] {
+        for value in ["0", "-1", "1k", "many", "1.5", "99999999999999999999999"] {
+            assert_refused(name, value);
+        }
+    }
+    assert_accepted(&[("DISKDB_SCAN_CURSORS", "1"), ("DISKDB_KEYS_LIMIT", "1")]);
+    assert_accepted(&[("DISKDB_SCAN_CURSORS", " 100000 "), ("DISKDB_KEYS_LIMIT", "50000000")]);
+    assert_accepted(&[("DISKDB_SCAN_CURSORS", ""), ("DISKDB_KEYS_LIMIT", "")]);
 }
 
 #[test]

@@ -6,7 +6,7 @@ use crate::protocol::{Request, Response};
 use crate::resp;
 use crate::session::Session;
 use crate::shutdown::ShutdownSignal;
-use log::{error, info};
+use log::{error, info, warn};
 use std::sync::Arc;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -22,6 +22,12 @@ pub enum Connection {
 }
 
 impl Connection {
+    /// Serve the connection until it ends.
+    ///
+    /// On a server with a password the connection has
+    /// `limits.auth_timeout`, counted from this call, to authenticate. The
+    /// servers count from the moment the connection was accepted instead,
+    /// which includes a TLS handshake.
     pub async fn handle(
         self,
         executor: Arc<CommandExecutor>,
@@ -30,24 +36,43 @@ impl Connection {
         password: Option<Arc<Password>>,
         shutdown: ShutdownSignal,
     ) -> Result<()> {
+        let auth_deadline = limits.auth_deadline(password.is_some(), tokio::time::Instant::now());
+        self.handle_until(executor, addr, limits, password, shutdown, auth_deadline).await
+    }
+
+    /// [`Connection::handle`] with the time by which the connection must
+    /// have authenticated (see [`ConnectionLimits::auth_deadline`]).
+    pub(crate) async fn handle_until(
+        self,
+        executor: Arc<CommandExecutor>,
+        addr: String,
+        limits: ConnectionLimits,
+        password: Option<Arc<Password>>,
+        shutdown: ShutdownSignal,
+        auth_deadline: Option<tokio::time::Instant>,
+    ) -> Result<()> {
         info!("New connection from: {}", addr);
         let auth = ConnectionAuth::new(password);
 
-        match self {
+        let end = match self {
             Connection::Plain(stream) => {
                 let (reader, writer) = stream.into_split();
-                Self::serve(reader, writer, &executor, limits, auth, shutdown).await;
+                Self::serve_with(reader, writer, &executor, limits, auth, shutdown, CloseOrder::ShutdownFirst, auth_deadline)
+                    .await
             }
             Connection::Tls(stream) => {
                 let (reader, writer) = tokio::io::split(stream);
-                Self::serve_with(reader, writer, &executor, limits, auth, shutdown, CloseOrder::DiscardFirst).await;
+                Self::serve_with(reader, writer, &executor, limits, auth, shutdown, CloseOrder::DiscardFirst, auth_deadline)
+                    .await
             }
             #[cfg(unix)]
             Connection::Unix(stream) => {
                 let (reader, writer) = stream.into_split();
-                Self::serve(reader, writer, &executor, limits, auth, shutdown).await;
+                Self::serve_with(reader, writer, &executor, limits, auth, shutdown, CloseOrder::ShutdownFirst, auth_deadline)
+                    .await
             }
-        }
+        };
+        end.log(&addr, &limits);
 
         info!("Connection closed: {}", addr);
         Ok(())
@@ -69,6 +94,11 @@ impl Connection {
     /// Executing a command and writing its reply are never interrupted by it,
     /// so a command that has started is always answered before the
     /// connection closes.
+    ///
+    /// A line that belongs to an HTTP request ([`is_http_line`]) ends the
+    /// connection at once: it is not answered, and nothing that arrived
+    /// with it or after it is executed.
+    #[cfg(test)]
     async fn serve<R, W>(
         reader: R,
         writer: W,
@@ -76,15 +106,18 @@ impl Connection {
         limits: ConnectionLimits,
         auth: ConnectionAuth,
         shutdown: ShutdownSignal,
-    ) where
+    ) -> ServeEnd
+    where
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
     {
-        Self::serve_with(reader, writer, executor, limits, auth, shutdown, CloseOrder::ShutdownFirst).await
+        Self::serve_with(reader, writer, executor, limits, auth, shutdown, CloseOrder::ShutdownFirst, None).await
     }
 
     /// [`Connection::serve`] for a stream that is closed in `close_order`
-    /// after an error reply (see [`close_after_error`]).
+    /// after an error reply (see [`close_after_error`]), and that is closed
+    /// at `auth_deadline` if it has not authenticated by then.
+    #[allow(clippy::too_many_arguments)]
     async fn serve_with<R, W>(
         reader: R,
         mut writer: W,
@@ -93,7 +126,9 @@ impl Connection {
         auth: ConnectionAuth,
         mut shutdown: ShutdownSignal,
         close_order: CloseOrder,
-    ) where
+        auth_deadline: Option<tokio::time::Instant>,
+    ) -> ServeEnd
+    where
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
     {
@@ -113,6 +148,12 @@ impl Connection {
                 _ = shutdown.triggered() => {
                     info!("Closing connection for shutdown");
                     break;
+                }
+                // Looked at before every request, so a peer that keeps
+                // sending requests that are refused is closed on time too.
+                _ = auth_deadline_passed(auth_deadline, authenticated) => {
+                    executor.metrics().auth_timed_out();
+                    return ServeEnd::AuthTimeout;
                 }
                 read = async {
                     let read = requests.read(&mut reader, &limits, authenticated);
@@ -140,6 +181,15 @@ impl Connection {
                     let _ = writer.write_all(line_too_long(limit).to_string().as_bytes()).await;
                     close_after_error(&mut reader, &mut writer, close_order).await;
                     break;
+                }
+                Ok(Incoming::Line) if is_http_line(requests.line()) => {
+                    // Not answered: a reply would be an HTTP response as
+                    // far as the sender is concerned. Whatever else has
+                    // arrived (the other headers, the body) is discarded
+                    // unread.
+                    executor.metrics().http_request_rejected();
+                    close_after_error(&mut reader, &mut writer, close_order).await;
+                    return ServeEnd::Http;
                 }
                 Ok(Incoming::Line) => match parse_line(requests.line()) {
                     Some(request) => {
@@ -193,7 +243,90 @@ impl Connection {
                 break;
             }
         }
+        ServeEnd::Closed
     }
+}
+
+/// Why a serve loop stopped serving its connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ServeEnd {
+    /// The peer left, the server is shutting down, the connection was idle
+    /// for too long, or it was closed after an error or `QUIT`.
+    Closed,
+    /// The connection had not authenticated by its deadline.
+    AuthTimeout,
+    /// The peer sent an HTTP request.
+    Http,
+}
+
+impl ServeEnd {
+    /// Say in the log why the connection of `addr` was closed, when the
+    /// reason is one an operator wants to see.
+    pub(crate) fn log(&self, addr: &str, limits: &ConnectionLimits) {
+        match self {
+            ServeEnd::Closed => {}
+            ServeEnd::AuthTimeout => info!(
+                "Closing {}: not authenticated within {:?} of connecting (DISKDB_AUTH_TIMEOUT)",
+                addr,
+                limits.auth_timeout.unwrap_or_default()
+            ),
+            ServeEnd::Http => warn!(
+                "Closing {}: it sent an HTTP request. This port speaks the DiskDB and Redis protocols, not HTTP; a \
+                 web page that makes a browser send requests here may be trying to run commands (a cross-protocol \
+                 attack). Nothing of the request was executed",
+                addr
+            ),
+        }
+    }
+}
+
+/// Completes when a connection that has not authenticated reaches its
+/// deadline; never for an authenticated one or without a deadline.
+pub(crate) async fn auth_deadline_passed(deadline: Option<tokio::time::Instant>, authenticated: bool) {
+    match deadline {
+        Some(deadline) if !authenticated => tokio::time::sleep_until(deadline).await,
+        _ => std::future::pending().await,
+    }
+}
+
+/// True if a line of the line protocol is part of an HTTP request: the
+/// request line of `POST`, `PUT`, `DELETE`, `PATCH`, `OPTIONS`, `HEAD`,
+/// `CONNECT` or `TRACE`, the request line of `GET` (`GET /path HTTP/1.1`),
+/// or a `Host:` header.
+///
+/// A web page can make a browser send an HTTP request to any address the
+/// browser can reach, the loopback interface included, and the body of a
+/// `POST` is the page's to choose. Read as the line protocol, each header
+/// would be an unknown command and each line of the body a command that is
+/// run. So a connection that sends such a line is closed, as Redis does for
+/// `POST` and `Host:`.
+///
+/// None of this can be a DiskDB command. No command has one of those
+/// method names or starts with `Host:`, and the names are compared as a
+/// whole first word, so `DEL`, `HEADERS`, `PUTX` and the like are not
+/// touched. `GET` is a command, with exactly one argument: a line whose
+/// third and last word begins with `HTTP/` was never a valid `GET`. RESP
+/// requests are not lines and never get here, so a key or value may hold
+/// any of these words.
+pub(crate) fn is_http_line(line: &[u8]) -> bool {
+    let mut words = line.split(|byte| byte.is_ascii_whitespace()).filter(|word| !word.is_empty());
+    let Some(first) = words.next() else {
+        return false;
+    };
+    const METHODS: [&[u8]; 8] = [b"POST", b"PUT", b"DELETE", b"PATCH", b"OPTIONS", b"HEAD", b"CONNECT", b"TRACE"];
+    if METHODS.iter().any(|method| first.eq_ignore_ascii_case(method)) {
+        return true;
+    }
+    // `Host:example` and `Host: example` are both valid headers.
+    if first.len() >= 5 && first[..5].eq_ignore_ascii_case(b"host:") {
+        return true;
+    }
+    if first.eq_ignore_ascii_case(b"GET") {
+        let (target, version, more) = (words.next(), words.next(), words.next());
+        return matches!((target, version, more), (Some(_), Some(version), None)
+            if version.len() >= 5 && version[..5].eq_ignore_ascii_case(b"http/"));
+    }
+    false
 }
 
 /// The read half of a connection, able to take input in while a reply is
@@ -1008,7 +1141,7 @@ mod tests {
         let (_trigger, signal) = shutdown::channel();
         timeout(
             DEADLINE,
-            Connection::serve_with(reader, writer, &executor, ConnectionLimits::default(), password_auth(), signal, order),
+            Connection::serve_with(reader, writer, &executor, ConnectionLimits::default(), password_auth(), signal, order, None),
         )
         .await
         .expect("the connection did not close");
@@ -1031,6 +1164,137 @@ mod tests {
         assert!(events.iter().filter(|event| **event == "read").count() >= 3, "{:?}", events);
         assert_eq!(events[events.len() - 2..], ["eof", "shutdown"], "{:?}", events);
         assert_eq!(events.iter().filter(|event| **event == "shutdown").count(), 1, "{:?}", events);
+    }
+
+    #[test]
+    fn http_lines_are_recognised_and_commands_are_not() {
+        for line in [
+            &b"POST / HTTP/1.1\r\n"[..],
+            b"post /\n",
+            b"POST\n",
+            b"  PUT /x HTTP/1.1\n",
+            b"DELETE /x HTTP/1.1\n",
+            b"PATCH /x HTTP/1.1\n",
+            b"OPTIONS * HTTP/1.1\n",
+            b"HEAD / HTTP/1.0\n",
+            b"CONNECT example.com:443 HTTP/1.1\n",
+            b"TRACE / HTTP/1.1\n",
+            b"Host: 127.0.0.1:6380\r\n",
+            b"host:localhost\n",
+            b"HOST: x\n",
+            b"GET / HTTP/1.1\r\n",
+            b"get /a/b?c=d http/1.0\n",
+            b"GET\t/\tHTTP/2\n",
+        ] {
+            assert!(is_http_line(line), "{:?}", String::from_utf8_lossy(line));
+        }
+        for line in [
+            &b"GET key\n"[..],
+            b"GET /path\n",
+            b"GET HTTP/1.1\n",
+            b"GET a b\n",
+            b"GET / HTTP/1.1 extra\n",
+            b"GET / HTTPS\n",
+            b"GETEX / HTTP/1.1\n",
+            b"SET key POST\n",
+            b"SET Host: value\n",
+            b"DEL a\n",
+            b"POSTS\n",
+            b"PUTX a\n",
+            b"HEADER\n",
+            b"Hostname: x\n",
+            b"Hos\n",
+            b"ECHO Host: x\n",
+            b"\r\n",
+            b"",
+            b"User-Agent: curl/8.7.1\r\n",
+        ] {
+            assert!(!is_http_line(line), "{:?}", String::from_utf8_lossy(line));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_http_request_is_not_answered_and_its_body_is_not_run() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage: Arc<dyn Storage> = Arc::new(RocksDBStorage::new(dir.path()).unwrap());
+        let executor = CommandExecutor::new(storage.clone());
+        for auth in [ConnectionAuth::open(), password_auth()] {
+            let (_trigger, signal) = shutdown::channel();
+            let input: &[u8] = b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 28\r\n\r\nSET victim pwned\nBACKUP web\n";
+            let mut output = Vec::new();
+            let end = timeout(DEADLINE, Connection::serve(input, &mut output, &executor, ConnectionLimits::default(), auth, signal))
+                .await
+                .expect("the connection did not close");
+            assert_eq!(end, ServeEnd::Http);
+            assert!(output.is_empty(), "{:?}", String::from_utf8_lossy(&output));
+            assert!(storage.get("victim").await.unwrap().is_none());
+        }
+        assert_eq!(executor.metrics().rejected_http_requests(), 2);
+    }
+
+    /// The deadline is a point in time: requests that are refused do not
+    /// move it, and an authenticated connection has none.
+    #[tokio::test]
+    async fn an_unauthenticated_connection_is_closed_at_its_deadline() {
+        const LIMIT: Duration = Duration::from_millis(600);
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage: Arc<dyn Storage> = Arc::new(RocksDBStorage::new(dir.path()).unwrap());
+        let executor = Arc::new(CommandExecutor::new(storage));
+        let started = tokio::time::Instant::now();
+        let deadline = started + LIMIT;
+
+        // One connection keeps sending a command that is refused, the
+        // other authenticates and goes quiet.
+        let mut tasks = Vec::new();
+        let mut clients = Vec::new();
+        for _ in 0..2 {
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            let (reader, writer) = tokio::io::split(server);
+            let (trigger, signal) = shutdown::channel();
+            let executor = executor.clone();
+            tasks.push(tokio::spawn(async move {
+                let _trigger = trigger;
+                Connection::serve_with(
+                    reader,
+                    writer,
+                    &executor,
+                    ConnectionLimits::default(),
+                    password_auth(),
+                    signal,
+                    CloseOrder::ShutdownFirst,
+                    Some(deadline),
+                )
+                .await
+            }));
+            clients.push(client);
+        }
+        let mut authenticated = clients.pop().unwrap();
+        let mut refused = clients.pop().unwrap();
+        authenticated.write_all(b"AUTH pw\n").await.unwrap();
+        let mut reply = [0u8; 3];
+        tokio::io::AsyncReadExt::read_exact(&mut authenticated, &mut reply).await.unwrap();
+        assert_eq!(&reply, b"OK\n");
+
+        let closed = tasks.remove(0);
+        while !closed.is_finished() {
+            assert!(started.elapsed() < DEADLINE, "refused commands kept the connection open");
+            // The server stops reading once it has closed.
+            let _ = refused.write_all(b"GET key\n").await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(closed.await.unwrap(), ServeEnd::AuthTimeout);
+        assert!(started.elapsed() >= LIMIT, "closed before the deadline");
+        assert_eq!(executor.metrics().auth_timeouts(), 1);
+
+        // Past the deadline the authenticated one is still served.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!tasks[0].is_finished());
+        authenticated.write_all(b"PING\n").await.unwrap();
+        let mut reply = [0u8; 5];
+        tokio::io::AsyncReadExt::read_exact(&mut authenticated, &mut reply).await.unwrap();
+        assert_eq!(&reply, b"PONG\n");
+        drop(authenticated);
+        assert_eq!(tasks.remove(0).await.unwrap(), ServeEnd::Closed);
     }
 
     #[tokio::test]

@@ -336,7 +336,7 @@ impl Database {
     /// many members a call returns. See [`crate::scan`] for what a walk
     /// guarantees while the set changes.
     pub async fn sscan(&self, key: &str, cursor: &str, count: Option<usize>) -> Result<(String, Vec<String>)> {
-        scan_page(self.execute(Request::SScan { key: key.to_string(), cursor: cursor.to_string(), count }).await?)
+        scan_page(self.execute(Request::SScan { key: key.to_string(), cursor: cursor.to_string(), count, pattern: None }).await?)
     }
 
     // Hashes
@@ -369,7 +369,7 @@ impl Database {
     /// as `(field, value)` pairs. Cursors and `count` as for
     /// [`Database::sscan`].
     pub async fn hscan(&self, key: &str, cursor: &str, count: Option<usize>) -> Result<(String, Vec<(String, String)>)> {
-        let request = Request::HScan { key: key.to_string(), cursor: cursor.to_string(), count };
+        let request = Request::HScan { key: key.to_string(), cursor: cursor.to_string(), count, pattern: None };
         let (next, flat) = scan_page(self.execute(request).await?)?;
         let mut items = flat.into_iter();
         let mut pairs = Vec::with_capacity(items.len() / 2);
@@ -414,7 +414,7 @@ impl Database {
     /// order (not score order), as `(member, score)` pairs. Cursors and
     /// `count` as for [`Database::sscan`].
     pub async fn zscan(&self, key: &str, cursor: &str, count: Option<usize>) -> Result<(String, Vec<(String, f64)>)> {
-        let request = Request::ZScan { key: key.to_string(), cursor: cursor.to_string(), count };
+        let request = Request::ZScan { key: key.to_string(), cursor: cursor.to_string(), count, pattern: None };
         let (next, flat) = scan_page(self.execute(request).await?)?;
         let mut items = flat.into_iter();
         let mut pairs = Vec::with_capacity(items.len() / 2);

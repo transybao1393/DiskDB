@@ -1,6 +1,7 @@
 use crate::clock::{Clock, SystemClock};
 use crate::data_types::{parse_stream_range, DataType, XAddId, NOT_A_FLOAT, WRONGTYPE};
 use crate::error::{DiskDBError, Result};
+use crate::keyscan::{self, CursorTable, KeyWalk};
 use crate::metrics::Metrics;
 use crate::protocol::{expiry_needs_format2, GetExpiry, Request, Response, SetCondition, SetExpiry, TTL_NO_KEY};
 use crate::scan;
@@ -55,6 +56,11 @@ pub struct CommandExecutor {
     world: RwLock<()>,
     /// Which connection watches which key.
     watches: Arc<transaction::WatchRegistry>,
+    /// The cursors of the `SCAN` walks in progress. They belong to this
+    /// executor: a cursor it issued means nothing to another.
+    cursors: CursorTable,
+    /// The most keys `KEYS` returns.
+    keys_limit: AtomicUsize,
 }
 
 /// Where the walk over the keys that removes expired ones has got to.
@@ -130,7 +136,74 @@ impl CommandExecutor {
             sweep: Mutex::new(SweepState::default()),
             sweeper_running: std::sync::atomic::AtomicBool::new(false),
             world: RwLock::new(()),
+            cursors: CursorTable::default(),
+            keys_limit: AtomicUsize::new(keyscan::DEFAULT_KEYS_LIMIT),
         }
+    }
+
+    /// The cursors of the `SCAN` walks in progress on this executor.
+    pub fn scan_cursors(&self) -> &CursorTable {
+        &self.cursors
+    }
+
+    /// The most keys `KEYS` returns; a pattern that matches more is
+    /// refused.
+    pub fn keys_limit(&self) -> usize {
+        self.keys_limit.load(Ordering::Relaxed)
+    }
+
+    /// Change [`CommandExecutor::keys_limit`] (at least one).
+    pub fn set_keys_limit(&self, limit: usize) {
+        self.keys_limit.store(limit.max(1), Ordering::Relaxed);
+    }
+
+    /// `SCAN`: look at the next `count` keys of the walk `cursor` names.
+    ///
+    /// Like `DBSIZE` it reads through one iterator, off the async worker
+    /// threads, and holds neither the world lock nor a key lock: it waits
+    /// for no transaction and keeps none waiting, and `COUNT` bounds what
+    /// one call reads.
+    async fn scan_keys(
+        &self,
+        cursor: u64,
+        pattern: Option<String>,
+        count: Option<usize>,
+        key_type: Option<keyscan::KeyType>,
+    ) -> Result<Response> {
+        let after = match cursor {
+            0 => None,
+            cursor => match self.cursors.resume(cursor) {
+                Some(key) => Some(key),
+                None => return Ok(Response::Error(keyscan::UNKNOWN_CURSOR.to_string())),
+            },
+        };
+        let walk = KeyWalk::scan(
+            after,
+            pattern.as_deref(),
+            key_type,
+            count.unwrap_or(keyscan::DEFAULT_COUNT),
+            self.clock.now_ms(),
+        );
+        // On an error the cursor is as it was: the call can be made again.
+        let page = self.storage.key_page(walk).await?;
+        Ok(keyscan::reply(self.cursors.advance(cursor, page.next), page.keys))
+    }
+
+    /// `KEYS`: every key that matches `pattern`, in ascending order. One
+    /// walk over the keys that can match, as of one moment, off the async
+    /// worker threads and without a lock, like `DBSIZE`.
+    async fn keys_matching(&self, pattern: String) -> Result<Response> {
+        let limit = self.keys_limit();
+        let page = self.storage.key_page(KeyWalk::keys(&pattern, limit, self.clock.now_ms())).await?;
+        if page.over_limit {
+            return Ok(Response::Error(format!(
+                "ERR KEYS would return more than {} keys (DISKDB_KEYS_LIMIT) or more than {} bytes of key names: walk \
+                 the keys with SCAN, which returns them a part at a time",
+                limit,
+                keyscan::KEYS_MAX_REPLY_BYTES
+            )));
+        }
+        Ok(Response::Array(page.keys.into_iter().map(|key| Response::String(Some(key))).collect()))
     }
 
     /// The clock this executor takes the time from.
@@ -277,8 +350,11 @@ impl CommandExecutor {
             | Request::ZRem { key, .. }
             | Request::JsonSet { key, .. }
             | Request::JsonDel { key, .. }
-            | Request::XAdd { key, .. } => vec![key.as_str()],
-            Request::Del { keys } => keys.iter().map(String::as_str).collect(),
+            | Request::XAdd { key, .. }
+            | Request::LTrim { key, .. }
+            | Request::HIncrBy { key, .. }
+            | Request::ZIncrBy { key, .. } => vec![key.as_str()],
+            Request::Del { keys } | Request::Unlink { keys } => keys.iter().map(String::as_str).collect(),
             Request::MSet { pairs } => pairs.iter().map(|(key, _)| key.as_str()).collect(),
             _ => Vec::new(),
         }
@@ -297,6 +373,9 @@ impl CommandExecutor {
     ///   `1..=10000` ([`crate::scan::arguments`]).
     /// - `DEL`: a key named more than once is kept once, so it is deleted
     ///   and counted once.
+    /// - `UNLINK` becomes the `DEL` of the same keys: no engine sees one.
+    /// - `XREVRANGE`: its bounds, as for `XRANGE`.
+    /// - `ZINCRBY`: the increment is not NaN.
     ///
     /// Returns the request to run, or the error reply.
     fn checked(mut request: Request) -> std::result::Result<Request, Response> {
@@ -324,9 +403,22 @@ impl CommandExecutor {
                 scan::arguments(cursor, *count)
                     .map_err(|message| Response::Error(DiskDBError::Protocol(message.to_string()).to_string()))?;
             }
+            Request::XRevRange { start, end, .. } | Request::XRevRangeEntries { start, end, .. } => {
+                parse_stream_range(start, end).map_err(Response::Error)?;
+            }
+            Request::ZIncrBy { delta, .. } => {
+                if delta.is_nan() {
+                    return Err(Response::Error(NOT_A_FLOAT.to_string()));
+                }
+            }
             Request::Del { keys } => {
                 let mut seen = std::collections::HashSet::new();
                 keys.retain(|key| seen.insert(key.clone()));
+            }
+            Request::Unlink { keys } => {
+                let mut seen = std::collections::HashSet::new();
+                keys.retain(|key| seen.insert(key.clone()));
+                return Ok(Request::Del { keys: std::mem::take(keys) });
             }
             _ => {}
         }
@@ -373,6 +465,10 @@ impl CommandExecutor {
                 let keys = self.storage.key_count(self.clock.now_ms()).await?;
                 return Ok(Response::Integer(i64::try_from(keys).unwrap_or(i64::MAX)));
             }
+            Request::Scan { cursor, pattern, count, key_type } => {
+                return self.scan_keys(cursor, pattern, count, key_type).await;
+            }
+            Request::Keys { pattern } => return self.keys_matching(pattern).await,
             Request::Multi | Request::Exec | Request::Discard | Request::Watch { .. } | Request::Unwatch => {
                 return Ok(Self::transaction_command_outside_a_connection());
             }
@@ -760,9 +856,15 @@ impl CommandExecutor {
             }
             
             // Cursor commands
-            Request::HScan { key, cursor, count } => self.scan_format1(&key, &cursor, count, "hash").await,
-            Request::SScan { key, cursor, count } => self.scan_format1(&key, &cursor, count, "set").await,
-            Request::ZScan { key, cursor, count } => self.scan_format1(&key, &cursor, count, "zset").await,
+            Request::HScan { key, cursor, count, pattern } => {
+                self.scan_format1(&key, &cursor, count, pattern.as_deref(), "hash").await
+            }
+            Request::SScan { key, cursor, count, pattern } => {
+                self.scan_format1(&key, &cursor, count, pattern.as_deref(), "set").await
+            }
+            Request::ZScan { key, cursor, count, pattern } => {
+                self.scan_format1(&key, &cursor, count, pattern.as_deref(), "zset").await
+            }
 
             // JSON operations
             Request::JsonSet { key, path, value } => {
@@ -814,9 +916,149 @@ impl CommandExecutor {
                     Err(e) => Ok(Response::Error(e)),
                 }
             }
-            Request::XRange { key, start, end, count } => self.xrange_format1(&key, &start, &end, count, false).await,
+            Request::XRange { key, start, end, count } => {
+                self.xrange_format1(&key, &start, &end, count, false, false).await
+            }
             Request::XRangeEntries { key, start, end, count } => {
-                self.xrange_format1(&key, &start, &end, count, true).await
+                self.xrange_format1(&key, &start, &end, count, true, false).await
+            }
+            Request::XRevRange { key, end, start, count } => {
+                self.xrange_format1(&key, &start, &end, count, false, true).await
+            }
+            Request::XRevRangeEntries { key, end, start, count } => {
+                self.xrange_format1(&key, &start, &end, count, true, true).await
+            }
+
+            // The commands added for Redis compatibility.
+            Request::GetRange { key, start, end } => match self.storage.get(&key).await? {
+                Some(DataType::String(value)) => {
+                    Ok(match std::str::from_utf8(crate::protocol::byte_range(value.as_bytes(), start, end)) {
+                        Ok(part) => Response::String(Some(part.to_string())),
+                        Err(_) => Response::Error(crate::protocol::RANGE_SPLITS_A_CHARACTER.to_string()),
+                    })
+                }
+                Some(_) => Ok(Response::Error(WRONGTYPE.to_string())),
+                None => Ok(Response::String(Some(String::new()))),
+            },
+            Request::LIndex { key, index } => match self.storage.get(&key).await? {
+                Some(DataType::List(mut list)) => {
+                    Ok(match crate::protocol::list_position(index, list.len() as u64) {
+                        Some(at) => Response::String(Some(list.swap_remove(at as usize))),
+                        None => Response::Null,
+                    })
+                }
+                Some(_) => Ok(Response::Error(WRONGTYPE.to_string())),
+                None => Ok(Response::Null),
+            },
+            Request::LTrim { key, start, stop } => match self.storage.get(&key).await? {
+                Some(DataType::List(mut list)) => {
+                    let range = crate::data_types::resolve_range(start, stop, list.len());
+                    if range.len() != list.len() {
+                        if range.is_empty() {
+                            self.storage.delete(&key).await?;
+                        } else {
+                            list.truncate(range.end);
+                            list.drain(..range.start);
+                            self.storage.set(&key, DataType::List(list)).await?;
+                        }
+                    }
+                    Ok(Response::Ok)
+                }
+                Some(_) => Ok(Response::Error(WRONGTYPE.to_string())),
+                None => Ok(Response::Ok),
+            },
+            Request::HIncrBy { key, field, delta } => {
+                let mut data = self.storage.get_or_create_hash(&key).await?;
+                let Some(hash) = data.as_hash_mut() else {
+                    return Ok(Response::Error(WRONGTYPE.to_string()));
+                };
+                let current = match hash.get(&field) {
+                    Some(value) => match crate::protocol::parse_integer(value) {
+                        Some(current) => current,
+                        None => return Ok(Response::Error(crate::protocol::HASH_VALUE_NOT_AN_INTEGER.to_string())),
+                    },
+                    None => 0,
+                };
+                let Some(value) = current.checked_add(delta) else {
+                    return Ok(Response::Error(crate::protocol::INCREMENT_OVERFLOW.to_string()));
+                };
+                hash.insert(field, value.to_string());
+                self.storage.set(&key, data).await?;
+                Ok(Response::Integer(value))
+            }
+            request @ (Request::HKeys { .. } | Request::HVals { .. }) => {
+                let (key, values) = match request {
+                    Request::HKeys { key } => (key, false),
+                    Request::HVals { key } => (key, true),
+                    _ => unreachable!("only these two are matched"),
+                };
+                match self.storage.get(&key).await? {
+                    Some(DataType::Hash(hash)) => {
+                        // In field order, as format 2 keeps them.
+                        let mut pairs: Vec<(String, String)> = hash.into_iter().collect();
+                        pairs.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+                        Ok(Response::Array(
+                            pairs
+                                .into_iter()
+                                .map(|(field, value)| Response::String(Some(if values { value } else { field })))
+                                .collect(),
+                        ))
+                    }
+                    Some(_) => Ok(Response::Error(WRONGTYPE.to_string())),
+                    None => Ok(Response::Array(vec![])),
+                }
+            }
+            Request::ZIncrBy { key, delta, member } => {
+                let mut data = self.storage.get_or_create_sorted_set(&key).await?;
+                let Some(zset) = data.as_sorted_set_mut() else {
+                    return Ok(Response::Error(WRONGTYPE.to_string()));
+                };
+                let score = zset.get(&member).copied().unwrap_or(0.0) + delta;
+                if score.is_nan() {
+                    return Ok(Response::Error(crate::protocol::SCORE_IS_NAN.to_string()));
+                }
+                // `-0` is `0`, as for `ZADD`.
+                let score = if score == 0.0 { 0.0 } else { score };
+                zset.insert(member, score);
+                self.storage.set(&key, data).await?;
+                Ok(Response::String(Some(score.to_string())))
+            }
+            Request::ZRevRange { key, start, stop, with_scores } => {
+                let range = crate::protocol::ScoreRange::ALL;
+                self.zset_format1(&key, |sorted| {
+                    // Position `i` from the top is position `-i - 1` from
+                    // the bottom, which is `!i`.
+                    let window = &sorted[crate::data_types::resolve_range(!stop, !start, sorted.len())];
+                    Self::zset_reply(window.iter().rev().copied(), with_scores)
+                }, range).await
+            }
+            Request::ZRangeByScore { key, range, with_scores, limit, rev } => {
+                self.zset_format1(&key, |sorted| {
+                    let Some((offset, count)) = crate::protocol::RangeLimit::window(limit) else {
+                        return Response::Array(Vec::new());
+                    };
+                    if rev {
+                        Self::zset_reply(sorted.iter().rev().skip(offset).take(count).copied(), with_scores)
+                    } else {
+                        Self::zset_reply(sorted.iter().skip(offset).take(count).copied(), with_scores)
+                    }
+                }, range).await
+            }
+            Request::ZCount { key, range } => {
+                self.zset_format1(&key, |sorted| Response::Integer(sorted.len() as i64), range).await
+            }
+            Request::ZRank { key, member } => {
+                self.zset_format1(&key, |sorted| {
+                    match sorted.iter().position(|(stored, _)| stored.as_str() == member) {
+                        Some(rank) => Response::Integer(rank as i64),
+                        None => Response::Null,
+                    }
+                }, crate::protocol::ScoreRange::ALL).await
+            }
+            // `checked` turns it into a `DEL` before any command runs.
+            Request::Unlink { keys } => {
+                let deleted = self.storage.delete_multiple(&keys).await?;
+                Ok(Response::Integer(deleted as i64))
             }
             Request::XLen { key } => {
                 match self.storage.get(&key).await? {
@@ -890,9 +1132,14 @@ impl CommandExecutor {
                 _ => Ok(Response::Array(vec![])),
             },
             // Answered in `execute_counted`, before a request gets here.
-            Request::Info | Request::InfoSection { .. } | Request::DbSize | Request::Slowlog { .. } => Err(
-                DiskDBError::Database("INFO, DBSIZE and SLOWLOG are answered before the storage format is looked at".to_string()),
-            ),
+            Request::Info
+            | Request::InfoSection { .. }
+            | Request::DbSize
+            | Request::Slowlog { .. }
+            | Request::Scan { .. }
+            | Request::Keys { .. } => Err(DiskDBError::Database(
+                "INFO, DBSIZE, SLOWLOG, SCAN and KEYS are answered before the storage format is looked at".to_string(),
+            )),
             Request::Multi | Request::Exec | Request::Discard | Request::Watch { .. } | Request::Unwatch => {
                 Ok(Self::transaction_command_outside_a_connection())
             }
@@ -941,8 +1188,17 @@ impl CommandExecutor {
         end: &str,
         count: Option<usize>,
         nested: bool,
+        rev: bool,
     ) -> Result<Response> {
         let entries = match self.storage.get(key).await? {
+            Some(data) if rev => match data.xrange(start, end, None) {
+                Ok(mut entries) => {
+                    entries.reverse();
+                    entries.truncate(count.unwrap_or(usize::MAX));
+                    entries
+                }
+                Err(e) => return Ok(Response::Error(e)),
+            },
             Some(data) => match data.xrange(start, end, count) {
                 Ok(entries) => entries,
                 Err(e) => return Ok(Response::Error(e)),
@@ -967,6 +1223,40 @@ impl CommandExecutor {
         Ok(Response::Array(result))
     }
     
+    /// A read of the sorted set at `key` on a format-1 database: `reply`
+    /// is given the members whose score is in `range`, in the order of
+    /// `ZRANGE` (by score, then by member), and none for a missing key.
+    async fn zset_format1(
+        &self,
+        key: &str,
+        reply: impl FnOnce(&[(&String, f64)]) -> Response,
+        range: crate::protocol::ScoreRange,
+    ) -> Result<Response> {
+        match self.storage.get(key).await? {
+            Some(DataType::SortedSet(zset)) => {
+                let mut sorted: Vec<(&String, f64)> =
+                    zset.iter().map(|(member, score)| (member, *score)).filter(|(_, score)| range.contains(*score)).collect();
+                sorted.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+                Ok(reply(&sorted))
+            }
+            Some(_) => Ok(Response::Error(WRONGTYPE.to_string())),
+            None => Ok(reply(&[])),
+        }
+    }
+
+    /// Members, each followed by its score if asked for, as `ZRANGE`
+    /// replies with them.
+    fn zset_reply<'a>(members: impl Iterator<Item = (&'a String, f64)>, with_scores: bool) -> Response {
+        let mut reply = Vec::new();
+        for (member, score) in members {
+            reply.push(Response::String(Some(member.clone())));
+            if with_scores {
+                reply.push(Response::String(Some(score.to_string())));
+            }
+        }
+        Response::Array(reply)
+    }
+
     /// `HSCAN`, `SSCAN` or `ZSCAN` on a format-1 database.
     ///
     /// Format 1 stores a collection as one value, and a hash or set in no
@@ -974,8 +1264,16 @@ impl CommandExecutor {
     /// out the `COUNT` elements that follow the cursor in field or member
     /// order: O(n) per call whatever `COUNT` is, and O(n² / COUNT) for a
     /// full walk. The cursor and the elements of each call are those of
-    /// [`crate::scan`], the same as in format 2.
-    async fn scan_format1(&self, key: &str, cursor: &str, count: Option<usize>, wanted: &str) -> Result<Response> {
+    /// [`crate::scan`], the same as in format 2: `pattern` filters what a
+    /// call returns, not what it walks over.
+    async fn scan_format1(
+        &self,
+        key: &str,
+        cursor: &str,
+        count: Option<usize>,
+        pattern: Option<&str>,
+        wanted: &str,
+    ) -> Result<Response> {
         let (position, count) = scan::arguments(cursor, count).map_err(|message| DiskDBError::Protocol(message.to_string()))?;
         /// What follows a field or member in the reply.
         enum Second {
@@ -1020,6 +1318,9 @@ impl CommandExecutor {
         let (page, next) = scan::page(&elements, |element| element.0.as_bytes(), &scan::Position::Start, count);
         let mut reply = Vec::with_capacity(page.len() * 2);
         for (member, second) in page {
+            if !scan::wanted(pattern, member.as_bytes()) {
+                continue;
+            }
             reply.push(Response::String(Some(member.clone())));
             match second {
                 Second::Nothing => {}

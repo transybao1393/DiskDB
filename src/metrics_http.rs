@@ -45,6 +45,8 @@ impl Observation {
     pub(crate) fn start(config: &Config, executor: &Arc<CommandExecutor>, listeners: &mut Listeners) -> Observation {
         let metrics = executor.metrics();
         metrics.set_slowlog_threshold(Duration::from_millis(config.slowlog_ms));
+        executor.scan_cursors().set_capacity(config.scan_cursors);
+        executor.set_keys_limit(config.keys_limit);
         metrics.set_server_info(ServerInfo {
             tcp_addr: listeners.tcp_addr(),
             unix_socket: listeners.unix_path().map(|path| path.to_path_buf()),

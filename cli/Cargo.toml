@@ -1,0 +1,33 @@
+[package]
+name = "diskdb-cli"
+version = "3.0.0"
+edition = "2021"
+rust-version = "1.87"
+license = "MIT"
+description = "Terminal client for DiskDB: one-shot commands, an interactive prompt and monitoring helpers"
+repository = "https://github.com/transybao1393/DiskDB"
+readme = "README.md"
+
+# Independent of the server crate in the parent directory: its own lock file
+# and target directory, and no RocksDB build.
+[workspace]
+
+[lib]
+name = "diskdb_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "diskdb-cli"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+rustyline = "15"
+native-tls = "0.2"
+serde_json = "1"
+rpassword = "7"
+libc = "0.2"
+
+[profile.release]
+opt-level = 2
+strip = true

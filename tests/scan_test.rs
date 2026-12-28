@@ -6,7 +6,10 @@
 //! - a walk returns what one read of the collection returns, for every
 //!   size, `COUNT` and encoding, and every call has `COUNT` elements;
 //! - the replies of the three engines are identical, cursor included;
-//! - the reply's shape, the argument errors and the refusal of `MATCH`;
+//! - the reply's shape, the argument errors and the refusal of the options
+//!   the commands do not have;
+//! - `MATCH`: a walk with a pattern returns the elements of the walk
+//!   without it that match, with the same cursors;
 //! - what a cursor means after the collection changed, was deleted,
 //!   recreated, or when it is used on another key;
 //! - a walk beside a task that adds and removes other elements;
@@ -194,9 +197,9 @@ impl Kind {
     fn scan(self, key: &str, cursor: &str, count: Option<usize>) -> Request {
         let (key, cursor) = (key.to_string(), cursor.to_string());
         match self {
-            Kind::Hash => Request::HScan { key, cursor, count },
-            Kind::Set => Request::SScan { key, cursor, count },
-            Kind::Zset => Request::ZScan { key, cursor, count },
+            Kind::Hash => Request::HScan { key, cursor, count, pattern: None },
+            Kind::Set => Request::SScan { key, cursor, count, pattern: None },
+            Kind::Zset => Request::ZScan { key, cursor, count, pattern: None },
         }
     }
 
@@ -526,33 +529,44 @@ async fn bad_arguments_are_refused_before_the_key_is_looked_at() {
                     assert!(!matches!(&reply, Response::Error(message) if message.contains("Invalid")), "{:?}", reply);
                 }
 
-                // MATCH is refused by name, and so is everything else that
-                // is not COUNT: nothing is silently ignored.
-                let no_match = error(&format!(
-                    "Protocol error: {} does not support the MATCH option (filtering by pattern is not implemented); only COUNT is supported",
-                    command
-                ));
+                // MATCH is taken in any case and in any place, and needs a
+                // pattern.
                 for line in [
                     format!("{} {} 0 MATCH *", command, key),
                     format!("{} {} 0 match user:*", command, key),
                     format!("{} {} 0 MATCH * COUNT 10", command, key),
                     format!("{} {} 0 COUNT 10 MATCH *", command, key),
-                    format!("{} {} 0 MATCH", command, key),
+                    format!("{} {} 0 MATCH a MATCH b", command, key),
+                    format!("{} {} 0 MATCH COUNT", command, key),
                 ] {
-                    assert_eq!(db.line(&line).await, no_match, "{}: {:?}", what, line);
+                    let reply = db.line(&line).await;
+                    assert!(!matches!(&reply, Response::Error(message) if message.starts_with("Protocol")), "{}: {:?}: {:?}", what, line, reply);
                 }
-                for option in ["NOVALUES", "NOSCORES", "TYPE", "5", "COUNTS"] {
+                assert_eq!(
+                    db.line(&format!("{} {} 0 MATCH", command, key)).await,
+                    error(&format!("Protocol error: {} MATCH requires a pattern", command)),
+                    "{}",
+                    what
+                );
+                // The cursor and the count are checked with a pattern too.
+                assert_eq!(db.line(&format!("{} {} x MATCH *", command, key)).await, error(INVALID_CURSOR), "{}", what);
+                assert_eq!(db.line(&format!("{} {} 0 MATCH * COUNT 0", command, key)).await, error(INVALID_COUNT), "{}", what);
+                // Everything that is neither MATCH nor COUNT is refused by
+                // name: nothing is silently ignored.
+                for option in ["NOVALUES", "NOSCORES", "TYPE", "5", "COUNTS", "MATCHES"] {
                     let line = format!("{} {} 0 {}", command, key, option);
                     let expected = error(&format!(
-                        "Protocol error: {} does not support the {} option; only COUNT is supported",
+                        "Protocol error: {} does not support the {} option; only MATCH and COUNT are supported",
                         command, option
                     ));
                     assert_eq!(db.line(&line).await, expected, "{}: {:?}", what, line);
                 }
             }
             for line in [command.to_string(), format!("{} h", command)] {
-                let expected =
-                    error(&format!("Protocol error: {} requires a key, a cursor and an optional COUNT n", command));
+                let expected = error(&format!(
+                    "Protocol error: {} requires a key, a cursor and optionally MATCH pattern and COUNT n",
+                    command
+                ));
                 assert_eq!(db.line(&line).await, expected, "{}: {:?}", what, line);
             }
         }
@@ -573,12 +587,90 @@ async fn bad_arguments_are_refused_before_the_key_is_looked_at() {
     }
 }
 
+/// A walk with `MATCH` goes over the same elements with the same cursors
+/// as the walk without, and returns those of them that match: `COUNT`
+/// bounds what a call looks at, not what it returns.
+#[tokio::test]
+async fn a_pattern_filters_the_elements_of_each_call() {
+    let mut names = members(400);
+    names.extend(["a*", "a?c", "[x]", "back\\slash", "sp ace"].map(String::from));
+    let patterns =
+        ["*", "m*", "*7", "*1*", "m00000?", "m0000[0-4]?", "[^m]*", "a\\*", "a?c", "\\[x\\]", "", "nothing*", "*\\\\*", "日*", "??"];
+    for setup in SETUPS {
+        let db = Db::new(setup);
+        for kind in KINDS {
+            let key = format!("{:?}", kind);
+            fill(&db, kind, &key, &names).await;
+            for count in [1, 7, 100, 10_000] {
+                // The walk without a pattern, call by call.
+                let mut plain: Vec<(String, String, Vec<String>)> = Vec::new();
+                let mut cursor = "0".to_string();
+                loop {
+                    let (next, items) = parts(&db.run(kind.scan(&key, &cursor, Some(count))).await);
+                    plain.push((cursor.clone(), next.clone(), items));
+                    if next == "0" {
+                        break;
+                    }
+                    cursor = next;
+                }
+                for pattern in patterns {
+                    let mut returned = 0;
+                    for (cursor, next, items) in &plain {
+                        let request = match kind {
+                            Kind::Hash => Request::HScan {
+                                key: key.clone(),
+                                cursor: cursor.clone(),
+                                count: Some(count),
+                                pattern: Some(pattern.to_string()),
+                            },
+                            Kind::Set => Request::SScan {
+                                key: key.clone(),
+                                cursor: cursor.clone(),
+                                count: Some(count),
+                                pattern: Some(pattern.to_string()),
+                            },
+                            Kind::Zset => Request::ZScan {
+                                key: key.clone(),
+                                cursor: cursor.clone(),
+                                count: Some(count),
+                                pattern: Some(pattern.to_string()),
+                            },
+                        };
+                        let (matched_next, matched) = parts(&db.run(request).await);
+                        let expected: Vec<String> = items
+                            .chunks(kind.width())
+                            .filter(|element| diskdb::glob::matches(pattern.as_bytes(), element[0].as_bytes()))
+                            .flatten()
+                            .cloned()
+                            .collect();
+                        assert_eq!(
+                            (&matched_next, &matched),
+                            (next, &expected),
+                            "{}: {:?} MATCH {:?} COUNT {} at {}",
+                            setup.name,
+                            kind,
+                            pattern,
+                            count,
+                            cursor
+                        );
+                        returned += matched.len() / kind.width();
+                    }
+                    let wanted = names.iter().filter(|name| diskdb::glob::matches(pattern.as_bytes(), name.as_bytes())).count();
+                    assert_eq!(returned, wanted, "{}: {:?} MATCH {:?} COUNT {}", setup.name, kind, pattern, count);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn requests_print_as_the_command_that_makes_them() {
     for (line, shown) in [
         ("HSCAN h 0", "HSCAN h 0"),
         ("sscan s 354 count 7", "SSCAN s 354 COUNT 7"),
         ("ZSCAN z 0 COUNT 1 COUNT 10000", "ZSCAN z 0 COUNT 10000"),
+        ("hscan h 0 match user:*", "HSCAN h 0 MATCH user:*"),
+        ("SSCAN s 354 count 7 match [a-c]?", "SSCAN s 354 MATCH [a-c]? COUNT 7"),
     ] {
         let request = Request::parse(line).unwrap();
         assert_eq!(request.to_string(), shown);
@@ -587,7 +679,7 @@ fn requests_print_as_the_command_that_makes_them() {
         assert_eq!(Request::parse_rust(line).unwrap().to_string(), shown);
     }
     let from_resp = Request::from_resp_args(vec![b"hscan".to_vec(), b"a key".to_vec(), b"0".to_vec(), b"COUNT".to_vec(), b"5".to_vec()]).unwrap();
-    assert!(matches!(&from_resp, Request::HScan { key, cursor, count: Some(5) } if key == "a key" && cursor == "0"), "{:?}", from_resp);
+    assert!(matches!(&from_resp, Request::HScan { key, cursor, count: Some(5), .. } if key == "a key" && cursor == "0"), "{:?}", from_resp);
 }
 
 /// With the C parser compiled in, a line goes to it first; it has no entry
@@ -605,7 +697,8 @@ fn the_c_parser_path_parses_the_cursor_commands() {
         assert_eq!(parse_request_fast(line).unwrap().to_string(), shown);
         assert_eq!(Request::parse(line).unwrap().to_string(), shown);
     }
-    for line in ["HSCAN h 0 MATCH *", "SSCAN s x", "ZSCAN z 0 COUNT 0", "HSCAN h"] {
+    assert_eq!(parse_request_fast("HSCAN h 0 MATCH a* COUNT 3").unwrap().to_string(), "HSCAN h 0 MATCH a* COUNT 3");
+    for line in ["HSCAN h 0 MATCH", "HSCAN h 0 NOVALUES", "SSCAN s x", "ZSCAN z 0 COUNT 0", "HSCAN h"] {
         assert_eq!(
             parse_request_fast(line).unwrap_err().to_string(),
             Request::parse_rust(line).unwrap_err().to_string(),
@@ -1070,9 +1163,12 @@ async fn the_reply_on_the_wire_in_both_protocols() {
             (vec!["SSCAN", "h", "0"], "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"),
             (vec!["SSCAN", "s", "x"], "-ERR Protocol error: Invalid cursor\r\n"),
             (vec!["SSCAN", "s", "0", "COUNT", "0"], "-ERR Protocol error: Invalid count\r\n"),
+            (vec!["HSCAN", "h", "0", "MATCH", "a*"], "*2\r\n$1\r\n0\r\n*2\r\n$1\r\na\r\n$1\r\n1\r\n"),
+            (vec!["HSCAN", "h", "0", "MATCH", "b", "COUNT", "1"], "*2\r\n$3\r\n353\r\n*0\r\n"),
+            (vec!["SSCAN", "s", "0", "COUNT", "5", "MATCH", "[^x]"], "*2\r\n$1\r\n0\r\n*1\r\n$1\r\ny\r\n"),
             (
-                vec!["HSCAN", "h", "0", "MATCH", "a*"],
-                "-ERR Protocol error: HSCAN does not support the MATCH option (filtering by pattern is not implemented); only COUNT is supported\r\n",
+                vec!["HSCAN", "h", "0", "NOVALUES"],
+                "-ERR Protocol error: HSCAN does not support the NOVALUES option; only MATCH and COUNT are supported\r\n",
             ),
         ] {
             assert_eq!(exchange(&mut resp, &ask(&args), &ping, b"+PONG\r\n").await, reply, "format {}: {:?}", format, args);
@@ -1089,9 +1185,12 @@ async fn the_reply_on_the_wire_in_both_protocols() {
             ("SSCAN s 377", "0\n(empty array)\n"),
             ("SSCAN h 0", "ERROR: WRONGTYPE Operation against a key holding the wrong kind of value\n"),
             ("SSCAN s x", "ERROR: Protocol error: Invalid cursor\n"),
+            ("ZSCAN z 0 MATCH *", "0\nm\n1.5\n"),
+            ("HSCAN h 0 MATCH b", "0\nb\n2\n"),
+            ("HSCAN h 0 MATCH nothing*", "0\n(empty array)\n"),
             (
-                "ZSCAN z 0 MATCH *",
-                "ERROR: Protocol error: ZSCAN does not support the MATCH option (filtering by pattern is not implemented); only COUNT is supported\n",
+                "ZSCAN z 0 NOSCORES",
+                "ERROR: Protocol error: ZSCAN does not support the NOSCORES option; only MATCH and COUNT are supported\n",
             ),
         ] {
             let request = format!("{}\n", line);

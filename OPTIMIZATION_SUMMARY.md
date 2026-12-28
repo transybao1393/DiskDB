@@ -42,14 +42,13 @@ Successfully implemented all planned performance optimization phases for DiskDB,
 
 ### Implementation
 - **Files**: `src/network/`, `src/optimized_server.rs`, `src/client/`
-- **Architecture**: Buffer pooling, TCP optimizations, optional io_uring
+- **Architecture**: Buffer pooling, TCP optimizations
 - **Features**: Connection pooling, pipeline support, vectored I/O
 
 ### Results
 - **Reduced allocations** with buffer pool
 - **Lower latency** with TCP_NODELAY and optimized settings
 - **Higher throughput** with request pipelining
-- **Linux bonus**: io_uring support for zero-copy I/O
 
 ### Key Innovations
 1. **Buffer Pool System**
@@ -68,11 +67,6 @@ Successfully implemented all planned performance optimization phases for DiskDB,
    - Read/write timeouts
    - Vectored I/O for batch responses
    - Connection pooling for clients
-
-4. **io_uring (Linux)**
-   - Zero-copy network I/O
-   - Reduced system calls
-   - Better CPU cache utilization
 
 ## Combined Performance Impact
 
@@ -105,7 +99,7 @@ server.start().await?;
 
 ```rust
 // Create optimized client
-let client = OptimizedClient::connect("127.0.0.1:6379").await?;
+let client = OptimizedClient::connect("127.0.0.1:6380").await?;
 
 // Use pipelining
 client.set("key1", "value1").await?;
@@ -121,7 +115,7 @@ println!("Active connections: {}", stats.active_connections);
 
 ```bash
 # Enable all optimizations
-cargo build --release --features "c_parser memory_pool io_uring"
+cargo build --release --features "c_parser memory_pool"
 
 # Run benchmarks
 cargo bench --features "c_parser memory_pool"
@@ -134,7 +128,6 @@ cargo bench --features "c_parser memory_pool"
 | C Parser | ✅ | ✅ | ✅ |
 | Memory Pool | ✅ | ✅ | ✅ |
 | TCP Optimizations | ✅ | ✅ | ✅ |
-| io_uring | ✅ | ❌ | ❌ |
 | TCP_QUICKACK | ✅ | ❌ | ❌ |
 
 ## Security Considerations

@@ -1,0 +1,97 @@
+# The command table behind `help` and tab completion in diskdb-cli.
+# Source: the Commands, Key expiry, Transactions and Observability sections of the
+# DiskDB README. One command per line, five tab-separated columns:
+#   group <TAB> NAME <TAB> arguments <TAB> summary <TAB> words offered by tab completion
+# The last column may be empty. Lines that start with # are ignored.
+string	SET	key value [NX | XX] [GET] [EX seconds | PX milliseconds | EXAT unix-seconds | PXAT unix-milliseconds | KEEPTTL]	Set a string value, optionally only if the key is absent (NX) or present (XX), with a time to live	NX XX GET EX PX EXAT PXAT KEEPTTL
+string	SETNX	key value	Set a string only if the key does not exist; replies 1 if set, 0 if not	
+string	SETEX	key seconds value	Set a string that expires after a number of seconds	
+string	PSETEX	key milliseconds value	Set a string that expires after a number of milliseconds	
+string	GET	key	Get the string value of a key, or nil	
+string	GETEX	key [EX seconds | PX milliseconds | EXAT unix-seconds | PXAT unix-milliseconds | PERSIST]	Get a string and set or remove its expiry time	EX PX EXAT PXAT PERSIST
+string	GETDEL	key	Get a string and delete the key	
+string	MSET	key value [key value ...]	Set several keys in one atomic write	
+string	MGET	key [key ...]	Get the values of several keys; nil for a missing key or another type	
+string	STRLEN	key	Length of a string in bytes; 0 for a missing key	
+string	INCR	key	Add 1 to the integer stored at key	
+string	DECR	key	Subtract 1 from the integer stored at key	
+string	INCRBY	key increment	Add an integer to the integer stored at key	
+string	DECRBY	key decrement	Subtract an integer from the integer stored at key	
+string	APPEND	key value	Append to a string; replies with the new length	
+list	LPUSH	key element [element ...]	Push elements onto the head of a list	
+list	RPUSH	key element [element ...]	Push elements onto the tail of a list	
+list	LPOP	key [count]	Remove and return the first element, or up to count elements	
+list	RPOP	key [count]	Remove and return the last element, or up to count elements	
+list	LRANGE	key start stop	Elements of a list from index start to stop (0 -1 is the whole list)	
+list	LLEN	key	Length of a list	
+list	LINDEX	key index	Element of a list at an index (0 is the first, -1 the last), or nil	
+list	LTRIM	key start stop	Keep only the elements from index start to stop; a list left empty is deleted	
+set	SADD	key member [member ...]	Add members to a set; replies with how many are new	
+set	SREM	key member [member ...]	Remove members from a set	
+set	SISMEMBER	key member	1 if member is in the set, 0 if not	
+set	SMEMBERS	key	All members of a set	
+set	SCARD	key	Number of members of a set	
+set	SSCAN	key cursor [MATCH pattern] [COUNT count]	Read a set a part at a time; start with cursor 0, done when the reply's cursor is 0	MATCH COUNT
+hash	HSET	key field value [field value ...]	Set fields of a hash; replies with how many are new	
+hash	HGET	key field	Value of one hash field, or nil	
+hash	HMGET	key field [field ...]	Values of several hash fields, nil for each missing one	
+hash	HDEL	key field [field ...]	Remove fields from a hash	
+hash	HGETALL	key	All fields and values of a hash, alternating	
+hash	HLEN	key	Number of fields of a hash	
+hash	HEXISTS	key field	1 if the hash has the field, 0 if not	
+hash	HINCRBY	key field increment	Add an integer to the integer in a hash field (0 if missing); replies with the new value	
+hash	HKEYS	key	All fields of a hash, in ascending order	
+hash	HVALS	key	All values of a hash, in the order of HKEYS	
+hash	HSCAN	key cursor [MATCH pattern] [COUNT count]	Read a hash a part at a time (fields and values alternating); start with cursor 0	MATCH COUNT
+zset	ZADD	key score member [score member ...]	Add members with scores to a sorted set, or update their scores	
+zset	ZREM	key member [member ...]	Remove members from a sorted set	
+zset	ZRANGE	key start stop [WITHSCORES]	Members of a sorted set by rank, lowest score first	WITHSCORES
+zset	ZSCORE	key member	Score of a member, or nil	
+zset	ZCARD	key	Number of members of a sorted set	
+zset	ZINCRBY	key increment member	Add to the score of a member (0 if missing); replies with the new score	
+zset	ZREVRANGE	key start stop [WITHSCORES]	Members of a sorted set by rank, highest score first	WITHSCORES
+zset	ZRANGEBYSCORE	key min max [WITHSCORES] [LIMIT offset count]	Members with a score from min to max, lowest first; (n excludes n, -inf and +inf are open ends	WITHSCORES LIMIT -inf +inf
+zset	ZREVRANGEBYSCORE	key max min [WITHSCORES] [LIMIT offset count]	Members with a score from max down to min, highest first	WITHSCORES LIMIT +inf -inf
+zset	ZCOUNT	key min max	Number of members with a score from min to max	-inf +inf
+zset	ZRANK	key member	Rank of a member counted from the lowest score (0 is the first), or nil	
+zset	ZSCAN	key cursor [MATCH pattern] [COUNT count]	Read a sorted set a part at a time (members and scores alternating, in member order)	MATCH COUNT
+json	JSON.SET	key path json	Store a JSON document; only the root path ($ or .) works	
+json	JSON.GET	key path	Get a JSON document; the path is required and must be $ or .	
+json	JSON.DEL	key path	Delete a JSON document; the path is required and must be $ or .	
+stream	XADD	key <* | ms-* | ms-seq> field value [field value ...]	Append an entry to a stream; * lets the server choose the ID. No MAXLEN	*
+stream	XRANGE	key start end [COUNT count]	Entries with IDs from start to end, inclusive; - and + are the lowest and greatest ID	COUNT - +
+stream	XREVRANGE	key end start [COUNT count]	Entries with IDs from end down to start, greatest first; + - COUNT 1 is the last entry	COUNT + -
+stream	XLEN	key	Number of entries in a stream	
+keys	TYPE	key	Type of the value at key: string, list, set, hash, zset, stream, json or none	
+keys	DEL	key [key ...]	Delete keys; replies with how many existed	
+keys	UNLINK	key [key ...]	Delete keys; the same as DEL	
+keys	EXISTS	key [key ...]	How many of the named keys exist (a key named twice counts twice)	
+keys	DBSIZE		Exact number of keys; walks every key, so its cost grows with the database	
+keys	SCAN	cursor [MATCH pattern] [COUNT count] [TYPE type]	List the keys a part at a time, in key order; start with cursor 0, done when the reply's cursor is 0. COUNT is how many keys a call looks at	MATCH COUNT TYPE
+keys	KEYS	pattern	Every key that matches a glob pattern, in key order, in one reply; refused above DISKDB_KEYS_LIMIT matches. Prefer SCAN in programs	
+expiry	EXPIRE	key seconds [NX | XX | GT | LT]	Set a key's time to live in seconds; 0 or less deletes it	NX XX GT LT
+expiry	PEXPIRE	key milliseconds [NX | XX | GT | LT]	Set a key's time to live in milliseconds	NX XX GT LT
+expiry	EXPIREAT	key unix-seconds [NX | XX | GT | LT]	Set the Unix time, in seconds, at which a key expires	NX XX GT LT
+expiry	PEXPIREAT	key unix-milliseconds [NX | XX | GT | LT]	Set the Unix time, in milliseconds, at which a key expires	NX XX GT LT
+expiry	TTL	key	Seconds until a key expires; -1 if it has no expiry time, -2 if it does not exist	
+expiry	PTTL	key	Milliseconds until a key expires; -1 without expiry time, -2 if missing	
+expiry	EXPIRETIME	key	Unix time in seconds at which a key expires; -1 without expiry time, -2 if missing	
+expiry	PEXPIRETIME	key	Unix time in milliseconds at which a key expires; -1 or -2 as for TTL	
+expiry	PERSIST	key	Remove a key's expiry time; replies 1 if there was one	
+transaction	MULTI		Start a transaction: the commands that follow are queued until EXEC	
+transaction	EXEC		Run all queued commands atomically; a nil reply means a watched key was written	
+transaction	DISCARD		Drop the queued commands and leave the transaction	
+transaction	WATCH	key [key ...]	Make the next EXEC run nothing if any of these keys is written before it	
+transaction	UNWATCH		Forget all watched keys	
+server	PING	[message]	Check the connection; replies PONG, or the message	
+server	ECHO	message	Reply with the message	
+server	INFO	[section]	Server information: server, clients, memory, persistence, stats, expiry, transactions, commandstats, storage	server clients memory persistence stats expiry transactions commandstats storage keyspace all
+server	SLOWLOG	GET [count] | LEN | RESET	Read or clear the log of slow commands	GET LEN RESET
+server	BACKUP	[name]	Write a consistent snapshot of the database to the backup directory; replies with its path	
+server	FLUSHDB		Recognised but always an error: to wipe a database, stop the server and delete its directory	
+connection	AUTH	[default] password	Authenticate the connection (the line is not saved in the history)	default
+connection	HELLO	[2 [AUTH default password]]	Handshake: replies with the server name, version and protocol (RESP2 only)	AUTH
+connection	SELECT	index	Select a database; only 0 exists	
+connection	CLIENT	SETNAME name | GETNAME | ID | SETINFO attr value	Accepted for Redis clients; nothing is stored	SETNAME GETNAME ID SETINFO
+connection	COMMAND	[DOCS | COUNT]	Accepted for Redis clients; replies with an empty array, or 0	DOCS COUNT
+connection	QUIT		Close the connection	

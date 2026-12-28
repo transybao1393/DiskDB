@@ -13,7 +13,9 @@
 //! one batch: after a crash all of them are there or none is.
 //!
 //! The price is that an `EXEC` stalls every other command for as long as
-//! it runs. Nothing waits for the network inside it.
+//! it runs. Nothing waits for the network inside it. How long each `EXEC`
+//! held the lock is counted ([`Metrics::exec_lock_held`]), and a hold at
+//! least as long as the slow-log threshold is logged as a warning.
 //!
 //! # `WATCH`
 //!
@@ -288,6 +290,9 @@ impl CommandExecutor {
         // From here to the end nothing else runs on this executor. The
         // watch is dropped, and so forgotten, before the lock is released.
         let _world = self.world.write().await;
+        // Declared after the lock, so dropped just before it is released
+        // on every way out of here: it reports how long the lock was held.
+        let mut hold = LockHold { metrics: &self.metrics, since: Instant::now(), commands: 0 };
         let now = self.clock.now_ms();
         if let Some(watch) = watch {
             if watch.is_dirty() {
@@ -318,6 +323,10 @@ impl CommandExecutor {
                 // transaction has done so far, and is not a quick thing to
                 // do while every client waits.
                 Request::Backup { .. } => Response::Error(NOT_IN_A_TRANSACTION.to_string()),
+                // A walk over the keys reads the database, which does not
+                // hold what the transaction has done so far, and `KEYS`
+                // is not a quick thing to do while every client waits.
+                Request::Scan { .. } | Request::Keys { .. } => Response::Error(NOT_IN_A_TRANSACTION.to_string()),
                 // As in Redis: queued like any command, and without effect,
                 // since `EXEC` forgets the watched keys anyway.
                 Request::Unwatch => Response::Ok,
@@ -352,10 +361,26 @@ impl CommandExecutor {
             let failed = matches!(reply, Response::Error(_));
             self.metrics.record(command, started.elapsed(), failed, summary.as_ref());
             replies.push(reply);
+            hold.commands += 1;
         }
         transaction.commit().await?;
         self.watches.touch(&written);
         Ok(TransactionOutcome::Executed(replies))
+    }
+}
+
+/// Times how long an `EXEC` holds the world lock exclusively, and reports
+/// it when dropped.
+struct LockHold<'a> {
+    metrics: &'a Metrics,
+    since: Instant,
+    /// Commands run so far.
+    commands: usize,
+}
+
+impl Drop for LockHold<'_> {
+    fn drop(&mut self) {
+        self.metrics.exec_lock_held(self.since.elapsed(), self.commands);
     }
 }
 

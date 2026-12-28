@@ -56,6 +56,140 @@ pub fn parse_score(text: &str) -> std::result::Result<Option<f64>, DiskDBError> 
 /// non-negative integer, as Redis words it.
 pub const POP_COUNT_OUT_OF_RANGE: &str = "ERR value is out of range, must be positive";
 
+/// One end of a score range, as `ZRANGEBYSCORE` and `ZCOUNT` take it: a
+/// number, `-inf` or `+inf`, exclusive when written with a leading `(`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScoreBound {
+    pub value: f64,
+    /// True if a score equal to `value` is outside the range.
+    pub exclusive: bool,
+}
+
+impl ScoreBound {
+    /// A bound that includes its value.
+    pub fn inclusive(value: f64) -> ScoreBound {
+        ScoreBound { value, exclusive: false }
+    }
+
+    /// A bound that excludes its value.
+    pub fn exclusive(value: f64) -> ScoreBound {
+        ScoreBound { value, exclusive: true }
+    }
+
+    /// Read a bound as a client writes it. `None` for text that is not
+    /// one; NaN is not a bound.
+    pub fn parse(text: &str) -> Option<ScoreBound> {
+        let (number, exclusive) = match text.strip_prefix('(') {
+            Some(number) => (number, true),
+            None => (text, false),
+        };
+        match parse_score(number) {
+            Ok(Some(value)) => Some(ScoreBound { value, exclusive }),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for ScoreBound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.exclusive {
+            f.write_str("(")?;
+        }
+        write!(f, "{}", self.value)
+    }
+}
+
+/// The scores between two bounds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScoreRange {
+    pub min: ScoreBound,
+    pub max: ScoreBound,
+}
+
+impl ScoreRange {
+    /// Every score.
+    pub const ALL: ScoreRange = ScoreRange {
+        min: ScoreBound { value: f64::NEG_INFINITY, exclusive: false },
+        max: ScoreBound { value: f64::INFINITY, exclusive: false },
+    };
+
+    /// True if the range starts after `score`: the score is too low.
+    pub fn starts_after(&self, score: f64) -> bool {
+        score < self.min.value || (self.min.exclusive && score == self.min.value)
+    }
+
+    /// True if the range ends before `score`: the score is too high.
+    pub fn ends_before(&self, score: f64) -> bool {
+        score > self.max.value || (self.max.exclusive && score == self.max.value)
+    }
+
+    /// True if `score` is in the range. NaN is in none.
+    pub fn contains(&self, score: f64) -> bool {
+        !score.is_nan() && !self.starts_after(score) && !self.ends_before(score)
+    }
+}
+
+/// The `LIMIT offset count` of a range by score, applied to what the range
+/// selects. As in Redis: a negative count is no limit, and a negative
+/// offset selects nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RangeLimit {
+    pub offset: i64,
+    pub count: i64,
+}
+
+impl RangeLimit {
+    /// How many selected elements to step over and how many to return
+    /// after them; `None` if nothing is to be returned.
+    pub fn window(limit: Option<RangeLimit>) -> Option<(usize, usize)> {
+        match limit {
+            None => Some((0, usize::MAX)),
+            Some(limit) if limit.offset < 0 || limit.count == 0 => None,
+            Some(limit) => Some((
+                usize::try_from(limit.offset).unwrap_or(usize::MAX),
+                usize::try_from(limit.count).unwrap_or(usize::MAX),
+            )),
+        }
+    }
+}
+
+/// Error text for a bound of a score range that is not a number.
+pub const NOT_A_SCORE_BOUND: &str = "ERR min or max is not a float";
+/// Error text of `HINCRBY` on a field whose value is not an integer.
+pub const HASH_VALUE_NOT_AN_INTEGER: &str = "ERR hash value is not an integer";
+/// Error text of `HINCRBY` when the sum does not fit in 64 bits.
+pub const INCREMENT_OVERFLOW: &str = "ERR increment or decrement would overflow";
+/// Error text of `ZINCRBY` when the sum is not a number (`inf` plus `-inf`).
+pub const SCORE_IS_NAN: &str = "ERR resulting score is not a number (NaN)";
+/// Error text of `GETRANGE` when the bytes asked for are not text. Redis
+/// returns the bytes; a DiskDB reply is text.
+pub const RANGE_SPLITS_A_CHARACTER: &str =
+    "ERR the range begins or ends inside a multi-byte UTF-8 character: DiskDB replies with text, not arbitrary bytes";
+
+/// The bytes `start..=end` of `value` as `GETRANGE` counts them: from 0,
+/// negative numbers from the end, both ends clamped to the string.
+pub fn byte_range(value: &[u8], start: i64, end: i64) -> &[u8] {
+    let len = value.len() as i64;
+    if len == 0 || (start < 0 && end < 0 && start > end) {
+        return &[];
+    }
+    let start = if start < 0 { (len + start).max(0) } else { start };
+    let end = if end < 0 { (len + end).max(0) } else { end.min(len - 1) };
+    if start > end {
+        return &[];
+    }
+    &value[start as usize..=end as usize]
+}
+
+/// The position from the head of the item `LINDEX` means by `index` in a
+/// list of `len` items: from 0, negative numbers from the tail. `None`
+/// outside the list.
+pub fn list_position(index: i64, len: u64) -> Option<u64> {
+    let len = i64::try_from(len).unwrap_or(i64::MAX);
+    let position = if index < 0 { len.checked_add(index)? } else { index };
+    (0..len).contains(&position).then_some(position as u64)
+}
+
 /// The condition of a `SET` with `NX` or `XX`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetCondition {
@@ -356,6 +490,9 @@ pub enum Request {
     IncrBy { key: String, delta: i64 },
     DecrBy { key: String, delta: i64 },
     Append { key: String, value: String },
+    /// `GETRANGE key start end`: the bytes `start..=end` of the string,
+    /// negative numbers counting from its end; empty for a missing key.
+    GetRange { key: String, start: i64, end: i64 },
     
     // List operations
     LPush { key: String, values: Vec<String> },
@@ -369,6 +506,12 @@ pub enum Request {
     RPop { key: String, count: Option<usize> },
     LRange { key: String, start: i64, stop: i64 },
     LLen { key: String },
+    /// `LINDEX key index`: the item at `index`, from 0 at the head or from
+    /// -1 at the tail; nil outside the list.
+    LIndex { key: String, index: i64 },
+    /// `LTRIM key start stop`: keep only the items `start..=stop`. A list
+    /// that keeps none is deleted.
+    LTrim { key: String, start: i64, stop: i64 },
     
     // Set operations
     SAdd { key: String, members: Vec<String> },
@@ -378,7 +521,7 @@ pub enum Request {
     SCard { key: String },
     /// `SSCAN key cursor [COUNT n]`: the next members after the cursor, in
     /// ascending order. See [`crate::scan`].
-    SScan { key: String, cursor: String, count: Option<usize> },
+    SScan { key: String, cursor: String, count: Option<usize>, pattern: Option<String> },
     
     // Hash operations
     HSet { key: String, field: String, value: String },
@@ -394,9 +537,17 @@ pub enum Request {
     HDel { key: String, fields: Vec<String> },
     HGetAll { key: String },
     HExists { key: String, field: String },
-    /// `HSCAN key cursor [COUNT n]`: the next fields and values after the
-    /// cursor, in ascending field order. See [`crate::scan`].
-    HScan { key: String, cursor: String, count: Option<usize> },
+    /// `HINCRBY key field increment`: add to the integer in a field, which
+    /// counts as 0 if it does not exist. The reply is the new value.
+    HIncrBy { key: String, field: String, delta: i64 },
+    /// `HKEYS key`: every field, in ascending order.
+    HKeys { key: String },
+    /// `HVALS key`: every value, in the order of `HKEYS`.
+    HVals { key: String },
+    /// `HSCAN key cursor [MATCH pattern] [COUNT n]`: the next fields and
+    /// values after the cursor, in ascending field order; with a pattern,
+    /// those of them whose field matches. See [`crate::scan`].
+    HScan { key: String, cursor: String, count: Option<usize>, pattern: Option<String> },
     
     // Sorted Set operations
     ZAdd { key: String, members: Vec<(f64, String)> },
@@ -404,9 +555,25 @@ pub enum Request {
     ZRange { key: String, start: i64, stop: i64, with_scores: bool },
     ZScore { key: String, member: String },
     ZCard { key: String },
-    /// `ZSCAN key cursor [COUNT n]`: the next members and scores after the
-    /// cursor, in ascending member order. See [`crate::scan`].
-    ZScan { key: String, cursor: String, count: Option<usize> },
+    /// `ZINCRBY key increment member`: add to the score of a member, which
+    /// counts as 0 if it is not one. The reply is the new score.
+    ZIncrBy { key: String, delta: f64, member: String },
+    /// `ZREVRANGE key start stop [WITHSCORES]`, and `ZRANGE` with `REV`:
+    /// `ZRANGE` counted from the highest score.
+    ZRevRange { key: String, start: i64, stop: i64, with_scores: bool },
+    /// `ZRANGEBYSCORE key min max [WITHSCORES] [LIMIT offset count]`, and
+    /// with `rev` `ZREVRANGEBYSCORE key max min ...`: the members whose
+    /// score is in `range`, in ascending order, or with `rev` descending.
+    ZRangeByScore { key: String, range: ScoreRange, with_scores: bool, limit: Option<RangeLimit>, rev: bool },
+    /// `ZCOUNT key min max`: the number of members whose score is in `range`.
+    ZCount { key: String, range: ScoreRange },
+    /// `ZRANK key member`: the position of the member in `ZRANGE`, from 0;
+    /// nil if it is not a member.
+    ZRank { key: String, member: String },
+    /// `ZSCAN key cursor [MATCH pattern] [COUNT n]`: the next members and
+    /// scores after the cursor, in ascending member order; with a pattern,
+    /// those of them whose member matches. See [`crate::scan`].
+    ZScan { key: String, cursor: String, count: Option<usize>, pattern: Option<String> },
     
     // JSON operations
     JsonSet { key: String, path: String, value: String },
@@ -424,6 +591,12 @@ pub enum Request {
     /// [`Request::from_resp_args`] produces this variant.
     XRangeEntries { key: String, start: String, end: String, count: Option<usize> },
     XLen { key: String },
+    /// `XREVRANGE key end start [COUNT n]`: `XRANGE` from the greatest ID
+    /// down, answered with one flat array.
+    XRevRange { key: String, end: String, start: String, count: Option<usize> },
+    /// `XREVRANGE` as a RESP client gets it: one `[id, [field, value,
+    /// ...]]` array per entry.
+    XRevRangeEntries { key: String, end: String, start: String, count: Option<usize> },
     
     // Key expiry
     /// `EXPIRE`, `PEXPIRE`, `EXPIREAT` or `PEXPIREAT key time [NX | XX |
@@ -440,6 +613,10 @@ pub enum Request {
     // Utility operations
     Type { key: String },
     Del { keys: Vec<String> },
+    /// `UNLINK key [key ...]`: `DEL` under Redis's other name for it. Here
+    /// the two do the same work at the same time: the executor runs an
+    /// `UNLINK` as the `DEL` of the same keys.
+    Unlink { keys: Vec<String> },
     Exists { keys: Vec<String> },
     Ping,
     Echo { message: String },
@@ -451,6 +628,12 @@ pub enum Request {
     InfoSection { section: String },
     /// `DBSIZE`: the exact number of keys. Walks every key.
     DbSize,
+    /// `SCAN cursor [MATCH pattern] [COUNT n] [TYPE type]`: the keys among
+    /// the next `count` after the cursor that match. See
+    /// [`crate::keyscan`].
+    Scan { cursor: u64, pattern: Option<String>, count: Option<usize>, key_type: Option<crate::keyscan::KeyType> },
+    /// `KEYS pattern`: every key that matches. Walks every key that can.
+    Keys { pattern: String },
     /// `SLOWLOG GET [count]`, `SLOWLOG LEN` or `SLOWLOG RESET`.
     Slowlog { action: SlowlogAction },
     Backup { name: Option<String> },
@@ -588,10 +771,14 @@ pub(crate) const COMMAND_NAMES: [&str; COMMAND_COUNT] = [
     "setex", "psetex", "getex", "getdel",
     "expire", "pexpire", "expireat", "pexpireat", "ttl", "pttl", "expiretime", "pexpiretime", "persist",
     "multi", "exec", "discard", "watch", "unwatch",
+    "scan", "keys",
+    "getrange", "lindex", "ltrim", "hincrby", "hkeys", "hvals",
+    "zincrby", "zrevrange", "zrangebyscore", "zrevrangebyscore", "zcount", "zrank",
+    "xrevrange", "unlink",
 ];
 
 /// The number of commands in [`COMMAND_NAMES`].
-pub(crate) const COMMAND_COUNT: usize = 77;
+pub(crate) const COMMAND_COUNT: usize = 93;
 
 /// The index of `exec` in [`COMMAND_NAMES`].
 pub(crate) const EXEC_COMMAND_ID: usize = 73;
@@ -709,6 +896,22 @@ impl Request {
             Request::Discard => 74,
             Request::Watch { .. } => 75,
             Request::Unwatch => 76,
+            Request::Scan { .. } => 77,
+            Request::Keys { .. } => 78,
+            Request::GetRange { .. } => 79,
+            Request::LIndex { .. } => 80,
+            Request::LTrim { .. } => 81,
+            Request::HIncrBy { .. } => 82,
+            Request::HKeys { .. } => 83,
+            Request::HVals { .. } => 84,
+            Request::ZIncrBy { .. } => 85,
+            Request::ZRevRange { .. } => 86,
+            Request::ZRangeByScore { rev: false, .. } => 87,
+            Request::ZRangeByScore { rev: true, .. } => 88,
+            Request::ZCount { .. } => 89,
+            Request::ZRank { .. } => 90,
+            Request::XRevRange { .. } | Request::XRevRangeEntries { .. } => 91,
+            Request::Unlink { .. } => 92,
         }
     }
 
@@ -909,16 +1112,18 @@ impl Request {
                 }
             }
             Request::ZCard { key } => put(sink, &["ZCARD", key]),
-            Request::HScan { key, cursor, count } => {
-                put(sink, &["HSCAN", key, cursor]);
-                counted(sink, count);
-            }
-            Request::SScan { key, cursor, count } => {
-                put(sink, &["SSCAN", key, cursor]);
-                counted(sink, count);
-            }
-            Request::ZScan { key, cursor, count } => {
-                put(sink, &["ZSCAN", key, cursor]);
+            Request::HScan { key, cursor, count, pattern }
+            | Request::SScan { key, cursor, count, pattern }
+            | Request::ZScan { key, cursor, count, pattern } => {
+                let name = match self {
+                    Request::HScan { .. } => "HSCAN",
+                    Request::SScan { .. } => "SSCAN",
+                    _ => "ZSCAN",
+                };
+                put(sink, &[name, key, cursor]);
+                if let Some(pattern) = pattern {
+                    put(sink, &["MATCH", pattern]);
+                }
                 counted(sink, count);
             }
             Request::JsonSet { key, path, value } => put(sink, &["JSON.SET", key, path, value]),
@@ -996,6 +1201,79 @@ impl Request {
                 all(sink, keys);
             }
             Request::Unwatch => sink.text("UNWATCH"),
+            Request::Scan { cursor, pattern, count, key_type } => {
+                sink.text("SCAN");
+                sink.display(cursor);
+                if let Some(pattern) = pattern {
+                    put(sink, &["MATCH", pattern]);
+                }
+                counted(sink, count);
+                if let Some(key_type) = key_type {
+                    put(sink, &["TYPE", key_type.name()]);
+                }
+            }
+            Request::Keys { pattern } => put(sink, &["KEYS", pattern]),
+            Request::GetRange { key, start, end } => {
+                put(sink, &["GETRANGE", key]);
+                sink.display(start);
+                sink.display(end);
+            }
+            Request::LIndex { key, index } => {
+                put(sink, &["LINDEX", key]);
+                sink.display(index);
+            }
+            Request::LTrim { key, start, stop } => {
+                put(sink, &["LTRIM", key]);
+                sink.display(start);
+                sink.display(stop);
+            }
+            Request::HIncrBy { key, field, delta } => {
+                put(sink, &["HINCRBY", key, field]);
+                sink.display(delta);
+            }
+            Request::HKeys { key } => put(sink, &["HKEYS", key]),
+            Request::HVals { key } => put(sink, &["HVALS", key]),
+            Request::ZIncrBy { key, delta, member } => {
+                put(sink, &["ZINCRBY", key]);
+                sink.display(delta);
+                sink.text(member);
+            }
+            Request::ZRevRange { key, start, stop, with_scores } => {
+                put(sink, &["ZREVRANGE", key]);
+                sink.display(start);
+                sink.display(stop);
+                if *with_scores {
+                    sink.text("WITHSCORES");
+                }
+            }
+            Request::ZRangeByScore { key, range, with_scores, limit, rev } => {
+                put(sink, &[if *rev { "ZREVRANGEBYSCORE" } else { "ZRANGEBYSCORE" }, key]);
+                let (first, second) = if *rev { (range.max, range.min) } else { (range.min, range.max) };
+                sink.display(&first);
+                sink.display(&second);
+                if *with_scores {
+                    sink.text("WITHSCORES");
+                }
+                if let Some(limit) = limit {
+                    sink.text("LIMIT");
+                    sink.display(&limit.offset);
+                    sink.display(&limit.count);
+                }
+            }
+            Request::ZCount { key, range } => {
+                put(sink, &["ZCOUNT", key]);
+                sink.display(&range.min);
+                sink.display(&range.max);
+            }
+            Request::ZRank { key, member } => put(sink, &["ZRANK", key, member]),
+            Request::XRevRange { key, end, start, count } | Request::XRevRangeEntries { key, end, start, count } => {
+                put(sink, &["XREVRANGE", key, end, start]);
+                counted(sink, count);
+            }
+            Request::Unlink { keys } => {
+                sink.text("UNLINK");
+                all(sink, keys);
+            }
         }
     }
 }
@@ -1007,12 +1285,18 @@ impl Request {
         {
             // The C parser does not know the connection set-up commands.
             let name = input.split_whitespace().next().unwrap_or("");
-            const RUST_ONLY: [&str; 23] = [
+            const RUST_ONLY: [&str; 39] = [
                 "QUIT", "HELLO", "SELECT", "CLIENT", "COMMAND", "SETEX", "PSETEX", "GETEX", "GETDEL", "EXPIRE",
                 "PEXPIRE", "EXPIREAT", "PEXPIREAT", "TTL", "PTTL", "EXPIRETIME", "PEXPIRETIME", "PERSIST",
-                "MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH",
+                "MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH", "SCAN", "KEYS",
+                "GETRANGE", "LINDEX", "LTRIM", "HINCRBY", "HKEYS", "HVALS", "ZINCRBY", "ZREVRANGE", "ZRANGEBYSCORE",
+                "ZREVRANGEBYSCORE", "ZCOUNT", "ZRANK", "XREVRANGE", "UNLINK",
             ];
-            if RUST_ONLY.iter().any(|known| name.eq_ignore_ascii_case(known)) {
+            // `ZRANGE ... REV` is the Rust parser's too: the C parser knows
+            // the `WITHSCORES` option only.
+            let reversed = name.eq_ignore_ascii_case("ZRANGE")
+                && input.split_whitespace().skip(4).any(|option| option.eq_ignore_ascii_case("REV"));
+            if reversed || RUST_ONLY.iter().any(|known| name.eq_ignore_ascii_case(known)) {
                 return Self::parse_rust(input);
             }
             return crate::ffi::parser::parse_request_fast(input);
@@ -1075,6 +1359,7 @@ impl Request {
         Ok(match request {
             // A RESP client gets the entries in Redis's nested shape.
             Request::XRange { key, start, end, count } => Request::XRangeEntries { key, start, end, count },
+            Request::XRevRange { key, end, start, count } => Request::XRevRangeEntries { key, end, start, count },
             other => other,
         })
     }
@@ -1509,24 +1794,164 @@ impl Request {
                 })
             }
             "ZRANGE" => {
-                if parts.len() < 4 || parts.len() > 5 {
-                    return Err(DiskDBError::Protocol("ZRANGE requires 3-4 arguments".to_string()));
+                if parts.len() < 4 || parts.len() > 6 {
+                    return Err(DiskDBError::Protocol("ZRANGE requires 3-5 arguments".to_string()));
                 }
                 let start = parse_integer(&parts[2])
                     .ok_or_else(|| DiskDBError::Protocol("Invalid start index".to_string()))?;
                 let stop = parse_integer(&parts[3])
                     .ok_or_else(|| DiskDBError::Protocol("Invalid stop index".to_string()))?;
+                let (mut with_scores, mut rev) = (false, false);
+                for option in &parts[4..] {
+                    if option.eq_ignore_ascii_case("WITHSCORES") {
+                        with_scores = true;
+                    } else if option.eq_ignore_ascii_case("REV") {
+                        rev = true;
+                    } else {
+                        return Err(DiskDBError::Protocol(
+                            "ZRANGE only accepts the WITHSCORES and REV options".to_string(),
+                        ));
+                    }
+                }
+                let key = take(&mut parts, 1);
+                Ok(if rev {
+                    Request::ZRevRange { key, start, stop, with_scores }
+                } else {
+                    Request::ZRange { key, start, stop, with_scores }
+                })
+            }
+            "ZREVRANGE" => {
+                if parts.len() < 4 || parts.len() > 5 {
+                    return Err(wrong_arity("zrevrange"));
+                }
+                let integer = |text: &String| {
+                    parse_integer(text).ok_or_else(|| DiskDBError::Command(NOT_AN_INTEGER_ARGUMENT.to_string()))
+                };
+                let (start, stop) = (integer(&parts[2])?, integer(&parts[3])?);
                 let with_scores = match parts.get(4) {
                     None => false,
-                    Some(opt) if opt.eq_ignore_ascii_case("WITHSCORES") => true,
-                    Some(_) => return Err(DiskDBError::Protocol("ZRANGE only accepts the WITHSCORES option".to_string())),
+                    Some(option) if option.eq_ignore_ascii_case("WITHSCORES") => true,
+                    Some(_) => return Err(syntax_error()),
                 };
-                Ok(Request::ZRange {
+                Ok(Request::ZRevRange { key: take(&mut parts, 1), start, stop, with_scores })
+            }
+            name @ ("ZRANGEBYSCORE" | "ZREVRANGEBYSCORE") => {
+                if parts.len() < 4 {
+                    return Err(wrong_arity(name));
+                }
+                let rev = name == "ZREVRANGEBYSCORE";
+                let bound = |text: &String| {
+                    ScoreBound::parse(text).ok_or_else(|| DiskDBError::Command(NOT_A_SCORE_BOUND.to_string()))
+                };
+                let (first, second) = (bound(&parts[2])?, bound(&parts[3])?);
+                let range = if rev { ScoreRange { min: second, max: first } } else { ScoreRange { min: first, max: second } };
+                let mut with_scores = false;
+                let mut limit = None;
+                let mut next = 4;
+                while next < parts.len() {
+                    if parts[next].eq_ignore_ascii_case("WITHSCORES") {
+                        with_scores = true;
+                        next += 1;
+                    } else if parts[next].eq_ignore_ascii_case("LIMIT") && next + 2 < parts.len() {
+                        let integer = |text: &String| {
+                            parse_integer(text).ok_or_else(|| DiskDBError::Command(NOT_AN_INTEGER_ARGUMENT.to_string()))
+                        };
+                        limit = Some(RangeLimit { offset: integer(&parts[next + 1])?, count: integer(&parts[next + 2])? });
+                        next += 3;
+                    } else {
+                        return Err(syntax_error());
+                    }
+                }
+                Ok(Request::ZRangeByScore { key: take(&mut parts, 1), range, with_scores, limit, rev })
+            }
+            "ZCOUNT" => {
+                if parts.len() != 4 {
+                    return Err(wrong_arity("zcount"));
+                }
+                let bound = |text: &String| {
+                    ScoreBound::parse(text).ok_or_else(|| DiskDBError::Command(NOT_A_SCORE_BOUND.to_string()))
+                };
+                let range = ScoreRange { min: bound(&parts[2])?, max: bound(&parts[3])? };
+                Ok(Request::ZCount { key: take(&mut parts, 1), range })
+            }
+            "ZRANK" => {
+                if parts.len() != 3 {
+                    return Err(wrong_arity("zrank"));
+                }
+                Ok(Request::ZRank { key: take(&mut parts, 1), member: take(&mut parts, 2) })
+            }
+            "ZINCRBY" => {
+                if parts.len() != 4 {
+                    return Err(wrong_arity("zincrby"));
+                }
+                let delta = match parse_score(&parts[2]) {
+                    Ok(Some(delta)) => delta,
+                    _ => return Err(DiskDBError::Command(crate::data_types::NOT_A_FLOAT.to_string())),
+                };
+                Ok(Request::ZIncrBy { key: take(&mut parts, 1), delta, member: take(&mut parts, 3) })
+            }
+            "HINCRBY" => {
+                if parts.len() != 4 {
+                    return Err(wrong_arity("hincrby"));
+                }
+                let delta = parse_integer(&parts[3])
+                    .ok_or_else(|| DiskDBError::Command(NOT_AN_INTEGER_ARGUMENT.to_string()))?;
+                Ok(Request::HIncrBy { key: take(&mut parts, 1), field: take(&mut parts, 2), delta })
+            }
+            name @ ("HKEYS" | "HVALS") => {
+                if parts.len() != 2 {
+                    return Err(wrong_arity(name));
+                }
+                let key = take(&mut parts, 1);
+                Ok(if name == "HKEYS" { Request::HKeys { key } } else { Request::HVals { key } })
+            }
+            "GETRANGE" => {
+                if parts.len() != 4 {
+                    return Err(wrong_arity("getrange"));
+                }
+                let integer = |text: &String| {
+                    parse_integer(text).ok_or_else(|| DiskDBError::Command(NOT_AN_INTEGER_ARGUMENT.to_string()))
+                };
+                let (start, end) = (integer(&parts[2])?, integer(&parts[3])?);
+                Ok(Request::GetRange { key: take(&mut parts, 1), start, end })
+            }
+            "LINDEX" => {
+                if parts.len() != 3 {
+                    return Err(wrong_arity("lindex"));
+                }
+                let index = parse_integer(&parts[2])
+                    .ok_or_else(|| DiskDBError::Command(NOT_AN_INTEGER_ARGUMENT.to_string()))?;
+                Ok(Request::LIndex { key: take(&mut parts, 1), index })
+            }
+            "LTRIM" => {
+                if parts.len() != 4 {
+                    return Err(wrong_arity("ltrim"));
+                }
+                let integer = |text: &String| {
+                    parse_integer(text).ok_or_else(|| DiskDBError::Command(NOT_AN_INTEGER_ARGUMENT.to_string()))
+                };
+                let (start, stop) = (integer(&parts[2])?, integer(&parts[3])?);
+                Ok(Request::LTrim { key: take(&mut parts, 1), start, stop })
+            }
+            "XREVRANGE" => {
+                let count = match parts.len() {
+                    4 => None,
+                    6 if parts[4].eq_ignore_ascii_case("COUNT") => Some(parse_range_count(&parts[5])?),
+                    4..=6 => return Err(syntax_error()),
+                    _ => return Err(wrong_arity("xrevrange")),
+                };
+                Ok(Request::XRevRange {
                     key: take(&mut parts, 1),
-                    start,
-                    stop,
-                    with_scores,
+                    end: take(&mut parts, 2),
+                    start: take(&mut parts, 3),
+                    count,
                 })
+            }
+            "UNLINK" => {
+                if parts.len() < 2 {
+                    return Err(wrong_arity("unlink"));
+                }
+                Ok(Request::Unlink { keys: parts.drain(1..).collect() })
             }
             "ZSCORE" => {
                 if parts.len() != 3 {
@@ -1544,17 +1969,30 @@ impl Request {
                 Ok(Request::ZCard { key: take(&mut parts, 1) })
             }
             
-            // Cursor commands: `<name> key cursor [COUNT n]`. The cursor and
-            // the count are checked here, so a bad one is a protocol error;
-            // the executor checks them again for requests built directly.
+            // Cursor commands: `<name> key cursor [MATCH pattern] [COUNT n]`.
+            // The cursor and the count are checked here, so a bad one is a
+            // protocol error; the executor checks them again for requests
+            // built directly.
             name @ ("HSCAN" | "SSCAN" | "ZSCAN") => {
                 use crate::scan;
                 if parts.len() < 3 {
-                    return Err(DiskDBError::Protocol(format!("{} requires a key, a cursor and an optional COUNT n", name)));
+                    return Err(DiskDBError::Protocol(format!(
+                        "{} requires a key, a cursor and optionally MATCH pattern and COUNT n",
+                        name
+                    )));
                 }
                 let mut count = None;
+                let mut pattern = None;
                 let mut next = 3;
                 while next < parts.len() {
+                    if parts[next].eq_ignore_ascii_case("MATCH") {
+                        if next + 1 >= parts.len() {
+                            return Err(DiskDBError::Protocol(format!("{} MATCH requires a pattern", name)));
+                        }
+                        pattern = Some(take(&mut parts, next + 1));
+                        next += 2;
+                        continue;
+                    }
                     if !parts[next].eq_ignore_ascii_case("COUNT") {
                         return Err(DiskDBError::Protocol(scan::unsupported_option(name, &parts[next])));
                     }
@@ -1570,9 +2008,9 @@ impl Request {
                 let key = take(&mut parts, 1);
                 let cursor = take(&mut parts, 2);
                 Ok(match name {
-                    "HSCAN" => Request::HScan { key, cursor, count },
-                    "SSCAN" => Request::SScan { key, cursor, count },
-                    _ => Request::ZScan { key, cursor, count },
+                    "HSCAN" => Request::HScan { key, cursor, count, pattern },
+                    "SSCAN" => Request::SScan { key, cursor, count, pattern },
+                    _ => Request::ZScan { key, cursor, count, pattern },
                 })
             }
 
@@ -1776,6 +2214,52 @@ impl Request {
                 })
             }
             "COMMAND" => Ok(Request::CommandInfo { args: parts.drain(1..).collect() }),
+
+            // Key enumeration. See `crate::keyscan`.
+            "SCAN" => {
+                use crate::keyscan;
+                if parts.len() < 2 {
+                    return Err(wrong_arity("scan"));
+                }
+                let cursor = keyscan::parse_cursor(&parts[1])
+                    .ok_or_else(|| DiskDBError::Command(keyscan::INVALID_CURSOR.to_string()))?;
+                let (mut pattern, mut count, mut key_type) = (None, None, None);
+                let mut next = 2;
+                // As in Redis, an option given twice has its last value.
+                while next < parts.len() {
+                    let option = parts[next].to_ascii_uppercase();
+                    if next + 1 >= parts.len() {
+                        return Err(syntax_error());
+                    }
+                    match option.as_str() {
+                        "MATCH" => pattern = Some(take(&mut parts, next + 1)),
+                        "COUNT" => {
+                            let wanted = parse_integer(&parts[next + 1])
+                                .ok_or_else(|| DiskDBError::Command(NOT_AN_INTEGER_ARGUMENT.to_string()))?;
+                            if wanted < 1 {
+                                return Err(syntax_error());
+                            }
+                            count = Some(usize::try_from(wanted).unwrap_or(usize::MAX));
+                        }
+                        "TYPE" => {
+                            let name = &parts[next + 1];
+                            key_type = Some(
+                                keyscan::KeyType::from_name(name)
+                                    .ok_or_else(|| DiskDBError::Command(keyscan::unknown_type(name)))?,
+                            );
+                        }
+                        _ => return Err(syntax_error()),
+                    }
+                    next += 2;
+                }
+                Ok(Request::Scan { cursor, pattern, count, key_type })
+            }
+            "KEYS" => {
+                if parts.len() != 2 {
+                    return Err(wrong_arity("keys"));
+                }
+                Ok(Request::Keys { pattern: take(&mut parts, 1) })
+            }
 
             // Transactions
             "MULTI" | "EXEC" | "DISCARD" | "UNWATCH" => {
